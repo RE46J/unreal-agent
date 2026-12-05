@@ -38,6 +38,9 @@ func TestCoordinatorStartupAppliesQueuedSettingsAndInputBeforeFirstRequest(t *te
 				if len(run.calls) != 1 || run.calls[0].request.Model.ReasoningEffort != llm.ReasoningEffortHigh {
 					t.Fatal("first request did not use queued settings")
 				}
+				if run.current.dependencies.InitialInputs != nil {
+					t.Fatal("coordinator still retains the consumed startup batch")
+				}
 				dump := requestDump(t, run.calls[0].request)
 				if !strings.Contains(dump, "initial task") || !strings.Contains(dump, "queued instruction") {
 					t.Fatal("first request omitted already queued input")

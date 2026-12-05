@@ -72,6 +72,22 @@ func TestCleanExternalTerminalCommands(t *testing.T) {
 			t.Fatalf("terminal command was retained: %q", got)
 		}
 	}
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"heading", "## 見\x1b[2J出し", "## 見出し"},
+		{"table cell", "| Key | Value |\n| --- | --- |\n| Name | **before\u009d0;TITLE\u009cafter** |", "| Key | Value |\n| --- | --- |\n| Name | **beforeafter** |"},
+		{"fenced code", "```go\n    before\x1bPpayload\x1b\\after **literal**\n```", "```go\n    beforeafter **literal**\n```"},
+		{"inline code", "use `before\x00after`", "use `beforeafter`"},
+		{"link destination", "[docs](https://example.com/be\u202efore)", "[docs](https://example.com/before)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const sibling = "\n[safe](https://safe.example)"
+			if got := Clean(tc.input + sibling); got != tc.want+sibling {
+				t.Fatalf("cleaned Markdown: got %q, want %q", got, tc.want+sibling)
+			}
+		})
+	}
 	text := "猫 👩🏽‍💻 é\n\t資料"
 	if Clean(text) != text || Clean("before\x1b]8;;unterminated") != "before" || Clean("before\x1b[31") != "before" {
 		t.Fatal("graphemes or incomplete-command handling changed")

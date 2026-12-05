@@ -3,6 +3,7 @@ package tui
 import (
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/rivo/uniseg"
@@ -212,8 +213,10 @@ func (d *Decoder) Feed(data []byte) []Key {
 			if !d.paste {
 				if key, ok := mouseWheel(sequence); ok {
 					keys = append(keys, key)
-				} else if newlineSequence(sequence) {
-					keys = append(keys, Key{Name: "newline", Text: "\n"})
+				} else if key, ok := keyReport(sequence); ok {
+					if key.Name != "" || key.Text != "" {
+						keys = append(keys, key)
+					}
 				} else if name := map[string]string{"\x1b[3~": "delete", "\x1b[A": "up", "\x1b[B": "down", "\x1b[D": "left", "\x1b[C": "right", "\x1b[H": "home", "\x1b[F": "end", "\x1b[1~": "home", "\x1b[4~": "end", "\x1b[7~": "home", "\x1b[8~": "end", "\x1b[5~": "pageup", "\x1b[6~": "pagedown", "\x1b[1;5H": "historyhome", "\x1b[1;5F": "historyend", "\x1b[7;5~": "historyhome", "\x1b[8;5~": "historyend"}[sequence]; name != "" {
 					keys = append(keys, Key{Name: name})
 				}
@@ -229,11 +232,8 @@ func (d *Decoder) Feed(data []byte) []Key {
 			d.pasted.WriteRune(r)
 			continue
 		}
-		name := map[rune]string{1: "selectall", 3: "cancel", 4: "detach", 9: "tab", 13: "enter", 127: "backspace", 8: "backspace"}[r]
-		if r == 10 { // Ctrl+J, and Ctrl+Enter in many terminals
-			keys = append(keys, Key{Name: "newline", Text: "\n"})
-		} else if name != "" {
-			keys = append(keys, Key{Name: name})
+		if key, ok := controlKey(r); ok {
+			keys = append(keys, key)
 		} else if r >= 32 {
 			keys = append(keys, Key{Text: string(r)})
 		}
@@ -241,15 +241,80 @@ func (d *Decoder) Feed(data []byte) []Key {
 	return keys
 }
 
-// newlineSequence is Enter with Ctrl, Shift or Alt in the kitty keyboard
-// protocol (CSI 13;mod u) or xterm's modifyOtherKeys (CSI 27;mod;13 ~).
-func newlineSequence(sequence string) bool {
-	for _, mod := range []string{"2", "3", "5", "6"} {
-		if sequence == "\x1b[13;"+mod+"u" || sequence == "\x1b[27;"+mod+";13~" {
-			return true
-		}
+// controlKey maps a legacy control byte. LF is Ctrl+Enter in many terminals
+// (and Ctrl+J), so it sends like Enter.
+func controlKey(r rune) (Key, bool) {
+	if r == 10 {
+		return Key{Name: "enter"}, true
 	}
-	return false
+	name := map[rune]string{1: "selectall", 3: "cancel", 4: "detach", 9: "tab", 13: "enter", 27: "escape", 127: "backspace", 8: "backspace"}[r]
+	return Key{Name: name}, name != ""
+}
+
+// keyReport decodes a key reported by the kitty keyboard protocol
+// (CSI code[:...][;mods[:event]][;text] u) or xterm's modifyOtherKeys
+// (CSI 27;mods;code ~), which the TUI requests so that Shift+Enter differs
+// from Enter. Caps Lock and Num Lock bits are ignored; key releases and
+// combinations without a meaning here decode to an empty key. Enter sends,
+// Ctrl+Enter sends, and Shift+Enter or Alt+Enter starts a new line.
+func keyReport(sequence string) (Key, bool) {
+	code, mods, event := 0, 1, 1
+	number := func(s string) int {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 {
+			return -1
+		}
+		return n
+	}
+	switch {
+	case strings.HasPrefix(sequence, "\x1b[27;") && strings.HasSuffix(sequence, "~"):
+		fields := strings.Split(sequence[len("\x1b[27;"):len(sequence)-1], ";")
+		if len(fields) != 2 {
+			return Key{}, false
+		}
+		mods, code = number(fields[0]), number(fields[1])
+	case strings.HasPrefix(sequence, "\x1b[") && strings.HasSuffix(sequence, "u"):
+		fields := strings.Split(sequence[2:len(sequence)-1], ";")
+		code = number(strings.Split(fields[0], ":")[0])
+		if len(fields) > 1 && fields[1] != "" {
+			parts := strings.Split(fields[1], ":")
+			mods = number(parts[0])
+			if len(parts) > 1 {
+				event = number(parts[1])
+			}
+		}
+	default:
+		return Key{}, false
+	}
+	if code <= 0 || mods < 1 || event < 1 {
+		return Key{}, false
+	}
+	if event == 3 { // release
+		return Key{}, true
+	}
+	m := (mods - 1) &^ (64 | 128) // Caps Lock, Num Lock
+	shift, alt, ctrl := m&1 != 0, m&2 != 0, m&4 != 0
+	switch {
+	case code == 13 && !ctrl && (shift || alt):
+		return Key{Name: "newline", Text: "\n"}, true
+	case code == 13:
+		return Key{Name: "enter"}, true
+	case code == 9 || code == 27 || code == 127 || code == 8:
+		key, _ := controlKey(rune(code))
+		return key, true
+	case ctrl && !alt && code < 128 && unicode.IsLetter(rune(code)):
+		key, _ := controlKey(unicode.ToLower(rune(code)) - 'a' + 1)
+		return key, true
+	case ctrl || alt || m&^1 != 0:
+		return Key{}, true
+	case code >= 32 && code <= unicode.MaxRune && !(code >= 0xd800 && code <= 0xdfff) && code < 57344:
+		r := rune(code)
+		if shift {
+			r = unicode.ToUpper(r)
+		}
+		return Key{Text: string(r)}, true
+	}
+	return Key{}, true
 }
 
 // Only wheel presses have meaning. Mouse clicks/releases/motion, malformed

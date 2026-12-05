@@ -22,6 +22,11 @@ func operationRecordHandle(op operation.Operation, fallback operation.ID) operat
 	return fallback
 }
 
+// A RemoteJob can carry its own lineage handle; other types use the log's.
+func (log recordLog) possibleOperationHandle(q record.Query, id operation.ID, typ operation.Type) bool {
+	return typ == operation.TypeRemoteJob || recordHandleMatches(q, string(log.handle), string(id))
+}
+
 func (s *Session) operationRecordContent(ctx context.Context, owner session.ID, op operation.Operation, stream string) (recordContent, error) {
 	if stream == record.State {
 		return memoryRecord(op.State), nil

@@ -73,8 +73,8 @@ func (s State) activeArtifact(v Artifact) bool {
 	})
 }
 
-// Render projects the current state for L2. The replay state still holds
-// the evidence and lets an explicit review or answer link an older record.
+// Render projects the current state for StateShow. The replay state still
+// holds the evidence and lets an explicit review or answer link an older record.
 func (s State) Render(recentLimit int) State {
 	start, active := s.activeRequest()
 	s.Children.Current = maps.Clone(s.Children.Current)
@@ -100,6 +100,8 @@ func (s State) Render(recentLimit int) State {
 		artifact.After, artifact.SelfWrite, artifact.ChildWriters = 0, nil, nil
 		s.Artifacts.Current[path] = artifact
 	}
+
+	s.Children.Settled = nil
 
 	s.QuestionsToUser.Current = maps.Clone(s.QuestionsToUser.Current)
 	for id, question := range s.QuestionsToUser.Current {
@@ -156,6 +158,23 @@ func (s State) Render(recentLimit int) State {
 		}
 	}
 	return s
+}
+
+// RenderWindow adds historical report rows for the model's L2 selection.
+func (s State) RenderWindow(recentLimit int) State {
+	window := s.Render(recentLimit)
+	// Add rows after rendering so they don't make historical artifacts current.
+	for handle, child := range s.Children.Current {
+		if _, kept := window.Children.Current[handle]; !kept {
+			window.Children.Current[handle] = child.summary().child(handle)
+		}
+	}
+	for handle, summary := range s.Children.Settled {
+		if child := summary.child(handle); child.ended() {
+			put(&window.Children.Current, handle, child)
+		}
+	}
+	return window
 }
 
 // ProcessedSlots supplies the counts and evidence for the L3 indexes.

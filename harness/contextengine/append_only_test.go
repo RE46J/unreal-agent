@@ -9,6 +9,27 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 )
 
+func TestOperationStateOnlyRetainsActiveObservations(t *testing.T) {
+	e, err := New(Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []operation.Status{operation.StatusCompleted, operation.StatusFailed, operation.StatusCanceled} {
+		op := operation.Operation{ID: operation.ID(status), Status: operation.StatusAwaiting}
+		e.ObserveOperation(op)
+		active := e.State()
+		if active.ActiveOperations != 1 || len(active.Operations) != 1 || active.Operations[0].ID != string(op.ID) {
+			t.Fatalf("missing active observation: %+v", active)
+		}
+		op.Status = status
+		e.ObserveOperation(op)
+		e.ObserveOperation(op)
+		if len(e.ops) != 0 || e.State().ActiveOperations != 0 {
+			t.Fatalf("retained %s observation", status)
+		}
+	}
+}
+
 func TestOrderedIndexConcurrentMetadataAndImmutablePayload(t *testing.T) {
 	e, err := New(Config{})
 	if err != nil {

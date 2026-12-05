@@ -49,7 +49,7 @@ func (m *Manager) treeRoot(ctx context.Context) session.ID {
 	id := m.config.Child.ParentID
 	for seen := map[session.ID]bool{}; !seen[id]; {
 		seen[id] = true
-		node, err := m.usage.readNode(ctx, id)
+		node, err := m.usage.readNode(ctx, id, usageQueue)
 		if err != nil || node.Parent == "" {
 			return id
 		}
@@ -58,10 +58,10 @@ func (m *Manager) treeRoot(ctx context.Context) session.ID {
 	return id
 }
 
-func (r *UsageReader) isQueued(ctx context.Context, parent session.ID, id operation.ID) (bool, error) {
+func (r *UsageReader) isQueued(ctx context.Context, parent session.ID, id operation.ID, purpose usagePurpose) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	n, err := r.readNode(ctx, parent)
+	n, err := r.readNode(ctx, parent, purpose)
 	return err == nil && n.queued[id] != 0 && !n.started[id], err
 }
 
@@ -89,7 +89,7 @@ type queuePosition struct {
 // Queue tickets and reservations are records in the owning Session's log.
 // Losing the process drops the lock, leaving those decisions available to restore.
 func (m *Manager) admitChild(ctx context.Context, j *job, p Plan, started llm.ActivityRecord, handle *Handle, state *operation.RemoteJobState) error {
-	queued, _ := m.usage.isQueued(ctx, p.ParentID, j.operation.ID)
+	queued, _ := m.usage.isQueued(ctx, p.ParentID, j.operation.ID, usageQueue)
 	if m.maxActiveChildren() == 0 && !queued && m.config.ContextFile == nil {
 		if err := m.config.Owner.RecordActivity(ctx, started); err != nil {
 			slog.Warn("record child startup", "error", err)
@@ -154,7 +154,7 @@ func (m *Manager) queuePosition(ctx context.Context, root, parent session.ID, id
 	r := m.usage
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	entries, err := r.readTree(ctx, root, true)
+	entries, err := r.readTree(ctx, root, true, usageQueue)
 	if err != nil {
 		return queuePosition{}, err
 	}
@@ -166,13 +166,13 @@ func (m *Manager) queuePosition(ctx context.Context, root, parent session.ID, id
 		if entry.node == nil {
 			continue
 		}
-		for handle, child := range entry.node.children {
-			if terminalStatus(child.status) {
+		for handle, child := range entry.node.children.starts {
+			if terminalStatus(child.Status) {
 				continue
 			}
 			if entry.node.started[handle] {
 				pos.active++
-			} else if child.status != operation.StatusCanceling {
+			} else if child.Status != operation.StatusCanceling {
 				ticket := entry.node.queued[handle]
 				pos.last = max(pos.last, ticket)
 				if ticket != 0 && (pos.order == 0 || ticket < pos.order) {

@@ -41,6 +41,8 @@ func (e *ExportError) Error() string {
 		return "canonical history unavailable or incomplete; reconnect and retry"
 	case "canceled":
 		return "export canceled"
+	case "copy_unavailable":
+		return "private clipboard copy unavailable"
 	default:
 		return "private Markdown export unavailable (requires an owned 0700 export directory)"
 	}
@@ -71,7 +73,7 @@ type conversationIndex struct {
 	turns                   map[session.TurnID]exportTurn
 	order                   []exportTurn
 	responses               []ResponseChoice
-	users                   int
+	hasConversation         bool
 	latest                  sessionstore.Sequence
 }
 
@@ -170,7 +172,7 @@ func publicUserText(input inbox.Input) string {
 	return exportText(text)
 }
 
-func indexConversation(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence) (conversationIndex, error) {
+func indexConversation(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence, previews bool) (conversationIndex, error) {
 	index := conversationIndex{turns: make(map[session.TurnID]exportTurn)}
 	var active *sessionstore.RuntimeSelection
 	err := readHistory(ctx, r, id, 0, through, func(item host.HistoryItem) bool {
@@ -219,8 +221,8 @@ func indexConversation(ctx context.Context, r Reader, id session.ID, through ses
 			active = nil
 		case sessionstore.ItemInput:
 			if input, ok := item.Data.(inbox.Input); ok {
-				if publicUserText(input) != "" {
-					index.users++
+				if !previews && !index.hasConversation {
+					index.hasConversation = publicUserText(input) != ""
 				}
 				if control, err := input.DecodeControlMessage(); err == nil && control.Mode == inbox.UpdateSettings && active != nil {
 					choice := *active
@@ -242,6 +244,12 @@ func indexConversation(ctx context.Context, r Reader, id session.ID, through ses
 				index.observeUsage(response.Response.Usage)
 				turn := index.turns[response.TurnID]
 				if turn.internal {
+					break
+				}
+				if !previews {
+					if !index.hasConversation {
+						index.hasConversation = publicAgentText(response) != ""
+					}
 					break
 				}
 				for _, output := range response.Response.Output {
@@ -273,7 +281,7 @@ func indexConversation(ctx context.Context, r Reader, id session.ID, through ses
 // display window. Newest first; no body of a private/non-exportable response is
 // retained in picker state.
 func ResponseChoices(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence) ([]ResponseChoice, error) {
-	index, err := indexConversation(ctx, r, id, through)
+	index, err := indexConversation(ctx, r, id, through, true)
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +309,7 @@ func LastResponseText(ctx context.Context, r Reader, id session.ID, through sess
 }
 
 func latestResponse(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence) (ResponseChoice, error) {
-	index, err := indexConversation(ctx, r, id, through)
+	index, err := indexConversation(ctx, r, id, through, true)
 	if err != nil {
 		return ResponseChoice{}, err
 	}
@@ -351,16 +359,21 @@ func responseText(ctx context.Context, r Reader, id session.ID, choice ResponseC
 	return text, nil
 }
 
+func indexFullConversation(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence) (conversationIndex, error) {
+	index, err := indexConversation(ctx, r, id, through, false)
+	if err == nil && !index.hasConversation {
+		err = &ExportError{Code: "no_conversation"}
+	}
+	return index, err
+}
+
 // ExportConversation makes two paged passes over an immutable canonical prefix:
 // small turn metadata first, then bodies written incrementally. It never builds
 // a session-sized string or reads the Context Engine's selected context.
 func ExportConversation(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence, dir string) (string, error) {
-	index, err := indexConversation(ctx, r, id, through)
+	index, err := indexFullConversation(ctx, r, id, through)
 	if err != nil {
 		return "", err
-	}
-	if index.users == 0 && len(index.responses) == 0 {
-		return "", &ExportError{Code: "no_conversation"}
 	}
 	return writeMarkdown(ctx, dir, "session", func(w io.Writer) error {
 		return writeConversation(ctx, r, id, through, index, w)
@@ -369,12 +382,9 @@ func ExportConversation(ctx context.Context, r Reader, id session.ID, through se
 
 // ConversationText is the full public conversation, as /export all writes it.
 func ConversationText(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence) (string, error) {
-	index, err := indexConversation(ctx, r, id, through)
+	index, err := indexFullConversation(ctx, r, id, through)
 	if err != nil {
 		return "", err
-	}
-	if index.users == 0 && len(index.responses) == 0 {
-		return "", &ExportError{Code: "no_conversation"}
 	}
 	var b strings.Builder
 	if err = writeConversation(ctx, r, id, through, index, &b); err != nil {

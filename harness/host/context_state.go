@@ -27,10 +27,6 @@ func (s *Session) ContextState(ctx context.Context) (contextstate.State, error) 
 func (s *Session) windowContextState(ctx context.Context) (contextstate.State, sessionstore.Sequence, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var sequence sessionstore.Sequence
-	if len(s.items) > 0 {
-		sequence = s.items[len(s.items)-1].Sequence
-	}
 	state, err := s.store.ContextState(ctx, s.ID)
 	if state.Session.Started.IsZero() {
 		state.Session.Started = s.snapshot.Session.CreatedAt
@@ -41,5 +37,5 @@ func (s *Session) windowContextState(ctx context.Context) (contextstate.State, s
 	if s.permissions != nil {
 		state.Session.PermissionMode = string(s.permissions.Snapshot().Mode)
 	}
-	return state, sequence, err
+	return state, s.lastItem, err
 }

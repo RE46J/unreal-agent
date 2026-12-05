@@ -19,7 +19,6 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
-	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
 	sub "github.com/unreallabsai/unreal-agent/harness/subagent"
@@ -266,17 +265,11 @@ func TestDelegationRoutingUsesStoredBriefAndWakesOnlyForForwardedInputs(t *testi
 			t.Fatalf("locator=%q want=%q", result.Locator, want)
 		}
 	}
-	tree, err := analysis.ReadTree(t.Context(), parent.ID, func(ctx context.Context, id session.ID, after sessionstore.Sequence, limit int) (host.View, error) {
-		if id == parent.ID {
-			return parent.Inspect(after, limit)
-		}
-		v, err := sub.ReadChild(ctx, dir, id, after, limit)
-		return v.View, err
-	})
+	data, err := analysis.NewTreeReader(dir).Read(t.Context(), parent.ID, time.Now(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	got := tree.Snapshot(nil)
+	got := data.Report.Tree
 	want := []analysis.RoutingCount{
 		{RuleID: "F1", Forwarded: 1}, {RuleID: "P1", Handled: 2},
 		{RuleID: "Q1", Handled: 1}, {RuleID: "Q2", Handled: 1}, {RuleID: "Q3", Handled: 1},

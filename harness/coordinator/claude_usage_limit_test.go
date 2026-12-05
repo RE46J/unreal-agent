@@ -128,7 +128,7 @@ func TestClaudeUsageLimitWaitWithChild(t *testing.T) {
 						t.Fatal("child input was not saved during wait", id)
 					}
 				}
-				if run.current.state.operations[child.ID].Status != operation.StatusCompleted || len(run.operations.cancels) != 0 {
+				if run.current.state.settled[child.ID].status != operation.StatusCompleted || len(run.operations.cancels) != 0 {
 					t.Fatal("child did not complete normally during the wait", run.operations.cancels)
 				}
 				backoff := primitives.DefaultRemoteRequest("", "", "").RetryPolicy.MaxBackoff

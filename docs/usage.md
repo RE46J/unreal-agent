@@ -54,6 +54,8 @@ A **Session** is a persistent conversation tied to a workspace (your Git worktre
 - **Chat:** Focuses on the conversation. Children appear in a compact 1-line dock above the input bar at every width. The right Work pane is reserved for Split.
 - **Orchestration:** Uses the full main area to display agent cards and progress beads. Scroll with `Page Up` / `Page Down`.
 
+The terminal tab is titled `[N]<Session>` (for example `[12]jh`), where N counts the main agent and every working child and grandchild. On exit the TUI restores the previous title; Windows Terminal has no title stack, so there the TUI clears its title and the tab returns to Windows Terminal's own title. Under tmux, turn on `set-titles` (`set-titles-string '#T'` shows this title alone).
+
 ### Footer Gauges
 
 The bottom bar displays three live metrics (`—` when unknown):
@@ -61,7 +63,7 @@ The bottom bar displays three live metrics (`—` when unknown):
 - **Speed (`速度`):** Output generation speed in `tok/s`. A `~` prefix indicates client-clock timing (used for Claude). Tool execution and approval wait times are excluded.
 - **Cache (`キャッシュ`):** Prompt cache hit rate for the latest turn.
 
-The footer also shows the remaining ChatGPT and Claude subscription allowance from the Session tree, including archived children (for example `週 残り13%`; ASCII: `7d left 13%`). Common windows use short labels such as `5h` and `週` (weekly). Reset times use the terminal's local time. As space runs out, the footer drops reset times and optional fields. Open **Subscription usage** in `/analyze` for observation times and windows whose reset has passed. When a provider reports charges, the footer also shows today’s charged amount and the current rate. This fits after the subscription gauges and is the first item to disappear on narrow terminals.
+The footer also shows the remaining ChatGPT and Claude subscription allowance from the Session tree, including archived children (for example `週 残り13%`; ASCII: `7d left 13%`). Common windows use short labels such as `5h` and `週` (weekly). The footer shows only the remaining percentage. As space runs out, it drops optional fields. Open **Subscription usage** in `/analyze` for reset times, observation times and windows whose reset has passed. When a provider reports charges, the footer also shows today’s charged amount and the current rate. This fits after the subscription gauges and is the first item to disappear on narrow terminals.
 
 ---
 
@@ -159,8 +161,8 @@ The main agent can delegate implementation or research to Unreal children using 
 For a single start, add `--model deepseek-v4.1-flash --effort max`. Add `--provider opencode-go` to choose that connection explicitly. Use `subagent model set` to save role choices for the calling Session and its future delegation. See [Choosing subagent models](providers.md#choosing-subagent-models).
 
 - **Automatic wake-up.** User input, a child completion notice, or a forwarded question or approval wakes an idle parent, including after a failed parent model turn. During a usage-limit wait, the parent picks up queued reports when the wait ends. Ready and progress notifications stay quiet.
-- **Compact chat display:** Routine parent-child coordination is folded into a single summary line (`┄ 裏の作業 ...`).
-- **Important notices stay visible:** Agent messages starting with `【報告】` (Report) or `【要確認】` (Needs Confirmation) are always shown in full, and `【要確認】` highlights a banner above the input bar until you reply.
+- **Compact chat display:** Messages from child agents (questions, progress, completion notices) are folded into a single summary line (`┄ 裏の作業 ...`). The main agent's own tool runs (Bash, Read, Edit, ...) count in that line too. The chat keeps the main agent's text and its child dispatches, including those in turns that a child's message started.
+- **Questions for you:** An agent message starting with `【要確認】` (Needs Confirmation) highlights a banner above the input bar until you reply.
 - **Approvals:** Child tool requests follow the parent Session's permission mode and are mediated by the parent agent. See [Providers — Delegated GPT work](providers.md#delegated-gpt-work) and [Permissions](permissions.md).
 
 ### Delegation brief

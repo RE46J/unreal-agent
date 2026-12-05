@@ -31,8 +31,15 @@ type archivePlan struct {
 
 func childArchivePlan(op operation.Operation) (archivePlan, bool) {
 	state, err := operation.DecodeRemoteJobState(op)
+	if err != nil {
+		return archivePlan{}, false
+	}
+	return decodeArchivePlan(state.Plan)
+}
+
+func decodeArchivePlan(plan operation.RemoteJobPlan) (archivePlan, bool) {
 	var p archivePlan
-	ok := err == nil && state.Plan.Type == "subagent" && state.Plan.Version == 1 && json.Unmarshal(state.Plan.Data, &p) == nil && p.Version == 1
+	ok := plan.Type == "subagent" && plan.Version == 1 && json.Unmarshal(plan.Data, &p) == nil && p.Version == 1
 	return p, ok
 }
 
@@ -41,81 +48,119 @@ func childArchivePlan(op operation.Operation) (archivePlan, bool) {
 // requests are tracked by the start handle's canonical Approvals instead.
 // Replay uses the first durable answer intent and the child's receipt, so an old
 // receipt cannot answer a later question merely by appearing later on disk.
-func unansweredChildren(items []sessionstore.Item, ops map[operation.ID]operation.Operation) map[operation.ID][]operation.ID {
-	pending := make(map[operation.ID][]operation.ID)
-	seen := make(map[operation.ID]bool)
+type childArchiveProjection struct {
+	seen      map[operation.ID]bool
+	pending   map[operation.ID][]operation.ID
+	starts    map[operation.ID]archiveStart
+	approvals map[operation.ID]archivePlan
+}
+
+type archiveStart struct {
+	plan      archivePlan
+	status    operation.Status
+	approvals []string
+}
+
+func (a *childArchiveProjection) observeItem(item sessionstore.Item) {
 	answer := func(op operation.Operation) {
-		if seen[op.ID] {
+		if op.Type != operation.TypeRemoteJob || a.seen[op.ID] {
 			return
 		}
-		seen[op.ID] = true
-		if _, ok := ops[op.ID]; !ok {
-			return
+		if a.seen == nil {
+			a.seen = make(map[operation.ID]bool)
 		}
+		a.seen[op.ID] = true
 		p, ok := childArchivePlan(op)
 		if ok && p.Action == "send" {
-			if _, waiting := pending[p.Handle]; waiting {
-				pending[p.Handle] = append(pending[p.Handle], op.ID)
+			if _, waiting := a.pending[p.Handle]; waiting {
+				a.pending[p.Handle] = append(a.pending[p.Handle], op.ID)
 			}
 		}
 	}
-	for _, item := range items {
-		switch value := item.Data.(type) {
-		case inbox.Input:
-			if peer, err := value.DecodePeerMessage(); err == nil && peer.Kind == "message" && !strings.HasPrefix(string(value.ID), "approval:") && peer.Sender == string(identity.ChildID(session.ID(peer.Target), operation.ID(peer.Handle))) {
-				pending[operation.ID(peer.Handle)] = nil
+	switch value := item.Data.(type) {
+	case inbox.Input:
+		if peer, err := value.DecodePeerMessage(); err == nil && peer.Kind == "message" && !strings.HasPrefix(string(value.ID), "approval:") && peer.Sender == string(identity.ChildID(session.ID(peer.Target), operation.ID(peer.Handle))) {
+			if a.pending == nil {
+				a.pending = make(map[operation.ID][]operation.ID)
 			}
-			if op, err := sessionstore.DecodeOperationIntent(value); err == nil {
-				answer(op)
+			a.pending[operation.ID(peer.Handle)] = nil
+		}
+		if op, err := sessionstore.DecodeOperationIntent(value); err == nil {
+			answer(op)
+		}
+	case sessionstore.ToolCallStatus:
+		for _, op := range value.Operations {
+			answer(op)
+		}
+	case sessionstore.Fork:
+		*a = childArchiveProjection{}
+	}
+}
+
+func (a *childArchiveProjection) observeOperation(op operation.Operation) {
+	delete(a.starts, op.ID)
+	delete(a.approvals, op.ID)
+	if !terminal(op.Status) || op.Type != operation.TypeRemoteJob {
+		return
+	}
+	state, err := operation.DecodeRemoteJobState(op)
+	if err != nil {
+		return
+	}
+	p, ok := decodeArchivePlan(state.Plan)
+	if !ok {
+		return
+	}
+	switch p.Action {
+	case "start":
+		var handle struct{ Approvals []struct{ ID string } }
+		if len(state.Handle) > 0 && json.Unmarshal(state.Handle, &handle) != nil {
+			return
+		}
+		start := archiveStart{plan: p, status: op.Status}
+		for _, approval := range handle.Approvals {
+			start.approvals = append(start.approvals, approval.ID)
+		}
+		if a.starts == nil {
+			a.starts = make(map[operation.ID]archiveStart)
+		}
+		a.starts[op.ID] = start
+	case "approve":
+		if op.Status == operation.StatusCompleted {
+			if a.approvals == nil {
+				a.approvals = make(map[operation.ID]archivePlan)
 			}
-		case sessionstore.ToolCallStatus:
-			for _, op := range value.Operations {
-				answer(op)
-			}
-		case sessionstore.Fork:
-			clear(pending)
-			clear(seen)
+			a.approvals[op.ID] = p
 		}
 	}
-	return pending
 }
 
 // Caller holds the parent's writer ownership and stable canonical projection.
 // retry is true only for eligible children whose executor has not drained yet.
-func archiveSettledChildren(ctx context.Context, store *localfile.Store, parent session.ID, items []sessionstore.Item, ops map[operation.ID]operation.Operation, reports *reporting.Index, archived map[operation.ID]bool) (retry bool, result error) {
-	var pending map[operation.ID][]operation.ID
-	for _, op := range ops {
-		if archived[op.ID] || !terminal(op.Status) || !reports.Has(op.ID) {
+func (a *childArchiveProjection) archiveSettledChildren(ctx context.Context, store *localfile.Store, parent session.ID, reports *reporting.AnalysisIndex, archived map[operation.ID]bool) (retry bool, result error) {
+	for id, start := range a.starts {
+		p := start.plan
+		if archived[id] || !reports.Has(id) || p.ParentID != parent {
 			continue
 		}
-		p, ok := childArchivePlan(op)
-		if !ok || p.Action != "start" || p.ParentID != parent {
-			continue
-		}
-		child := identity.ChildID(parent, op.ID)
+		child := identity.ChildID(parent, id)
 		if p.ChildID != "" && p.ChildID != child {
 			continue
 		}
 		if entry, err := store.ArchiveIndex(child); err == nil && !entry.Pending {
-			archived[op.ID] = true
+			archived[id] = true
 			continue
 		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			result = errors.Join(result, err)
 			continue
 		}
-		state, _ := operation.DecodeRemoteJobState(op)
-		var handle struct{ Approvals []struct{ ID string } }
-		if len(state.Handle) > 0 && json.Unmarshal(state.Handle, &handle) != nil {
-			continue
-		}
-		if len(handle.Approvals) > 0 {
-			unanswered := make(map[string]bool, len(handle.Approvals))
-			for _, approval := range handle.Approvals {
-				unanswered[approval.ID] = true
+		if len(start.approvals) > 0 {
+			unanswered := make(map[string]bool, len(start.approvals))
+			for _, approval := range start.approvals {
+				unanswered[approval] = true
 			}
-			for _, response := range ops {
-				p, ok := childArchivePlan(response)
-				if ok && response.Status == operation.StatusCompleted && p.Action == "approve" && p.ParentID == parent && p.Handle == op.ID {
+			for _, p := range a.approvals {
+				if p.ParentID == parent && p.Handle == id {
 					delete(unanswered, p.Request)
 				}
 			}
@@ -123,10 +168,7 @@ func archiveSettledChildren(ctx context.Context, store *localfile.Store, parent 
 				continue
 			}
 		}
-		if pending == nil {
-			pending = unansweredChildren(items, ops)
-		}
-		if answers, waiting := pending[op.ID]; waiting {
+		if answers, waiting := a.pending[id]; waiting {
 			if len(answers) == 0 {
 				continue
 			}
@@ -142,7 +184,7 @@ func archiveSettledChildren(ctx context.Context, store *localfile.Store, parent 
 					continue
 				}
 				peer, err := input.DecodePeerMessage()
-				if err != nil || peer.Kind != "message" || peer.Sender != string(parent) || peer.Target != string(child) || peer.Handle != string(op.ID) {
+				if err != nil || peer.Kind != "message" || peer.Sender != string(parent) || peer.Target != string(child) || peer.Handle != string(id) {
 					continue
 				}
 				for _, answer := range answers {
@@ -153,13 +195,13 @@ func archiveSettledChildren(ctx context.Context, store *localfile.Store, parent 
 				continue
 			}
 		}
-		moved, err := store.ArchiveChild(ctx, localfile.ArchiveEntry{ChildID: child, ParentID: parent, OperationID: op.ID, Status: op.Status})
+		moved, err := store.ArchiveChild(ctx, localfile.ArchiveEntry{ChildID: child, ParentID: parent, OperationID: id, Status: start.status})
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // A rejected/failed start can have no child record.
 		}
 		result = errors.Join(result, err)
 		if moved {
-			archived[op.ID] = true
+			archived[id] = true
 		} else if err == nil {
 			retry = true
 		}
@@ -180,7 +222,7 @@ func (s *Session) archiveChildren(ctx context.Context) bool {
 	if s.archivedChildren == nil {
 		s.archivedChildren = make(map[operation.ID]bool)
 	}
-	retry, err := archiveSettledChildren(ctx, s.store, s.ID, s.items, s.operations, &s.childReports, s.archivedChildren)
+	retry, err := s.childArchive.archiveSettledChildren(ctx, s.store, s.ID, &s.childReports, s.archivedChildren)
 	if err != nil && ctx.Err() == nil {
 		slog.WarnContext(ctx, "archive settled children", "session", s.ID, "error", err)
 	}
@@ -215,16 +257,17 @@ func archiveStoppedParent(ctx context.Context, store *localfile.Store, parent se
 	if err != nil {
 		return false, err
 	}
-	var reports reporting.Index
+	var reports reporting.AnalysisIndex
+	var archive childArchiveProjection
 	for _, item := range items {
 		reports.ObserveItem(item)
+		archive.observeItem(item)
 	}
-	ops := make(map[operation.ID]operation.Operation, len(operations))
 	for _, op := range operations {
-		ops[op.ID] = op
 		reports.ObserveOperation(op)
+		archive.observeOperation(op)
 	}
-	return archiveSettledChildren(ctx, store, parent, items, ops, &reports, make(map[operation.ID]bool))
+	return archive.archiveSettledChildren(ctx, store, parent, &reports, make(map[operation.ID]bool))
 }
 
 // A stopped parent has no Session loop to observe its child's lease release.

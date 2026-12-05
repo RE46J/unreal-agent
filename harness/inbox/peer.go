@@ -13,6 +13,10 @@ type CancelRequest struct {
 	By          string `json:",omitzero"`
 }
 
+// TaskInputPrefix starts the ID of a child's first input: its parent's task,
+// addressed to the handle the parent uses for later messages.
+const TaskInputPrefix = "task:"
+
 // PeerMessage is machine provenance, not a human instruction. The receiving
 // transport must bind Sender/Target to its authenticated parent-child channel.
 type PeerMessage struct {

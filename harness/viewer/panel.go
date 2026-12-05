@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"uuid"
 
@@ -35,7 +36,8 @@ type Panel struct {
 	snapshotSelected     session.ID
 	snapshotProblem      string
 	snapshotRetry        bool
-	snapshotTranscript   *host.HistoryPage
+	snapshotPageVersion  uint64
+	transcriptSlots      atomic.Int64
 	subscriptionUsage    llm.SubscriptionObservations
 	client               *Client
 	parent               session.ID
@@ -48,10 +50,15 @@ type Panel struct {
 	transcript           *host.HistoryPage
 	transcriptID         session.ID
 	transcriptAfter      sessionstore.Sequence
+	transcriptVersion    uint64
 	retry                *panelRequest
 	problem              string
 	topologyVisible      bool
 	topologyCursor       int
+	childMu              sync.Mutex // serializes the scope and child display refresh
+	childScope           *panelChildScope
+	legacyChildren       bool
+	observedChildren     map[session.ID]bool
 }
 
 // NewPanel watches the parent and refreshes children while there are targets.
@@ -73,6 +80,7 @@ func NewPanel(ctx context.Context, parent session.ID, client *Client) *Panel {
 		}
 	})
 	p.workers.Go(p.watchChildren)
+	p.workers.Go(p.watchSubscription)
 	return p
 }
 
@@ -96,6 +104,11 @@ func (p *Panel) wakeTopology() {
 }
 
 func (p *Panel) watchChildren() {
+	defer func() {
+		p.childMu.Lock()
+		defer p.childMu.Unlock()
+		p.closeChildScope()
+	}()
 	var next <-chan time.Time
 	for {
 		select {
@@ -108,34 +121,38 @@ func (p *Panel) watchChildren() {
 		case <-next:
 			next = nil
 		}
-		pollChildren := p.refreshChildren()
-		if p.refreshSubscriptionUsage() || pollChildren {
+		if p.refreshChildren() {
 			next = time.After(time.Second)
 		}
 	}
 }
 
 func (p *Panel) refreshTargets() []session.ID {
+	targets, _ := p.childTargets(time.Now())
+	return targets
+}
+
+func (p *Panel) childTargets(now time.Time) (targets, wanted []session.ID) {
 	selected := p.client.Model.Selected()
-	var targets []session.ID
 	if selected != "" && selected != p.parent {
 		targets = append(targets, selected)
+		wanted = append(wanted, selected)
 	}
 	p.mu.Lock()
 	visible, cursor := p.topologyVisible, p.topologyCursor
 	p.mu.Unlock()
 	if !visible {
-		return targets
+		return targets, wanted
 	}
 	_, supportsTree := p.client.Reader.(topologyInspector)
 	var candidates []session.ID
-	for _, r := range p.client.Model.Rows(time.Now()) {
+	for _, r := range p.client.Model.Rows(now) {
 		if (r.ParentID == p.parent || supportsTree && r.Depth > 1) && r.ID != selected && r.Finish == nil && !terminal(r.ParentOperationStatus) {
 			candidates = append(candidates, r.ID)
 		}
 	}
 	if len(candidates) == 0 {
-		return targets
+		return targets, wanted
 	}
 	cursor %= len(candidates)
 	count := min(8, len(candidates))
@@ -145,7 +162,7 @@ func (p *Panel) refreshTargets() []session.ID {
 	p.mu.Lock()
 	p.topologyCursor = (cursor + count) % len(candidates)
 	p.mu.Unlock()
-	return targets
+	return targets, append(wanted, candidates...)
 }
 
 // PrepareAnalysis explicitly observes all direct children, including archived
@@ -168,7 +185,16 @@ func (p *Panel) PrepareAnalysis(ctx context.Context) error {
 }
 
 func (p *Panel) refreshChildren() bool {
-	targets := p.refreshTargets()
+	p.childMu.Lock()
+	defer p.childMu.Unlock()
+	targets, wanted := p.childTargets(time.Now())
+	if r, ok := p.client.Reader.(visibleChildReader); ok && !p.legacyChildren {
+		return p.refreshVisibleChildren(targets, wanted, r)
+	}
+	return p.refreshLegacyChildren(targets)
+}
+
+func (p *Panel) refreshLegacyChildren(targets []session.ID) bool {
 	p.mu.Lock()
 	topology := p.topologyVisible
 	p.mu.Unlock()
@@ -222,7 +248,7 @@ func (p *Panel) Render(width, height int) string {
 		return clipLine("Children: loading canonical parent state", max(1, width))
 	}
 	var b strings.Builder
-	b.WriteString("Children: /child ID /child-history /child-send TEXT /child-cancel /child-resume\n")
+	b.WriteString("Children: /child ID /child-history /child-cancel /child-resume\n")
 	count := max(1, min(6, height/4))
 	start := 0
 	for i, r := range rows {
@@ -341,9 +367,11 @@ func (p *Panel) Command(ctx context.Context, line string) (string, bool) {
 			return err.Error(), true
 		}
 		p.mu.Lock()
-		p.transcript = nil
+		p.setTranscriptLocked(nil, "", 0)
 		p.mu.Unlock()
-		if id != p.parent {
+		if _, scoped := p.client.Reader.(visibleChildReader); scoped {
+			p.refreshChildren()
+		} else if id != p.parent {
 			err := p.client.Refresh(ctx, id)
 			if !errors.Is(err, ErrWatching) {
 				p.setProblem(err)
@@ -353,16 +381,15 @@ func (p *Panel) Command(ctx context.Context, line string) (string, bool) {
 		p.wakeTopology()
 		return "Selected " + SafeText(string(id)), true
 	case "/child-history", "/child-next":
-		id := p.client.Model.Selected()
+		p.mu.Lock()
+		id, version := p.client.Model.Selected(), p.transcriptVersion
 		after := sessionstore.Sequence(0)
+		if parts[0] == "/child-next" && p.transcript != nil && p.transcriptID == id {
+			after = p.transcript.NextAfter
+		}
+		p.mu.Unlock()
 		limit := 12
-		if parts[0] == "/child-next" {
-			p.mu.Lock()
-			if p.transcript != nil && p.transcriptID == id {
-				after = p.transcript.NextAfter
-			}
-			p.mu.Unlock()
-		} else {
+		if parts[0] == "/child-history" {
 			if len(parts) > 3 {
 				return "usage: /child-history [after] [limit]", true
 			}
@@ -386,13 +413,15 @@ func (p *Panel) Command(ctx context.Context, line string) (string, bool) {
 			return err.Error(), true
 		}
 		p.mu.Lock()
-		p.transcript = &page
-		p.transcriptAfter = after
-		p.transcriptID = id
+		if p.transcriptVersion == version && p.client.Model.Selected() == id {
+			p.setTranscriptLocked(&page, id, after)
+		}
 		p.mu.Unlock()
 		p.notify()
 		return fmt.Sprintf("History next=%d more=%t", page.NextAfter, page.More), true
-	case "/child-send", "/child-cancel", "/child-resume":
+	// Instructions reach a child only through its parent agent; people
+	// observe children and may cancel or resume them, but not steer them.
+	case "/child-cancel", "/child-resume":
 		text := strings.TrimSpace(strings.TrimPrefix(line, parts[0]))
 		request := panelRequest{action: parts[0], child: p.client.Model.Selected(), id: uuid.New().String(), text: text}
 		return p.execute(ctx, request), true
@@ -411,8 +440,6 @@ func (p *Panel) Command(ctx context.Context, line string) (string, bool) {
 func (p *Panel) execute(ctx context.Context, r panelRequest) string {
 	var err error
 	switch r.action {
-	case "/child-send":
-		_, err = p.client.Steer(ctx, r.child, r.id, r.text)
 	case "/child-cancel":
 		_, err = p.client.Cancel(ctx, r.child, r.id, r.text)
 	case "/child-resume":

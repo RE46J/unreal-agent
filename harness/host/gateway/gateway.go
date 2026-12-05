@@ -22,6 +22,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
+	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/projectinstructions"
 	"github.com/unreallabsai/unreal-agent/harness/session"
@@ -50,6 +51,7 @@ type request struct {
 	Context         *contextstate.Command      `json:",omitzero"`
 	ContextInputID  string                     `json:",omitzero"`
 	ID              session.ID
+	OperationID     operation.ID `json:",omitzero"`
 	Mode            host.Mode
 	Generation      string
 	After           sessionstore.Sequence
@@ -60,6 +62,7 @@ type request struct {
 	Secret          string `json:",omitzero"`
 }
 type frame struct {
+	Operation  *operation.Operation     `json:",omitzero"`
 	Workload   *host.Workload           `json:",omitzero"`
 	Restarting bool                     `json:",omitzero"`
 	Version    *host.ObservationVersion `json:",omitzero"`
@@ -145,8 +148,9 @@ func ListenAndServe(ctx context.Context, path string, c Config) error {
 }
 
 // StartSessionCommands binds the gateway used by a child Session's shell.
-// The child is already parent-owned. Its shell can inspect and use extension
-// controls, but cannot create Sessions or act as a human permission client.
+// The child is already parent-owned. Its shell can inspect, use extension
+// controls and run the state and record commands on the Sessions of c.Host,
+// but cannot create Sessions or act as a human permission client.
 func StartSessionCommands(ctx context.Context, path string, c Config) (io.Closer, error) {
 	listener, cleanup, err := listen(path)
 	if err != nil {
@@ -156,6 +160,9 @@ func StartSessionCommands(ctx context.Context, path string, c Config) (io.Closer
 	handler := Handler(c)
 	mux := http.NewServeMux()
 	mux.Handle("/v1/inspect", handler)
+	mux.Handle("/v1/version", handler)
+	mux.Handle("/v1/operation", handler)
+	mux.Handle("/v1/context", handler)
 	mux.Handle("/v1/extension", handler)
 	done := make(chan error, 1)
 	go func() {
@@ -193,6 +200,7 @@ func Handler(c Config) http.Handler {
 			http.Error(w, "invalid local request", http.StatusBadRequest)
 			return
 		}
+		method := frameMethodForPath(r.URL.Path)
 		if r.URL.Path == "/v1/permissions" {
 			servePermissions(w, r, c)
 			return
@@ -210,40 +218,57 @@ func Handler(c Config) http.Handler {
 			err = json.Unmarshal(body, &q, json.RejectUnknownMembers(true))
 		}
 		if err != nil {
-			writeFrame(w, frame{Error: "invalid_request"})
+			writeFrame(w, method, frame{Error: "invalid_request"})
 			return
 		}
 		if r.URL.Path == "/v1/host/workload" || r.URL.Path == "/v1/host/restart" {
 			serveHostWorkload(w, r, c, q.Workload)
 			return
 		}
+		if r.URL.Path == "/v1/observe-session" {
+			release, err := c.Host.ObserveSession(r.Context(), q.ID)
+			if err != nil {
+				_ = writeFrame(w, method, frame{Error: errorCode(err), Reason: SafeReason(err.Error())})
+				return
+			}
+			defer release()
+			if writeFrame(w, method, frame{}) == nil {
+				select {
+				case <-r.Context().Done():
+				case <-c.Host.Done():
+				}
+			}
+			return
+		}
 		if r.URL.Path == "/v1/observation" {
 			s, err := c.Host.Attach(q.ID)
 			if err == nil {
 				err = s.ObservePages(r.Context(), q.Limit, func(v host.View) error {
-					return writeFrame(w, frame{View: &v})
+					return writeFrame(w, method, frame{View: &v})
 				})
 			}
 			if err != nil && r.Context().Err() == nil {
-				_ = writeFrame(w, frame{Error: errorCode(err), Reason: SafeReason(err.Error())})
+				_ = writeFrame(w, method, frame{Error: errorCode(err), Reason: SafeReason(err.Error())})
 			}
 			return
 		}
 		result, sub, err := dispatch(r.Context(), c, r.URL.Path, q)
 		q.Secret = ""
 		if err != nil {
-			writeFrame(w, frame{Error: errorCode(err), Reason: SafeReason(err.Error())})
+			writeFrame(w, method, frame{Error: errorCode(err), Reason: SafeReason(err.Error())})
 			return
 		}
 		if sub != nil {
 			defer sub.Cancel()
 		}
-		if err = writeFrame(w, result); err != nil {
+		if err = writeFrame(w, method, result); err != nil {
 			return
 		}
 		if sub == nil {
 			return
 		}
+		sub.Initial = host.View{}
+		result.View = nil
 		for {
 			select {
 			case <-r.Context().Done():
@@ -252,7 +277,7 @@ func Handler(c Config) http.Handler {
 				if !ok {
 					return
 				}
-				if writeFrame(w, frame{Event: &event}) != nil {
+				if writeFrame(w, method, frame{Event: &event}) != nil {
 					return
 				}
 			}
@@ -261,35 +286,43 @@ func Handler(c Config) http.Handler {
 }
 
 func serveHostWorkload(w http.ResponseWriter, r *http.Request, c Config, confirmed *host.Workload) {
+	method := frameMethodForPath(r.URL.Path)
 	if c.Restart == nil {
-		_ = writeFrame(w, frame{Error: "unknown_method"})
+		_ = writeFrame(w, method, frame{Error: "unknown_method"})
 		return
 	}
 	if !authenticated(r.Context()) {
-		_ = writeFrame(w, frame{Error: "unauthenticated_control"})
+		_ = writeFrame(w, method, frame{Error: "unauthenticated_control"})
 		return
 	}
 	if c.Host.Stopping() {
-		_ = writeFrame(w, frame{Error: "stopped"})
+		_ = writeFrame(w, method, frame{Error: "stopped"})
 		return
 	}
 	if r.URL.Path == "/v1/host/workload" {
 		work := c.Host.Workload()
-		_ = writeFrame(w, frame{Workload: &work})
+		_ = writeFrame(w, method, frame{Workload: &work})
 		return
 	}
 	work, restarting := c.Host.PrepareRestart(r.Context(), confirmed)
-	_ = writeFrame(w, frame{Workload: &work, Restarting: restarting})
+	_ = writeFrame(w, method, frame{Workload: &work, Restarting: restarting})
 	if restarting {
 		c.Restart()
 	}
 }
 
 func dispatch(ctx context.Context, c Config, path string, q request) (frame, *host.Subscription, error) {
-	if path == "/v1/version" {
+	if path == "/v1/version" || path == "/v1/operation" {
 		s, err := c.Host.Attach(q.ID)
 		if err != nil {
 			return frame{}, nil, err
+		}
+		if path == "/v1/operation" {
+			op, ok := s.Operation(q.OperationID)
+			if !ok {
+				return frame{}, nil, fs.ErrNotExist
+			}
+			return frame{Operation: &op}, nil, nil
 		}
 		version := s.ObservationVersion()
 		return frame{Version: &version}, nil, nil
@@ -357,15 +390,17 @@ func dispatch(ctx context.Context, c Config, path string, q request) (frame, *ho
 		return frame{}, nil, &Error{Code: "unknown_method"}
 	}
 }
-func writeFrame(w http.ResponseWriter, f frame) error {
+func writeFrame(w http.ResponseWriter, method frameMethod, f frame) error {
 	encoded, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
+	byteCount := len(encoded) + 1 // Includes the NDJSON newline.
+	method.observe(uint64(byteCount), method == frameSubscribe && f.View != nil)
 	if f.Restarting {
 		// Let the client read the complete reply even if the server closes the
 		// connection before net/http finishes the handler's response.
-		w.Header().Set("Content-Length", strconv.Itoa(len(encoded)+1))
+		w.Header().Set("Content-Length", strconv.Itoa(byteCount))
 	}
 	controller := http.NewResponseController(w)
 	_ = controller.SetWriteDeadline(time.Now().Add(5 * time.Second))

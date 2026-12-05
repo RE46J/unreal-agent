@@ -29,6 +29,9 @@ type contextSessionResult struct {
 	reviews  reviewGroups
 	policy   *contextPolicyEvent
 	routes   []string
+	// Rows reported from copies of groups and strategy, when reported is set.
+	groupRows, questionRows []ContextGroup
+	reported                bool
 }
 
 func (m *contextReplay) project(observed bool, facts *sessionstore.ContextFacts, calls map[string]*call, fallback ModelKey, role string) contextSessionResult {
@@ -214,7 +217,7 @@ func (m *contextReplay) project(observed bool, facts *sessionstore.ContextFacts,
 				}
 			}
 			for _, field := range []string{"record_previous_tail_calls", "record_previous_tail_matches"} {
-				if w.l3Covered && w.boundary != nil && w.boundary.Tail != nil && w.boundary.Tail.Previous != nil && observed {
+				if w.l3Covered && w.previousTail && observed {
 					group.zeros("derived", field)
 				} else {
 					group.unknown(field)
@@ -574,7 +577,12 @@ func contextReport(results []contextSessionResult, partial bool) *ContextMeasure
 		groups.merge(r.groups)
 		strategy.merge(r.strategy)
 		reviews.merge(r.reviews)
-		r.view.Groups, r.view.Questions, r.view.Reviews = r.groups.report(false), r.strategy.report(true), r.reviews.report()
+		if r.reported {
+			r.view.Groups, r.view.Questions = r.groupRows, r.questionRows
+		} else {
+			r.view.Groups, r.view.Questions = r.groups.report(false), r.strategy.report(true)
+		}
+		r.view.Reviews = r.reviews.report()
 		report.Sessions = append(report.Sessions, r.view)
 		report.Totals.Subscription = append(report.Totals.Subscription, r.view.Subscription...)
 		report.Partial = report.Partial || r.view.Partial
@@ -585,36 +593,36 @@ func contextReport(results []contextSessionResult, partial bool) *ContextMeasure
 
 func (t *Tree) contextReport(root *Accumulator, sessions []SessionMetric) *ContextMeasurements {
 	results := make([]contextSessionResult, 0, len(t.nodes))
-	accumulators := make(map[session.ID]*Accumulator, len(t.nodes))
+	nodes := make(map[session.ID]*TreeNode, len(t.nodes))
 	index := make(map[session.ID]int, len(t.nodes))
+	// The root's own replay replaces its node's projection when it is newer.
+	var override *Accumulator
 	for i, n := range t.nodes {
-		a := n.acc
-		if root != nil && root.id == a.id && root.context.cursor >= a.context.cursor {
-			a = root
+		id := n.sessionID()
+		nodes[id], index[id] = n, i
+		if n.frozen == nil && root != nil && root.id == id && root.context.cursor >= n.acc.context.cursor {
+			override = root
+			results = append(results, root.context.project(n.observed, n.facts, root.calls, sessions[i].ModelKey, sessions[i].Layer))
+		} else {
+			results = append(results, n.contextResult(sessions[i].ModelKey, sessions[i].Layer))
 		}
-		accumulators[a.id], index[a.id] = a, i
-		results = append(results, a.context.project(n.observed, n.facts, a.calls, sessions[i].ModelKey, sessions[i].Layer))
 	}
 	for _, child := range sessions {
-		parent := accumulators[child.ParentID]
+		parent := nodes[child.ParentID]
 		if parent == nil {
 			continue
 		}
 		var key reviewKey
 		key.ModelKey = child.ModelKey
-		if start, ok := parent.context.childStarts[string(child.Handle)]; ok {
-			key.Strategy = parent.context.position(start).dimensions().Strategy
+		if override != nil && override.id == child.ParentID {
+			key.Strategy = override.context.startStrategy(string(child.Handle))
+		} else {
+			key.Strategy = parent.startStrategy(string(child.Handle))
 		}
-		a := accumulators[child.ID]
-		for _, w := range a.context.windows {
-			if !w.hasTurn {
-				continue
-			}
-			if key.childStrategy == "" && w.key.Strategy != "" {
-				key.childStrategy = w.key.Strategy
-			} else if w.key.Strategy != key.childStrategy {
-				key.childStrategy = "mixed"
-			}
+		if override != nil && override.id == child.ID {
+			key.childStrategy = override.context.windowStrategy()
+		} else {
+			key.childStrategy = nodes[child.ID].windowStrategy()
 		}
 		for _, request := range child.Requests {
 			if request.ModelKey == child.ModelKey && request.Kind == "response" {

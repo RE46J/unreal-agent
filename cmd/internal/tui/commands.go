@@ -38,7 +38,6 @@ var commandCatalog = []commandCandidate{
 	{"/child", "/child ID", "focus a child agent", requiredArguments},
 	{"/child-history", "/child-history [after] [limit]", "load a page of its history", optionalArguments},
 	{"/child-next", "/child-next", "load the next history page", noArguments},
-	{"/child-send", "/child-send TEXT", "send a message to the focused child", requiredArguments},
 	{"/child-cancel", "/child-cancel", "cancel the focused child", noArguments},
 	{"/child-resume", "/child-resume", "confirm ownership of the focused child", noArguments},
 	{"/child-retry", "/child-retry", "retry the last uncertain child request", noArguments},
@@ -121,7 +120,7 @@ func candidates(s Snapshot, u UIState) []commandCandidate {
 // unlisted commands stay typable but the menu leaves them out: agents start
 // and steer children, /stop covers canceling them, and the Split view shows
 // what each child does; API keys are not used.
-var unlisted = []string{"/retry", "/children", "/child", "/child-history", "/child-next", "/child-send", "/child-cancel", "/child-resume", "/child-retry"}
+var unlisted = []string{"/retry", "/children", "/child", "/child-history", "/child-next", "/child-cancel", "/child-resume", "/child-retry"}
 
 // menuCatalog is what the command menu lists: commands, not their choices
 // (such as /view split), which appear after choosing the command.
@@ -325,7 +324,7 @@ func (c *completion) apply(e *Editor, s Snapshot, u *UIState) {
 }
 func helpSheet(t Theme, short bool) *Sheet {
 	session := []string{"session  /stop: sub-agents, main agent, both, or the session", "         /resume  /detach"}
-	keys := []string{"keys     " + t.symbol("⏎", "enter") + " send  " + t.symbol("⇥", "tab") + " complete  " + t.symbol("↑↓", "up/down") + " menu  PgUp/PgDn scroll  ^D detach", "         new line: Ctrl/Shift/Alt+Enter, ^J, or \\ then Enter", "         ^A select all; type/paste replaces; Backspace/Delete erases; Esc/arrows deselect; Home start", "         ^C cancels waiting; otherwise stops the session"}
+	keys := []string{"keys     " + t.symbol("⏎", "enter") + " or Ctrl+Enter send  " + t.symbol("⇥", "tab") + " complete  " + t.symbol("↑↓", "up/down") + " menu  PgUp/PgDn scroll  ^D detach", "         new line: Shift/Alt+Enter, or \\ then Enter", "         ^A select all; type/paste replaces; Backspace/Delete erases; Esc/arrows deselect; Home start", "         ^C cancels waiting; otherwise stops the session"}
 	var lines []string
 	if short {
 		lines = append(lines, keys...)

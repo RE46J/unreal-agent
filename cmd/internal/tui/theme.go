@@ -61,32 +61,35 @@ func hyperlinkTerminal(getenv func(string) string) bool {
 }
 
 type style struct {
-	bold, faint, reverse bool
-	fg, bg               colorRole
+	bold, faint, reverse      bool
+	italic, underline, strike bool
+	fg, bg                    colorRole
 }
 
-type colorRole string
+type colorRole uint8
 
 const (
-	colorDefault colorRole = "default"
-	bandSession  colorRole = "band.session"
-	bandOK       colorRole = "band.ok"
-	bandWarn     colorRole = "band.warn"
-	bandBad      colorRole = "band.bad"
-	bandNeutral  colorRole = "band.neutral"
-	chipColor    colorRole = "chip"
-	chipBad      colorRole = "chip.bad"
-	cardColor    colorRole = "card"
-	cardAltColor colorRole = "card.alt"
-	youBlock     colorRole = "youBlock"
-	badgeColor   colorRole = "badge"
-	stateRun     colorRole = "s.run"
-	stateStall   colorRole = "s.stall"
-	stateBad     colorRole = "s.bad"
-	stateDone    colorRole = "s.done"
-	stateMain    colorRole = "s.main"
-	stateYou     colorRole = "s.you"
-	dimColor     colorRole = "dim"
+	colorNone colorRole = iota
+	colorDefault
+	bandSession
+	bandOK
+	bandWarn
+	bandBad
+	bandNeutral
+	chipColor
+	chipBad
+	cardColor
+	cardAltColor
+	youBlock
+	badgeColor
+	stateRun
+	stateStall
+	stateBad
+	stateDone
+	stateMain
+	stateYou
+	dimColor
+	codeColor
 )
 
 type terminalColor struct {
@@ -153,8 +156,17 @@ func (t Theme) sgr(s style) string {
 	if s.faint || !t.NoColor && t.Depth == Color16 && s.fg == dimColor {
 		codes = append(codes, "2")
 	}
+	if s.italic {
+		codes = append(codes, "3")
+	}
+	if s.underline {
+		codes = append(codes, "4")
+	}
 	if s.reverse {
 		codes = append(codes, "7")
+	}
+	if s.strike {
+		codes = append(codes, "9")
 	}
 	if !t.NoColor {
 		if code := t.colorSGR(s.fg, false); code != "" {
@@ -171,8 +183,15 @@ func (t Theme) sgr(s style) string {
 }
 
 func (t Theme) colorSGR(role colorRole, background bool) string {
-	if role == "" {
+	if role == colorNone {
 		return ""
+	}
+	// Code uses the terminal's cyan foreground regardless of color depth.
+	if role == codeColor {
+		if background {
+			return ""
+		}
+		return "36"
 	}
 	base := 38
 	color := palette[role].fg
@@ -202,8 +221,11 @@ func (t Theme) colorSGR(role colorRole, background bool) string {
 // roleLine builds only the requested section, including the visible fallback
 // delimiters before the caller measures or clips it. It never pads a row.
 func (t Theme) roleLine(text string, role colorRole) line {
-	if (t.NoColor || t.Plain) && (strings.HasPrefix(string(role), "band.") || role == chipColor || role == chipBad) {
-		text = "[" + text + "]"
+	if t.NoColor || t.Plain {
+		switch role {
+		case bandSession, bandOK, bandWarn, bandBad, bandNeutral, chipColor, chipBad:
+			text = "[" + text + "]"
+		}
 	}
 	return textLine(t.chrome(text), visualStyle(role))
 }

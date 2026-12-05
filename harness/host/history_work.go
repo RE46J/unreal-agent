@@ -24,53 +24,100 @@ type HistoryWork struct {
 	Through        sessionstore.Sequence
 }
 
-func (s *Session) displayPart(role, text string, turn session.TurnID, tools int, peer, kind string, sequence sessionstore.Sequence) {
+// displayEntry is one chat entry, reduced to what the folded run needs. Text
+// is cleaned only when it may start with a marker. For the main agent, body
+// says whether the chat shows text, folded counts its own tool runs, and kept
+// counts the child dispatches that stay in the chat as chips.
+type displayEntry struct {
+	role, text, peer, kind string
+	turn                   session.TurnID
+	body                   bool
+	folded, kept           int
+}
+
+// displayPart folds like the terminal's chat: children's messages and the main
+// agent's own tool runs join the run. The main agent's text, a child dispatch,
+// the user's input and host or error rows end it, in every turn.
+func (s *Session) displayPart(e displayEntry, sequence sessionstore.Sequence) {
 	h := &s.historyState
-	if role == "you" {
+	switch e.role {
+	case "you":
 		h.Background = false
 		h.Attention = nil
-	}
-	if role == "peer" {
+	case "peer":
 		h.Background = true
-		if kind == "ready" {
+		if e.kind == "ready" {
 			return
 		}
-	}
-	if role == "agent" {
-		if message, ok := displaytext.Attention(text); ok {
-			h.Attention = append(h.Attention, message)
+	case "agent":
+		if message, ok := displaytext.Attention(e.text); ok {
+			h.Attention = append(h.Attention, strings.Clone(message))
 		}
 	}
-	if role != "peer" && !(h.Background && role == "agent" && !displaytext.ForHuman(text)) {
-		s.historyWorkCurrent = nil
-		s.historyWorkTurns = nil
-		s.historyWorkReports = nil
+	if e.role == "peer" || e.folded > 0 {
+		if s.historyWorkCurrent == nil {
+			s.historyWorkCurrent = &HistoryWork{}
+			s.historyWorkTurns = map[session.TurnID]bool{}
+			s.historyWorkReports = map[session.ID]bool{}
+		}
+		work := s.historyWorkCurrent
+		work.Entries++
+		work.Tools += e.folded
+		work.Through = sequence
+		if e.turn != "" && !s.historyWorkTurns[e.turn] {
+			s.historyWorkTurns[e.turn] = true
+			work.Turns = append(work.Turns, e.turn)
+		}
+		if e.peer != "" && !s.historyWorkReports[session.ID(e.peer)] {
+			s.historyWorkReports[session.ID(e.peer)] = true
+			work.Reports = append(work.Reports, session.ID(e.peer))
+		}
+	}
+	// Only a response with nothing but the main agent's own tool runs keeps
+	// the run going.
+	if e.role == "peer" || e.role == "agent" && e.folded > 0 && e.kept == 0 && !e.body {
 		return
 	}
-	if s.historyWorkCurrent == nil {
-		s.historyWorkCurrent = &HistoryWork{}
-		s.historyWorkTurns = map[session.TurnID]bool{}
-		s.historyWorkReports = map[session.ID]bool{}
+	s.historyWorkCurrent = nil
+	s.historyWorkTurns = nil
+	s.historyWorkReports = nil
+}
+
+// displayBody reports whether the chat shows a non-empty message. A safe
+// leading rune survives cleaning, so an ordinary message is decided without
+// sanitizing or copying its body.
+func displayBody(text string) bool {
+	r, _ := utf8.DecodeRuneInString(text)
+	if text != "" && len(text) <= displaytext.MessageBytes && (r == '\n' || r == '\t' || !displaytext.UnsafeRune(r)) {
+		return true
 	}
-	work := s.historyWorkCurrent
-	work.Entries++
-	work.Tools += tools
-	work.Through = sequence
-	if turn != "" && !s.historyWorkTurns[turn] {
-		s.historyWorkTurns[turn] = true
-		work.Turns = append(work.Turns, turn)
+	return displaytext.Message(text) != ""
+}
+
+// chatChip reports a call that the chat keeps as a chip: a child dispatch, or
+// Claude Code's own Agent tool. Other tool runs fold into the run.
+func chatChip(call llm.ToolCall) bool {
+	if call.Name == "SubagentStart" {
+		return true
 	}
-	if peer != "" && !s.historyWorkReports[session.ID(peer)] {
-		s.historyWorkReports[session.ID(peer)] = true
-		work.Reports = append(work.Reports, session.ID(peer))
+	if call.Name != "claude_code" || len(call.Arguments) > 1<<20 {
+		return false
 	}
+	var o struct {
+		Tool string `json:"tool"`
+	}
+	if json.Unmarshal([]byte(call.Arguments), &o) != nil {
+		return false
+	}
+	name, _, _ := strings.Cut(strings.TrimSpace(o.Tool), " ")
+	return name == "Agent"
 }
 
 // observeDisplay folds the same visible roles as the terminal, without retaining
 // response bodies. Configuration, turns and statuses do not break a folded run.
 func (s *Session) observeDisplay(item sessionstore.Item) {
-	part := func(role, text string, turn session.TurnID, tools int, peer, kind string) {
-		s.displayPart(role, text, turn, tools, peer, kind, item.Sequence)
+	part := func(e displayEntry) {
+		s.displayPart(e, item.Sequence)
 	}
 	switch d := item.Data.(type) {
 	case inbox.Input:
@@ -78,73 +125,81 @@ func (s *Session) observeDisplay(item sessionstore.Item) {
 		case inbox.InputExternal:
 			var text string
 			if json.Unmarshal(d.Payload, &text) == nil {
-				part("you", "", "", 0, "", "")
+				part(displayEntry{role: "you"})
 			}
 		case inbox.InputPeer:
 			if peer, err := d.DecodePeerMessage(); err == nil {
-				part("peer", "", "", 0, peer.Sender, peer.Kind)
+				part(displayEntry{role: "peer", peer: peer.Sender, kind: peer.Kind})
 			}
 		case inbox.InputCrash:
-			part("host", "", "", 0, "", "")
+			part(displayEntry{role: "host"})
 		case inbox.InputControl:
 			if control, err := d.DecodeControlMessage(); err == nil {
 				switch control.Mode {
 				case inbox.DispatchOperation:
-					part("agent", "", "", 1, "", "")
+					e := displayEntry{role: "agent", folded: 1}
+					if control.Parameters.(inbox.OperationIntent).ToolName == "SubagentStart" {
+						e.folded, e.kept = 0, 1
+					}
+					part(e)
 				case inbox.StopHard, inbox.StopWhenIdle, inbox.InterruptAgent, inbox.CancelChildren, inbox.CancelOperation:
-					part("host", "", "", 0, "", "")
+					part(displayEntry{role: "host"})
 				case inbox.UpdateSettings:
 					if control.Parameters.(inbox.Settings).ReasoningEffort != "" {
-						part("host", "", "", 0, "", "")
+						part(displayEntry{role: "host"})
 					}
 				}
 			}
 		}
 	case sessionstore.HostRecord:
-		if d.Activity != nil && d.Activity.Kind == llm.ActivityModelFailure {
-			part("error", "", "", 0, "", "")
+		if a := d.Activity; a != nil && a.Kind == llm.ActivityModelFailure {
+			part(displayEntry{role: "error"})
+		} else if a != nil && a.Kind == llm.ActivityFastUnsupported {
+			part(displayEntry{role: "host"})
 		}
 		if d.Kind == sessionstore.HostContext && d.Context != nil && d.Context.Conversation != nil {
 			r := d.Context.Conversation
 			if r.Compacted || r.Interrupted || r.Error != "" {
-				part("host", "", "", 0, "", "")
+				part(displayEntry{role: "host"})
 			}
 		}
 	case sessionstore.ModelResponse:
-		var messages []string
-		tools := 0
+		var messages []displayEntry
+		folded, kept := 0, 0
 		s.historyToolScopes.Observe(d.Response.Output)
 		for _, output := range d.Response.Output {
 			if s.historyToolScopes.Nested(output) {
 				continue
 			}
 			if message, ok := output.Data.(llm.Message); ok && output.Type == llm.ItemMessage && (message.Role == "" || message.Role == llm.RoleAssistant) && (message.Phase == "" || message.Phase == "commentary" || message.Phase == "final" || message.Phase == "final_answer") {
-				// The folded history uses only leading human-facing markers.
-				// A safe leading rune survives cleaning, so an ordinary message
-				// can be folded without sanitizing or copying its entire body.
+				e := displayEntry{role: "agent", turn: d.TurnID, body: displayBody(message.Text)}
+				// Only a leading 【要確認】 needs the cleaned text.
 				first, _ := utf8.DecodeRuneInString(strings.TrimLeftFunc(message.Text, unicode.IsSpace))
-				text := ""
 				if first == '【' || displaytext.UnsafeRune(first) {
-					text = displaytext.Message(message.Text)
+					e.text = displaytext.Message(message.Text)
 				}
-				messages = append(messages, text)
+				messages = append(messages, e)
 			}
-			if _, ok := output.Data.(llm.ToolCall); ok {
-				tools++
+			if call, ok := output.Data.(llm.ToolCall); ok {
+				if chatChip(call) {
+					kept++
+				} else {
+					folded++
+				}
 			}
 		}
-		if len(messages) == 0 && tools > 0 {
-			messages = append(messages, "")
+		if len(messages) == 0 && folded+kept > 0 {
+			messages = append(messages, displayEntry{role: "agent", turn: d.TurnID})
 		}
-		for i, text := range messages {
-			calls := 0
-			if i == len(messages)-1 {
-				calls = tools
-			}
-			part("agent", text, d.TurnID, calls, "", "")
+		// The response's calls belong to its last message, as in the chat.
+		if n := len(messages); n > 0 {
+			messages[n-1].folded, messages[n-1].kept = folded, kept
+		}
+		for _, e := range messages {
+			part(e)
 		}
 		if d.Response.Failure != nil {
-			part("error", "", "", 0, "", "")
+			part(displayEntry{role: "error"})
 		}
 	}
 }

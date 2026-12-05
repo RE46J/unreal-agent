@@ -6,8 +6,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/unreallabsai/unreal-agent/cmd/internal/tui/markdown"
+	"github.com/unreallabsai/unreal-agent/cmd/internal/tui/terminaltext"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
+	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 	"github.com/unreallabsai/unreal-agent/internal/secretguard"
@@ -17,6 +20,7 @@ import (
 // nodes stay available, while marks and completion beads cover every child.
 type workCard struct {
 	id                      session.ID
+	nowModelBytes           int // only this trailing part of now is model text; prefixes are UI labels
 	mark, title, now, model string
 	elapsed                 string
 	stats                   string // a child's context · speed · cache, numbers only
@@ -85,9 +89,9 @@ func roundedNumber(n int64) string {
 	return fmt.Sprint(n)
 }
 
-func currentChildOperation(r viewer.Row) string {
+func currentChildOperation(r viewer.Row) (string, bool) {
 	if !observed(r) {
-		return ""
+		return "", false
 	}
 	var latest *viewer.OperationRow
 	for i := range r.Operations {
@@ -98,13 +102,13 @@ func currentChildOperation(r viewer.Row) string {
 	}
 	if latest != nil {
 		name, target := displayTool(latest.Tool, latest.Target)
-		return safeCardText(strings.TrimSpace(name + " " + target))
+		return safeCardText(strings.TrimSpace(name + " " + target)), false
 	}
 	activity := strings.TrimPrefix(r.Activity, "tool: ")
 	if strings.HasPrefix(activity, "input: ") {
 		activity = "受信: " + strings.TrimPrefix(activity, "input: ")
 	}
-	return safeCardText(activity)
+	return safeCardText(activity), r.ActivityIsModel
 }
 
 // Use ten consecutive one-minute buckets ending now, matching viewer's rolling
@@ -244,12 +248,16 @@ func newWorkCardIndex(s Snapshot, panel viewer.PanelSnapshot, now time.Time) *wo
 		}
 		seen[r.ID] = true
 		depth = max(depth, max(0, r.Depth-1))
-		card := workCard{id: r.ID, mark: marks[r.ID], title: childTitle(r), state: states[r.ID], depth: depth, elapsed: childElapsed(r, s, u), model: cardModel(r), stats: cardStats(r), now: currentChildOperation(r), observed: observed(r), activity: activityBuckets(r, now)}
+		nowText, fromModel := currentChildOperation(r)
+		card := workCard{id: r.ID, mark: marks[r.ID], title: childTitle(r), state: states[r.ID], depth: depth, elapsed: childElapsed(r, s, u), model: cardModel(r), stats: cardStats(r), now: nowText, observed: observed(r), activity: activityBuckets(r, now)}
+		if fromModel {
+			card.nowModelBytes = len(card.now)
+		}
 		if card.state == stateWorking {
 			card.modelPhase = r.ModelPhase
 		}
 		if states[r.ID] == stateUsageWait {
-			card.now = llm.UsageLimitWaiting(r.UsageWaitUntil)
+			card.now, card.nowModelBytes = llm.UsageLimitWaiting(r.UsageWaitUntil), 0
 		} else if states[r.ID] == stateWorking && activeDescendant[r.ID] {
 			if card.now == "" {
 				card.now = "子が作業中"
@@ -259,7 +267,7 @@ func newWorkCardIndex(s Snapshot, panel viewer.PanelSnapshot, now time.Time) *wo
 		}
 		if !activeDescendant[r.ID] && childStalled(r, s, now) {
 			card.stalled = true
-			card.now = fmt.Sprintf("動きなし %d分", int(now.Sub(r.LastActivityAt)/time.Minute))
+			card.now, card.nowModelBytes = fmt.Sprintf("動きなし %d分", int(now.Sub(r.LastActivityAt)/time.Minute)), 0
 		}
 		cards = append(cards, card)
 		cardRows = append(cardRows, r)
@@ -290,10 +298,18 @@ func newWorkCardIndex(s Snapshot, panel viewer.PanelSnapshot, now time.Time) *wo
 		return strings.Compare(string(a.id), string(b.id))
 	})
 	index := &workCardIndex{cards: cards, beads: beads, rows: cardRows, activeDescendant: activeDescendant, main: main, source: s, at: now}
+	// Freeze the history-derived mode and the active tool target fallback
+	// without keeping conversation bodies or the old Operation map alive.
+	index.source.TailBackground = backgroundTurn(s)
+	index.source.Entries = nil
+	index.source.HistoryWorkPrefix = nil
 	index.source.Operations = nil
+	index.source.operationReasons = nil
 	for _, op := range s.Operations {
 		if !operationVisualState(op.Status).ended() && op.ToolName != "SubagentStart" {
 			index.source.Operations = append(index.source.Operations, op)
+			receipt := Receipt{Operations: []operation.ID{op.ID}, Target: mainCardTarget(s.Entries, op.ID)}
+			index.source.Entries = append(index.source.Entries, Entry{Calls: []Receipt{receipt}})
 		}
 	}
 	for _, r := range cardRows {
@@ -345,10 +361,22 @@ func (index *workCardIndex) snapshot(now time.Time) ([]workCard, []workBead) {
 			c.now = mainCardPulse(index.source, main, index.rows[1:], now)
 		} else if !index.activeDescendant[r.ID] && childStalled(r, index.source, now) {
 			c.stalled = true
-			c.now = fmt.Sprintf("動きなし %d分", int(now.Sub(r.LastActivityAt)/time.Minute))
+			c.now, c.nowModelBytes = fmt.Sprintf("動きなし %d分", int(now.Sub(r.LastActivityAt)/time.Minute)), 0
 		}
 	}
 	return cards, index.beads
+}
+
+func mainCardTarget(entries []Entry, id operation.ID) string {
+	for i := len(entries) - 1; i >= 0; i-- {
+		calls := entries[i].Calls
+		for j := len(calls) - 1; j >= 0; j-- {
+			if slices.Contains(calls[j].Operations, id) {
+				return calls[j].Target
+			}
+		}
+	}
+	return ""
 }
 
 // This pulse is local to cards; chat pulse/stateDock migrate in later steps.
@@ -396,13 +424,7 @@ func mainCardPulse(s Snapshot, main viewer.Row, rows []viewer.Row, now time.Time
 				}
 			}
 			if target == "" {
-				for _, e := range s.Entries {
-					for _, receipt := range e.Calls {
-						if slices.Contains(receipt.Operations, op.ID) {
-							target = receipt.Target
-						}
-					}
-				}
+				target = mainCardTarget(s.Entries, op.ID)
 			}
 			name, _ := displayTool(op.ToolName, target)
 			tools = append(tools, safeCardText(name))
@@ -468,10 +490,10 @@ func workCardRows(c workCard, width int, t Theme, alternate bool) []line {
 		left = left.clip(max(0, room-right.width()))
 		body := joined(left, textLine(strings.Repeat(" ", max(0, room-left.width()-right.width())), base), right)
 		for i := range body {
-			if body[i].style.fg == "" {
+			if body[i].style.fg == colorNone {
 				body[i].style.fg = colorDefault
 			}
-			if body[i].style.bg == "" {
+			if body[i].style.bg == colorNone {
 				body[i].style.bg = bg
 			}
 		}
@@ -515,17 +537,23 @@ func workCardRows(c workCard, width int, t Theme, alternate bool) []line {
 		activity = joined(textLine(" "+strings.ReplaceAll(c.stats, " · ", t.symbol(" · ", " / ")), visualStyle(dimColor)), activity)
 	}
 	currentStyle := visualStyle(dimColor)
-	value := c.now
+	value, modelBytes := c.now, c.nowModelBytes
 	if c.stalled {
 		currentStyle = visualStyle(stateStall)
 	} else if !c.main && c.state != stateWorking {
 		mark, word, color := c.state.presentation(t)
 		currentStyle = color
 		if c.state != stateFailed {
-			value = mark + " " + word
+			value, modelBytes = mark+" "+word, 0
 		}
 	}
-	out = append(out, finish(textLine("    "+tail(value, max(0, room-4-activity.width()), t), currentStyle), activity))
+	widthNow := max(0, room-4-activity.width())
+	if modelBytes > 0 && !t.Plain {
+		prefix, model := value[:len(value)-modelBytes], value[len(value)-modelBytes:]
+		widthModel := max(0, widthNow-textLine(prefix, normal).width())
+		value = prefix + markdown.Preview(terminaltext.Clean(model), widthModel, false)
+	}
+	out = append(out, finish(textLine("    "+tail(value, widthNow, t), currentStyle), activity))
 	return out
 }
 
@@ -586,25 +614,36 @@ func workCardPane(snapshot OrchestrationSnapshot, u UIState, width, height int, 
 		}
 		return rows, 0, max(0, len(cards)*2+reserved-height)
 	}
-	var rows []line
-	for i, c := range cards {
-		if spaced && i > 0 {
+	stride := block
+	if spaced {
+		stride++
+	}
+	cardHeight := block*len(cards) + (stride-block)*max(0, len(cards)-1)
+	total := cardHeight + reserved
+	maxOffset := max(0, total-height)
+	start := 0
+	if !compact {
+		start = min(max(0, u.OrchestrationScroll), maxOffset)
+	}
+	end := min(total, start+height)
+	rows := make([]line, 0, end-start)
+	// Only paint cards intersecting this viewport. Offscreen cards remain
+	// represented by metadata, not a second set of laid-out rows.
+	for i := start / stride; i < len(cards) && i*stride < end; i++ {
+		at := i * stride
+		from, to := max(0, start-at), min(block, end-at)
+		if from < to {
+			lines := cardRows(cards[i], width, u, !spaced && i%2 == 1)
+			rows = append(rows, lines[from:to]...)
+		}
+		if spaced && at+block < cardHeight && at+block >= start && at+block < end {
 			rows = append(rows, nil)
 		}
-		rows = append(rows, cardRows(c, width, u, !spaced && i%2 == 1)...)
 	}
-	if !compact {
-		if len(beads) > 0 {
-			rows = append(rows, beads)
-		}
-		maxOffset := max(0, len(rows)-height)
-		start := min(max(0, u.OrchestrationScroll), maxOffset)
-		return rows[start:min(len(rows), start+height)], start, maxOffset
-	}
-	if reserved > 0 {
+	if reserved > 0 && end > cardHeight {
 		rows = append(rows, beads)
 	}
-	return rows, 0, 0
+	return rows, start, maxOffset
 }
 
 // Protect focus-sheet labels too; operation targets and titles are never raw

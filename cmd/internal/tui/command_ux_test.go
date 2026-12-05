@@ -522,18 +522,20 @@ func TestLongPasteShowsAMarkerAndSubmitsTheText(t *testing.T) {
 	}
 }
 
-// Ctrl+Enter, Shift+Enter, Alt+Enter and Ctrl+J start a new line; Enter
-// sends. A trailing backslash before Enter also starts a new line.
+// Shift+Enter and Alt+Enter start a new line; Enter and Ctrl+Enter (also
+// Ctrl+J) send. A trailing backslash before Enter also starts a new line.
 func TestNewlineKeys(t *testing.T) {
 	var d Decoder
-	for _, raw := range []string{"\n", "\x1b\r", "\x1b[13;5u", "\x1b[13;2u", "\x1b[27;5;13~", "\x1b[27;2;13~"} {
+	for _, raw := range []string{"\x1b\r", "\x1b[13;2u", "\x1b[27;2;13~", "\x1b[13;3u", "\x1b[27;4;13~"} {
 		keys := d.Feed([]byte(raw))
 		if len(keys) != 1 || keys[0].Name != "newline" || keys[0].Text != "\n" {
 			t.Fatalf("%q decoded as %+v", raw, keys)
 		}
 	}
-	if keys := d.Feed([]byte("\r")); len(keys) != 1 || keys[0].Name != "enter" {
-		t.Fatalf("Enter decoded as %+v", keys)
+	for _, raw := range []string{"\r", "\n", "\x1b[13;5u", "\x1b[27;5;13~", "\x1b[13;6u", "\x1b[27;6;13~"} {
+		if keys := d.Feed([]byte(raw)); len(keys) != 1 || keys[0].Name != "enter" {
+			t.Fatalf("%q decoded as %+v", raw, keys)
+		}
 	}
 	var e Editor
 	e.Apply(Key{Text: "一行目"})

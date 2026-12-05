@@ -129,7 +129,7 @@ func TestCoordinatorResumesPartiallyCompletedToolCall(t *testing.T) {
 		if messagesResult(t, run.calls[0].request, "call-0").State != llm.ToolResultUnknown {
 			t.Fatal("interrupted result was not unknown")
 		}
-		if run.current.state.operations[first.ID].Status != operation.StatusCompleted || run.current.state.operations[second.ID].Status != operation.StatusCanceled {
+		if run.current.state.settled[first.ID].status != operation.StatusCompleted || run.current.state.settled[second.ID].status != operation.StatusCanceled {
 			t.Fatal("recovery changed a known result or left unfinished work")
 		}
 		page, err := store.Items(t.Context(), "session-1", sessionstore.BeforeFirst, 100)

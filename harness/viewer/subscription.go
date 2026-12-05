@@ -2,83 +2,269 @@ package viewer
 
 import (
 	"context"
+	"encoding/json/v2"
 	"reflect"
+	"slices"
+	"time"
+	"unsafe"
 
+	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 )
 
-// DescendantSubscriptionUsage follows canonical starts and verifies each edge
-// against the child's configuration, including children in the archive.
-func (r ParentReader) DescendantSubscriptionUsage(ctx context.Context) (llm.SubscriptionObservations, error) {
-	owner, err := r.owner(ctx)
-	if err != nil {
-		return nil, err
-	}
-	root, err := owner.Inspect(0, 1)
-	if err != nil {
-		return nil, err
-	}
-	if r.cache == nil {
-		r.cache = newParentReadCache()
-	}
-	type node struct {
-		id         session.ID
-		operations []operation.Operation
-	}
-	queue := []node{{owner.ID, root.Operations}}
-	seen := map[session.ID]bool{owner.ID: true}
-	var latest llm.SubscriptionObservations
-	for len(queue) > 0 {
-		n := queue[0]
-		queue = queue[1:]
-		for _, op := range n.operations {
-			if err := ctx.Err(); err != nil {
-				return nil, err
+type subscriptionLineage struct {
+	parent session.ID
+	handle operation.ID
+}
+
+type subscriptionNode struct {
+	id         session.ID
+	cursor     localfile.SubscriptionCursor
+	lineage    subscriptionLineage
+	provider   string // empty until a valid selection is observed
+	latest     llm.SubscriptionObservations
+	starts     subagent.SubscriptionChildStarts
+	unreadable bool
+	bytes      int64
+	scan       uint64
+}
+
+func (n *subscriptionNode) observe(item sessionstore.Item) {
+	switch r := item.Data.(type) {
+	case sessionstore.HostRecord:
+		switch r.Kind {
+		case "configuration":
+			if n.provider == "" {
+				if selection := sessionstore.SelectionFromConfiguration(r.Configuration); selection != nil {
+					n.provider = selection.Provider
+				}
 			}
-			plan, err := subagent.DecodePlan(op)
-			if err != nil || plan.Action != "start" || plan.ParentID != n.id || seen[plan.ChildID] {
-				continue
+			var config subagent.ChildConfig
+			if json.Unmarshal(r.Configuration, &config) == nil && config.Validate() == nil && config.ChildID == n.id {
+				n.lineage = subscriptionLineage{config.ParentID, config.OperationID}
 			}
-			child, err := r.cache.treeChild(ctx, r.Directory, plan.ChildID, childReadSubscription)
-			if err != nil {
-				continue
+		case sessionstore.HostRuntimeApplied:
+			n.provider = r.Selection.Provider // validated by ReadSubscription
+		case sessionstore.HostActivity:
+			if r.Activity != nil {
+				n.latest.Observe(*r.Activity, item.RecordedAt)
 			}
-			config := child.Configuration
-			if config == nil || config.ParentID != n.id || config.OperationID != op.ID || config.ChildID != plan.ChildID {
-				continue
-			}
-			seen[plan.ChildID] = true
-			latest.Merge(child.SubscriptionUsage)
-			queue = append(queue, node{plan.ChildID, child.View.Operations})
+		}
+	case sessionstore.ModelResponse:
+		r.ObserveSubscriptionSuccessWithProvider(&n.latest, n.provider, item.RecordedAt)
+	default:
+		if item.Kind == sessionstore.ItemFork {
+			n.provider, n.lineage = "", subscriptionLineage{}
+			// Allowance observations (including prior successes) are inherited.
 		}
 	}
-	return latest.Clone(), ctx.Err()
 }
 
-func (r Remote) DescendantSubscriptionUsage(ctx context.Context) (llm.SubscriptionObservations, error) {
-	reply, err := r.exchange(ctx, extensionRequest{Action: "subscription_usage", ParentID: r.ParentID})
-	return reply.SubscriptionUsage, err
+type subscriptionTree struct {
+	root    subagent.SubscriptionChildStarts
+	parent  session.ID
+	changes func() (bool, []operation.Operation)
+	store   *localfile.Store
+	metrics *host.ChildReadCacheMetrics
+	byID    map[session.ID]*subscriptionNode
+	checked []*subscriptionNode // candidates from the previous verified traversal, including unreadable logs
+	scan    uint64
+	latest  llm.SubscriptionObservations
+	dirty   bool
 }
 
-func (p *Panel) refreshSubscriptionUsage() bool {
+func (r *subscriptionTree) refresh(ctx context.Context, n *subscriptionNode) {
+	n.scan = r.scan
+	oldLineage, oldUnreadable := n.lineage, n.unreadable
+	var oldLatest llm.SubscriptionObservations
+	observed := false
+	var interpreted uint64
+	read, changed, err := r.store.ReadSubscription(ctx, n.id, &n.cursor, func() {
+		r.dirty = true
+		n.lineage, n.provider, n.latest = subscriptionLineage{}, "", nil
+		n.starts = subagent.SubscriptionChildStarts{}
+	}, func(item sessionstore.Item) {
+		if !observed {
+			// A shallow copy suffices for comparing immutable window payloads.
+			oldLatest = slices.Clone(n.latest)
+			observed = true
+		}
+		n.observe(item)
+	}, func(op operation.Operation) {
+		interpreted++
+		if n.starts.Apply(n.id, op) {
+			r.dirty = true
+		}
+	})
+	if changed {
+		r.metrics.Subscription().Miss()
+		r.metrics.Subscription().Read(read)
+		// Immediate fields and occupied index slots only. String backing and
+		// allocator metadata are not included, as in the other diagnostics.
+		bytes := int64(unsafe.Sizeof(*n)) + n.starts.EstimatedRetainedBytes() +
+			n.cursor.EstimatedRetainedBytes() +
+			slots[llm.SubscriptionObservation](cap(n.latest))
+		var entries int64
+		if n.bytes == 0 {
+			entries = 1
+		}
+		r.metrics.Subscription().ObserveEntries(entries, bytes-n.bytes)
+		n.bytes = bytes
+	} else {
+		r.metrics.Subscription().Hit()
+	}
+	r.metrics.Reinterpreted(interpreted)
+	n.unreadable = err != nil
+	if oldUnreadable != n.unreadable || oldLineage != n.lineage || observed && !reflect.DeepEqual(oldLatest, n.latest) {
+		r.dirty = true
+	}
+}
+
+func (r *subscriptionTree) read(ctx context.Context) (llm.SubscriptionObservations, error) {
+	r.scan++
+	reset, updated := r.changes()
+	if reset {
+		r.root = subagent.SubscriptionChildStarts{}
+		r.dirty = true
+	}
+	var interpreted uint64
+	for _, op := range updated {
+		if op.Type == operation.TypeRemoteJob {
+			interpreted++
+		}
+		if r.root.Apply(r.parent, op) {
+			r.dirty = true
+		}
+	}
+	r.metrics.Reinterpreted(interpreted)
+	for _, n := range r.checked {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		r.refresh(ctx, n)
+	}
+	if !r.dirty {
+		return r.latest, context.Cause(ctx)
+	}
+	return r.merge(ctx)
+}
+
+func (r *subscriptionTree) merge(ctx context.Context) (llm.SubscriptionObservations, error) {
+	// This is deliberately breadth first. Two windows at the same timestamp,
+	// and reset jitter / status-only updates, make Merge order-sensitive.
+	type edge struct {
+		parent session.ID
+		child  subagent.SubscriptionChildStart
+	}
+	var queue []edge
+	for _, start := range r.root.Ordered() { // live root is ordered by Operation ID
+		queue = append(queue, edge{r.parent, start})
+	}
+	seen := map[session.ID]bool{r.parent: true}
+	keep := make(map[session.ID]bool)
+	var checked []*subscriptionNode
+	var latest llm.SubscriptionObservations
+	for i := 0; i < len(queue); i++ {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
+		e := queue[i]
+		id := e.child.ID
+		if seen[id] {
+			continue
+		}
+		n := r.byID[id]
+		if n == nil {
+			n = &subscriptionNode{id: id}
+			r.byID[id] = n
+		}
+		if n.scan != r.scan {
+			r.refresh(ctx, n)
+		}
+		if !keep[id] {
+			keep[id] = true
+			checked = append(checked, n)
+		}
+		if n.unreadable || n.lineage != (subscriptionLineage{e.parent, e.child.Handle}) {
+			continue
+		}
+		seen[id] = true
+		latest.Merge(n.latest)
+		starts := n.starts.Ordered()
+		slices.SortFunc(starts, func(a, b subagent.SubscriptionChildStart) int { return n.cursor.OperationOrder(a.Handle, b.Handle) })
+		for _, start := range starts {
+			queue = append(queue, edge{id, start})
+		}
+	}
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	for id, n := range r.byID {
+		if !keep[id] {
+			if n.bytes != 0 {
+				r.metrics.Subscription().ObserveEntries(-1, -n.bytes)
+			}
+			delete(r.byID, id)
+		}
+	}
+	r.checked, r.latest, r.dirty = checked, latest, false
+	return latest, nil
+}
+
+func (r *subscriptionTree) release() {
+	for _, n := range r.byID {
+		if n.bytes != 0 {
+			r.metrics.Subscription().ObserveEntries(-1, -n.bytes)
+		}
+	}
+}
+
+func (r ParentReader) watchSubscription(ctx context.Context, after host.ObservationVersion) (host.ObservationVersion, llm.SubscriptionObservations, error) {
+	owner, err := r.owner(ctx)
+	if err != nil {
+		return host.ObservationVersion{}, nil, err
+	}
+	return owner.WatchDescendantSubscriptionUsage(ctx, after, func(store *localfile.Store, changes func() (bool, []operation.Operation)) (func(context.Context) (llm.SubscriptionObservations, error), func()) {
+		tree := &subscriptionTree{parent: owner.ID, changes: changes, store: store, metrics: r.Host.ChildReadCacheMetrics(), byID: make(map[session.ID]*subscriptionNode)}
+		return tree.read, tree.release
+	})
+}
+
+func (r Remote) watchSubscription(ctx context.Context, after host.ObservationVersion) (host.ObservationVersion, llm.SubscriptionObservations, error) {
+	reply, err := r.exchange(ctx, extensionRequest{Action: "watch_subscription", ParentID: r.ParentID, SubscriptionAfter: &after})
+	if err != nil {
+		return host.ObservationVersion{}, nil, err
+	}
+	if reply.SubscriptionVersion == nil {
+		return host.ObservationVersion{}, nil, &ExtensionError{Code: "invalid_reply"}
+	}
+	return *reply.SubscriptionVersion, reply.SubscriptionUsage, nil
+}
+
+func (p *Panel) watchSubscription() {
 	r, ok := p.client.Reader.(interface {
-		DescendantSubscriptionUsage(context.Context) (llm.SubscriptionObservations, error)
+		watchSubscription(context.Context, host.ObservationVersion) (host.ObservationVersion, llm.SubscriptionObservations, error)
 	})
 	if !ok {
-		return false
+		return
 	}
-	if !p.client.Model.hasChildren(p.parent) {
-		p.setSubscriptionUsage(nil)
-		return false
-	}
-	usage, err := r.DescendantSubscriptionUsage(p.ctx)
-	if err == nil {
+	var after host.ObservationVersion
+	for p.ctx.Err() == nil {
+		version, usage, err := r.watchSubscription(p.ctx, after)
+		if err != nil {
+			if !pause(p.ctx, time.Second) {
+				return
+			}
+			continue // keep the last value if the request fails
+		}
+		after = version
 		p.setSubscriptionUsage(usage)
 	}
-	return true
 }
 
 func (p *Panel) setSubscriptionUsage(usage llm.SubscriptionObservations) {

@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
@@ -29,7 +28,6 @@ func TestSubagentWaitAndSendReturnImmediatelyForTerminalChildren(t *testing.T) {
 				t.Fatal(err)
 			}
 			op := operation.Operation{ID: "child-handle", ToolName: "SubagentStart", Type: spec.Type, Version: spec.Version, State: spec.State, MaxOutputLength: spec.MaxOutputLength, Status: status}
-			view := host.View{Generation: "generation", Operations: []operation.Operation{op}}
 			socket := filepath.Join(privateCLIDirectory(t), "host.sock")
 			listener, err := net.Listen("unix", socket)
 			if err != nil {
@@ -37,18 +35,35 @@ func TestSubagentWaitAndSendReturnImmediatelyForTerminalChildren(t *testing.T) {
 			}
 			var inspections, controls atomic.Int32
 			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/v1/extension" {
-					w.Write([]byte(`{"Error":"unsupported_action"}`))
-					return
-				}
-				if r.URL.Path != "/v1/inspect" {
+				switch r.URL.Path {
+				case "/v1/extension":
+					var req struct{ Action string }
+					if err := json.UnmarshalRead(r.Body, &req); err != nil {
+						t.Error(err)
+						return
+					}
+					if req.Action != "child.list" {
+						w.Write([]byte(`{"Error":"unsupported_action"}`))
+						return
+					}
+					inspections.Add(1)
+					child, _ := decodeChildState("parent", op)
+					data, _ := json.Marshal(modelReply{Children: []childState{child}})
+					w.Write(data)
+				case "/v1/version":
+					w.Write([]byte(`{"Version":{"Generation":"generation"}}` + "\n"))
+				case "/v1/operation":
+					var req struct{ OperationID operation.ID }
+					if err := json.UnmarshalRead(r.Body, &req); err != nil || req.OperationID != op.ID {
+						t.Errorf("unexpected Operation request: %+v (%v)", req, err)
+						return
+					}
+					data, _ := json.Marshal(struct{ Operation operation.Operation }{op})
+					w.Write(append(data, '\n'))
+				default:
 					controls.Add(1)
 					http.Error(w, "unexpected control", 500)
-					return
 				}
-				inspections.Add(1)
-				data, _ := json.Marshal(map[string]any{"View": view})
-				w.Write(append(data, '\n'))
 			})}
 			go server.Serve(listener)
 			t.Cleanup(func() { server.Close() })

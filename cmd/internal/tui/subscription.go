@@ -5,6 +5,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
@@ -20,8 +22,9 @@ func subscriptionWindows(s Snapshot, u UIState) []analysis.SubscriptionWindow {
 }
 
 // subscriptionBar fits complete windows and shows a provider name once per
-// group, including when the first window of that provider does not fit.
-func subscriptionBar(windows []analysis.SubscriptionWindow, theme Theme, width, resetSpace int) line {
+// group, including when the first window of that provider does not fit. It
+// shows only what is left; reset times stay in the analysis view (2026-11-29).
+func subscriptionBar(windows []analysis.SubscriptionWindow, theme Theme, width int) line {
 	var out line
 	var provider string
 	for _, w := range windows {
@@ -37,18 +40,6 @@ func subscriptionBar(windows []analysis.SubscriptionWindow, theme Theme, width, 
 			text = analysis.SubscriptionProviderName(w.Provider) + " " + text
 		}
 		part := textLine(theme.symbol(" · ", " / ")+strings.Join(strings.Fields(text), " "), meta)
-		if resetSpace > 0 && w.UsedPercent != nil && !w.ResetsAt.IsZero() {
-			format := "01/02 15:04"
-			if label == "5h" {
-				format = "15:04"
-			}
-			local := w.ResetsAt.Local()
-			reset := textLine(" ("+local.Format(format)+") "+displayZone(local), meta)
-			if reset.width() <= resetSpace {
-				part = append(part, reset...)
-				resetSpace -= reset.width()
-			}
-		}
 		if part.width() <= width {
 			out = append(out, part...)
 			width -= part.width()
@@ -60,11 +51,19 @@ func subscriptionBar(windows []analysis.SubscriptionWindow, theme Theme, width, 
 
 func subscriptionWindowLabel(w analysis.SubscriptionWindow, theme Theme) string {
 	week := theme.symbol("週", "7d")
+	if w.Provider == "claude" {
+		if model := llm.ClaudeWeeklyModel(w.Window); model != "" {
+			first, size := utf8.DecodeRuneInString(model)
+			return string(unicode.ToUpper(first)) + model[size:] + week
+		}
+	}
 	switch w.Window {
 	case "five_hour":
 		return "5h"
 	case "seven_day":
 		return week
+	case "monthly":
+		return theme.symbol("月", "month")
 	case "seven_day_opus":
 		return "Opus" + week
 	case "seven_day_sonnet":

@@ -31,6 +31,9 @@ func (r *Renderer) Draw(f Frame) string {
 	if resize || b.Len() > 0 || r.cursorX != f.CursorX || r.cursorY != f.CursorY {
 		fmt.Fprintf(&b, "\x1b[%d;%dH\x1b[?25h", max(1, f.CursorY+1), max(1, f.CursorX+1))
 	}
+	if len(f.Lines) < len(r.previous) {
+		clear(r.previous[len(f.Lines):])
+	}
 	r.previous = append(r.previous[:0], f.Lines...)
 	r.width = f.Width
 	r.height = f.Height

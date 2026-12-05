@@ -57,7 +57,7 @@ type coordinator struct {
 	deferredContext    []deferredInput
 	contextRetry       bool
 	recordedInputIDs   map[inbox.ID]bool
-	childReports       reporting.Index
+	childReports       *reporting.Index // only needed to suppress interrupted-child notices during restore
 	idleRequest        llm.Request
 	idleOptions        llm.RequestOptions
 	idlePending        bool
@@ -67,6 +67,8 @@ type coordinator struct {
 	usageRetryAt       time.Time
 	completedChildren  []operation.Operation
 	failedModel        *failedModelTurn
+
+	restoringOperations bool // replay and restore callbacks can still need the full snapshots
 }
 
 type stopState struct {
@@ -78,7 +80,10 @@ type loopState struct {
 	currentTurnID   session.TurnID
 	currentTurnType session.TurnType
 	toolCalls       map[toolCallKey]toolCallState
-	operations      map[operation.ID]operation.Operation
+	operations      map[operation.ID]operation.Operation // nonterminal or still in use
+	operationRefs   map[operation.ID]int                 // live tool calls holding each ID
+	settled         map[operation.ID]settledOperation
+	settledStarts   int
 	availableInputs int
 	deliveredInputs int
 	// Peer and quiet counts cover inputs still awaiting a model response. The
@@ -98,6 +103,11 @@ type loopState struct {
 	// input: externalInputs then exceeds interruptExternals.
 	interrupted        bool
 	interruptExternals int
+}
+
+type settledOperation struct {
+	status     operation.Status
+	childStart bool
 }
 
 type toolCallState struct {
@@ -129,6 +139,8 @@ func newLoopState() loopState {
 	return loopState{
 		toolCalls:      make(map[toolCallKey]toolCallState),
 		operations:     make(map[operation.ID]operation.Operation),
+		operationRefs:  make(map[operation.ID]int),
+		settled:        make(map[operation.ID]settledOperation),
 		graceToolCalls: make(map[toolCallKey]struct{}),
 	}
 }
@@ -174,7 +186,9 @@ func (current *coordinator) runLoop(ctx context.Context) error {
 	if request := current.dependencies.RestoredStop; request != nil {
 		current.acceptStop(*request)
 	}
-	if err := current.processInputs(ctx, current.dependencies.InitialInputs); err != nil {
+	initialInputs := current.dependencies.InitialInputs
+	current.dependencies.InitialInputs = nil
+	if err := current.processInputs(ctx, initialInputs); err != nil {
 		return err
 	}
 	if current.stop.request.Mode == inbox.StopHard {
@@ -442,6 +456,7 @@ func (current *coordinator) startIdle(ctx context.Context) {
 	done := make(chan struct{})
 	current.cancelIdle, current.idleDone = cancel, done
 	request, options := current.idleRequest, current.idleOptions
+	current.idleRequest, current.idleOptions = llm.Request{}, llm.RequestOptions{}
 	go func() {
 		defer close(done)
 		idle.Idle(idleCtx, request, options)
@@ -1177,10 +1192,12 @@ func (current *coordinator) handleOperationUpdate(
 	ctx context.Context,
 	update operation.Operation,
 ) error {
+	// The owner serializes outcomes. A committed terminal is immutable; an
+	// accepted cancellation cannot be overwritten by a late worker completion.
+	if _, settled := current.state.settled[update.ID]; settled {
+		return nil
+	}
 	if prior, ok := current.state.operations[update.ID]; ok {
-
-		// The owner serializes outcomes. A committed terminal is immutable; an
-		// accepted cancellation cannot be overwritten by a late worker completion.
 		if operationIsTerminal(prior.Status) {
 			return nil
 		}
@@ -1205,6 +1222,7 @@ func (current *coordinator) handleOperationUpdate(
 		return err
 	}
 	current.queueChildCompletion(update)
+	current.releaseSettledOperation(update.ID)
 	return nil
 }
 
@@ -1225,14 +1243,22 @@ func (current *coordinator) recordChildCompletions(ctx context.Context) error {
 				return err
 			}
 		}
+		current.completedChildren[0] = operation.Operation{}
 		current.completedChildren = current.completedChildren[1:]
 	}
+	current.completedChildren = nil
 	return nil
 }
 
 func (current *coordinator) restore(ctx context.Context) error {
+	current.restoringOperations = true
+	defer func() { current.restoringOperations = false }()
 	current.pendingCancels = map[operation.ID]string{}
 	current.recordedInputIDs = map[inbox.ID]bool{}
+	if current.dependencies.InterruptedInput != nil {
+		current.childReports = &reporting.Index{}
+		defer func() { current.childReports = nil }()
+	}
 	if err := current.loadHistory(ctx); err != nil {
 		return err
 	}
@@ -1257,6 +1283,7 @@ func (current *coordinator) restore(ctx context.Context) error {
 	for _, value := range current.dependencies.Restored.Operations {
 		current.addOperationToLocalState(value)
 	}
+	current.dependencies.Restored = sessionstore.ResumeState{}
 	// The previous executor lifetime ended. Close its unfinished operations once,
 	// without dispatching them again; normal reconciliation publishes the result.
 	for _, value := range current.state.operations {
@@ -1314,12 +1341,25 @@ func (current *coordinator) restore(ctx context.Context) error {
 			current.queueChildCompletion(value)
 		}
 	}
+	// Rebuild rather than delete from the replay map so its backing storage
+	// is not sized for all historical snapshots for the rest of the session.
+	current.restoringOperations = false
+	operations := current.state.operations
+	current.state.operations = make(map[operation.ID]operation.Operation)
+	for id, value := range operations {
+		if !current.settleOperation(value) {
+			current.state.operations[id] = value
+		}
+	}
 	return nil
 }
 
 func (current *coordinator) loadHistory(ctx context.Context) (result error) {
 	if b, ok := current.dependencies.ContextBuilder.(interface{ BeginHistoryReplay() }); ok {
 		b.BeginHistoryReplay()
+	}
+	if b, ok := current.dependencies.ContextBuilder.(interface{ EndHistoryReplay() }); ok {
+		defer b.EndHistoryReplay()
 	}
 	var history interface {
 		Items(context.Context, session.ID, sessionstore.Sequence, int) (sessionstore.Page, error)
@@ -1525,7 +1565,10 @@ func (current *coordinator) applyItem(item sessionstore.Item, decodedPeer *inbox
 		// FIXME: Forks leave inherited calls without results and retain pending-input accounting.
 		clear(current.state.toolCalls)
 		current.windowContinuation = false
-		clear(current.state.operations)
+		current.state.operations = make(map[operation.ID]operation.Operation)
+		clear(current.state.operationRefs)
+		clear(current.state.settled)
+		current.state.settledStarts = 0
 		clear(current.pendingCancels)
 		current.clearToolGrace()
 		current.failedModel = nil
@@ -1569,7 +1612,9 @@ func (current *coordinator) applyItem(item sessionstore.Item, decodedPeer *inbox
 			current.state.externalInputs++
 		}
 		if input.Kind == inbox.InputPeer {
-			current.childReports.ObservePeer(peer)
+			if current.childReports != nil {
+				current.childReports.ObservePeer(peer)
+			}
 			if !input.Deferred {
 				if _, err := current.projectPeerInput(input, peer, false); err != nil {
 					return sessionstore.Item{}, err
@@ -1688,14 +1733,18 @@ func (current *coordinator) applyItem(item sessionstore.Item, decodedPeer *inbox
 			)
 		}
 
-		current.childReports.ObserveItem(item)
+		if current.childReports != nil {
+			current.childReports.ObserveItem(item)
+		}
 		for _, value := range status.Operations {
-			// ObserveItem has already indexed these operation snapshots.
-			current.state.operations[value.ID] = value
+			current.setOperation(value)
 		}
 		current.addToolCallOperationsToLocalState(status)
 		if err := current.addToolResultToLocalState(status); err != nil {
 			return sessionstore.Item{}, err
+		}
+		for _, value := range status.Operations {
+			current.releaseSettledOperation(value.ID)
 		}
 
 	default:
@@ -1714,10 +1763,9 @@ func (current *coordinator) addToolCallsToLocalState(response sessionstore.Model
 		if call.Incomplete {
 			continue
 		}
-		current.state.toolCalls[toolCallKey{
-			turnID: response.TurnID,
-			callID: call.CallID,
-		}] = toolCallState{
+		key := toolCallKey{turnID: response.TurnID, callID: call.CallID}
+		current.removeToolCall(key)
+		current.state.toolCalls[key] = toolCallState{
 			toolCall:   call,
 			operations: make(map[operation.ID]struct{}),
 		}
@@ -1737,7 +1785,10 @@ func (current *coordinator) addToolCallOperationsToLocalState(
 	statusValue := status.Status
 	call.status = &statusValue
 	for _, id := range status.Status.WaitingFor {
-		call.operations[id] = struct{}{}
+		if _, tracked := call.operations[id]; !tracked {
+			call.operations[id] = struct{}{}
+			current.state.operationRefs[id]++
+		}
 	}
 	current.state.toolCalls[toolCallKey{
 		turnID: status.TurnID,
@@ -1750,13 +1801,26 @@ func (current *coordinator) finishToolCall(
 	callID string,
 ) {
 	key := toolCallKey{turnID: turnID, callID: callID}
-	delete(current.state.toolCalls, key)
+	current.removeToolCall(key)
 
 	delete(current.state.graceToolCalls, key)
 	if len(current.state.graceToolCalls) == 0 {
 		current.clearToolGrace()
 	}
 	current.state.availableInputs++
+}
+
+func (current *coordinator) removeToolCall(key toolCallKey) {
+	call := current.state.toolCalls[key]
+	delete(current.state.toolCalls, key)
+	for id := range call.operations {
+		if refs := current.state.operationRefs[id]; refs > 1 {
+			current.state.operationRefs[id] = refs - 1
+		} else {
+			delete(current.state.operationRefs, id)
+			current.releaseSettledOperation(id)
+		}
+	}
 }
 
 func (current *coordinator) toolCallOperationsAreTerminal(
@@ -1849,9 +1913,41 @@ func (current *coordinator) usesThreeLayerContext() bool {
 func (current *coordinator) addOperationToLocalState(
 	value operation.Operation,
 ) operation.Operation {
+	current.setOperation(value)
+	if current.childReports != nil {
+		current.childReports.ObserveOperation(value)
+	}
+	return value
+}
+
+func (current *coordinator) setOperation(value operation.Operation) {
+	// A canonical snapshot/intent (unlike a worker update) replaces the
+	// last known value, including the child-start classification.
+	if settled, ok := current.state.settled[value.ID]; ok {
+		if settled.childStart {
+			current.state.settledStarts--
+		}
+		delete(current.state.settled, value.ID)
+	}
 	current.state.operations[value.ID] = value
-	current.childReports.ObserveOperation(value)
-	return current.state.operations[value.ID]
+}
+
+func (current *coordinator) settleOperation(value operation.Operation) bool {
+	if current.restoringOperations || !operationIsTerminal(value.Status) || current.state.operationRefs[value.ID] != 0 {
+		return false
+	}
+	childStart := isChildStart(value)
+	current.state.settled[value.ID] = settledOperation{status: value.Status, childStart: childStart}
+	if childStart {
+		current.state.settledStarts++
+	}
+	return true
+}
+
+func (current *coordinator) releaseSettledOperation(id operation.ID) {
+	if value, ok := current.state.operations[id]; ok && current.settleOperation(value) {
+		delete(current.state.operations, id)
+	}
 }
 
 func (current *coordinator) scheduleToolCalls(
@@ -2086,6 +2182,9 @@ func (current *coordinator) dispatchOperationsToManager(ctx context.Context) err
 }
 
 func (current *coordinator) dispatchOperationToManager(ctx context.Context, value operation.Operation) error {
+	if _, settled := current.state.settled[value.ID]; settled {
+		return nil
+	}
 	if latest, ok := current.state.operations[value.ID]; ok {
 		value = latest
 	}

@@ -2,6 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+
 	"github.com/unreallabsai/unreal-agent/cmd/internal/tui"
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
@@ -10,17 +15,24 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
-	"os"
-	"path/filepath"
-	"time"
 )
 
 func withViewer(config gateway.Config, directory string) gateway.Config {
-	config.Extension = viewer.NewExtensionHandler(config.Host, directory)
+	handler := viewer.NewExtensionHandler(config.Host, directory)
+	reader := analysis.NewHostTreeReader(directory, config.Host)
+	handler.AnalysisRead = analysisExtensionRead(reader)
+	handler.AnalysisExport = analysisExtensionExport(reader)
+	config.Extension = handler
 	return config
 }
 func attachViewer(ctx context.Context, client *gateway.Client, id session.ID) error {
-	remote := viewer.Remote{ParentID: id, Parent: client, Call: client.Extension}
+	release, err := client.ObserveSession(ctx, id)
+	if err == nil {
+		defer release()
+	} else if !errors.Is(err, errors.ErrUnsupported) {
+		return err
+	}
+	remote := viewer.Remote{ParentID: id, Parent: client, Call: client.Extension, CallPages: client.ExtensionPages}
 	observation := viewer.NewClient(remote, viewer.New(viewer.SubagentOptions()), remote)
 	panel := viewer.NewPanel(ctx, id, observation)
 	defer panel.Close()
@@ -28,7 +40,19 @@ func attachViewer(ctx context.Context, client *gateway.Client, id session.ID) er
 	initial := tui.ViewMode(remote.SavedView(readCtx))
 	cancelRead()
 	return tui.Terminal(ctx, tui.Config{Client: client, ID: id, Viewer: panel.Snapshot, Command: childStartCommand(client, id, panel.Command), Updates: panel.Updates(),
-		InitialView: initial, AnalysisInspect: remote.InspectTree, UsageTree: remote.UsageTree,
+		InitialView: initial, AnalysisRead: remoteAnalysisScreen(remote), AnalysisExportRead: remoteAnalysisExport(remote), AnalysisUsage: remote.AnalysisUsage, Spend: remote.Spend,
+		ViewerMemorySnapshot: panel.MemorySnapshot,
+		RegisterMemorySnapshot: func(collect func() tui.MemorySnapshot) {
+			if collect == nil {
+				setHeapProfileSource(ctx, heapRoleTUI, nil)
+				return
+			}
+			setHeapProfileSource(ctx, heapRoleTUI, func(out *heapProfileSidecar) {
+				snapshot := collect()
+				out.TUI = &snapshot
+				out.LongestLockNS = snapshot.LongestLockNS
+			})
+		},
 		ViewSelected: func(mode tui.ViewMode) {
 			// Remember the choice without holding up the terminal.
 			go func() {

@@ -150,6 +150,10 @@ func main() {
 			os.Exit(1)
 		}
 		return
+	case len(args) >= 2 && args[0] == "-p" && args[1] == "/usage":
+		// Account usage is not an inference turn; leave its stream and log untouched.
+		fmt.Println(`{"type":"result","subtype":"success","is_error":false,"result":""}`)
+		return
 	}
 	// The Claude route (U21): host-approved tools over the control protocol.
 	if slices.Contains(args, "--permission-prompt-tool") {

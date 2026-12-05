@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/unreallabsai/unreal-agent/harness/host"
-	"github.com/unreallabsai/unreal-agent/harness/inbox"
-	"github.com/unreallabsai/unreal-agent/harness/session"
-	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"maps"
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/inbox"
+	"github.com/unreallabsai/unreal-agent/harness/operation"
+	"github.com/unreallabsai/unreal-agent/harness/session"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 )
 
 var ErrWatching = errors.New("a viewer is already watching this session")
@@ -69,6 +73,27 @@ func (c *Client) leave(id session.ID) {
 		c.Model.version++
 	}
 }
+func (c *Client) appendPage(ctx context.Context, id session.ID, after sessionstore.Sequence, view host.View) error {
+	var removed []operation.ID
+	if reader, ok := c.Reader.(OperationReader); ok {
+		var unfinished []operation.ID
+		c.Model.mu.Lock()
+		if p := c.Model.sessions[id]; p != nil && !p.resync && p.cursor == after && p.view.Generation == view.Generation &&
+			view.Revision > p.view.Revision {
+			unfinished = slices.Collect(maps.Keys(p.unfinished))
+		}
+		c.Model.mu.Unlock()
+		if len(unfinished) != 0 && view.Session.Session.ID == id && validPage(after, view.History) {
+			var err error
+			removed, err = ResolvePageOperations(ctx, reader, id, unfinished, &view)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	return c.Model.appendPage(id, after, view, removed)
+}
+
 func (c *Client) pages(ctx context.Context, id session.ID, v host.View) error {
 	if err := c.Model.Replace(id, v); err != nil {
 		return err
@@ -80,7 +105,7 @@ func (c *Client) pages(ctx context.Context, id session.ID, v host.View) error {
 		if err != nil {
 			return err
 		}
-		if err = c.Model.AppendPage(id, after, next); err != nil {
+		if err = c.appendPage(ctx, id, after, next); err != nil {
 			return err
 		}
 		v = next
@@ -106,7 +131,7 @@ func (c *Client) seedPagedObservation(ctx context.Context, id session.ID) (host.
 					return err
 				}
 			}
-			v.History.Items = nil
+			v.History.Items, v.Operations = nil, nil
 			last = v
 			return nil
 		})
@@ -154,8 +179,9 @@ func (c *Client) refresh(ctx context.Context, id session.ID, topology bool) erro
 	previous := c.Model.sessions[id]
 	after := sessionstore.BeforeFirst
 	generation := ""
+	var revision uint64
 	if previous != nil && !previous.resync && !previous.more {
-		after, generation = previous.cursor, previous.view.Generation
+		after, generation, revision = previous.cursor, previous.view.Generation, previous.view.Revision
 	}
 	c.Model.mu.Unlock()
 	inspect := func() (host.View, error) {
@@ -164,7 +190,7 @@ func (c *Client) refresh(ctx context.Context, id session.ID, topology bool) erro
 				if err != nil {
 					return host.View{}, err
 				}
-				after, generation = v.History.NextAfter, v.Generation
+				after, generation, revision = v.History.NextAfter, v.Generation, v.Revision
 			} else if v, used, err := c.observe(ctx, id); used {
 				return v, err
 			}
@@ -172,7 +198,7 @@ func (c *Client) refresh(ctx context.Context, id session.ID, topology bool) erro
 		return read(ctx, id, after, page)
 	}
 	v, err := inspect()
-	if after != 0 && (err != nil || v.Generation != generation || !validPage(after, v.History)) {
+	if after != 0 && (err != nil || v.Generation != generation || v.Revision < revision || !validPage(after, v.History)) {
 		after = 0
 		v, err = inspect()
 	}
@@ -183,13 +209,13 @@ func (c *Client) refresh(ctx context.Context, id session.ID, topology bool) erro
 	if after == 0 {
 		err = c.Model.Replace(id, v)
 	} else {
-		err = c.Model.AppendPage(id, after, v)
+		err = c.appendPage(ctx, id, after, v)
 	}
 	for err == nil && v.History.More {
 		after = v.History.NextAfter
 		v, err = read(ctx, id, after, page)
 		if err == nil {
-			err = c.Model.AppendPage(id, after, v)
+			err = c.appendPage(ctx, id, after, v)
 		}
 	}
 	if err != nil {
@@ -206,6 +232,18 @@ func (c *Client) History(ctx context.Context, id session.ID, after sessionstore.
 	}
 	if limit < 1 || limit > 4096 {
 		return host.HistoryPage{}, ErrInvalidPage
+	}
+	if r, ok := c.Reader.(interface {
+		childHistory(context.Context, session.ID, sessionstore.Sequence, int) (host.HistoryPage, error)
+	}); ok {
+		page, err := r.childHistory(ctx, id, after, limit)
+		if err != nil {
+			return host.HistoryPage{}, err
+		}
+		if !validPage(after, page) {
+			return host.HistoryPage{}, ErrInvalidPage
+		}
+		return page, nil
 	}
 	v, err := c.Reader.Inspect(ctx, id, after, limit)
 	if err != nil {
@@ -268,13 +306,13 @@ func (c *Client) Watch(ctx context.Context, id session.ID, changed func(Notice))
 					if err != nil {
 						return host.Subscription{}, err
 					}
-					after, generation = v.History.NextAfter, v.Generation
+					after, generation, revision = v.History.NextAfter, v.Generation, v.Revision
 				}
 			}
 			return c.Reader.Subscribe(ctx, id, after, page, capacity)
 		}
 		sub, err := subscribe()
-		if after != 0 && (err != nil || sub.Initial.Generation != generation || !validPage(after, sub.Initial.History)) {
+		if after != 0 && (err != nil || sub.Initial.Generation != generation || sub.Initial.Revision < revision || !validPage(after, sub.Initial.History)) {
 			if err == nil && sub.Cancel != nil {
 				sub.Cancel()
 			}
@@ -289,20 +327,22 @@ func (c *Client) Watch(ctx context.Context, id session.ID, changed func(Notice))
 				err = c.pages(ctx, id, sub.Initial)
 			} else {
 				v := sub.Initial
-				err = c.Model.AppendPage(id, after, v)
+				err = c.appendPage(ctx, id, after, v)
 				for err == nil && v.History.More {
 					after = v.History.NextAfter
 					v, err = c.Reader.Inspect(ctx, id, after, page)
 					if err == nil {
-						err = c.Model.AppendPage(id, after, v)
+						err = c.appendPage(ctx, id, after, v)
 					}
 				}
 			}
+			running := sub.Initial.Running
+			sub.Initial = host.View{}
 			if err == nil {
 				if c.Model.Version() != version {
 					notify(nil)
 				}
-				if !sub.Initial.Running {
+				if !running {
 					sub.Cancel()
 					return nil
 				}

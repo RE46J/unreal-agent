@@ -6,13 +6,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
 
 func exportFiles(t *testing.T, dir string, count int) []string {
@@ -204,11 +207,24 @@ func TestLiveExportPickerArrowScrollTabEscapeAndAnalysisSeparation(t *testing.T)
 			dir := filepath.Join(t.TempDir(), "exports")
 			theme := Theme{Plain: true, ASCII: true}
 			analysisExports := make(chan string, 1)
+			var detailReads atomic.Int32
 			go func() {
-				done <- Run(t.Context(), Config{Client: f, ID: "s", Keys: keys, Output: out, Theme: &theme, ExportDirectory: dir, Size: func() (int, int) { return size[0], size[1] }, ExportAnalysis: func(_ context.Context, _ analysis.Report, format string) (string, error) {
-					analysisExports <- format
-					return "statistics-only.md", nil
-				}})
+				done <- Run(t.Context(), Config{Client: f, ID: "s", Keys: keys, Output: out, Theme: &theme, ExportDirectory: dir, Size: func() (int, int) { return size[0], size[1] },
+					AnalysisRead: func(ctx context.Context, _ time.Time, _ []viewer.Row, _ viewer.AnalysisView) (analysis.TreeData, error) {
+						<-ctx.Done() // confirming Export must not depend on screen data
+						return analysis.TreeData{}, ctx.Err()
+					},
+					AnalysisExportRead: func(_ context.Context, now time.Time, _ []viewer.Row) (analysis.TreeData, error) {
+						detailReads.Add(1)
+						return analysis.TreeData{Report: analysis.Report{At: now, Tools: analysis.Counts{Calls: 42}}}, nil
+					},
+					ExportAnalysis: func(_ context.Context, r analysis.Report, format string) (string, error) {
+						if r.Tools.Calls != 42 || r.At.IsZero() || r.Dashboard != nil {
+							t.Error("export did not use the detailed report")
+						}
+						analysisExports <- format
+						return "statistics-only.md", nil
+					}})
 			}()
 			defer func() {
 				keys <- Key{Name: "detach"}
@@ -253,10 +269,13 @@ func TestLiveExportPickerArrowScrollTabEscapeAndAnalysisSeparation(t *testing.T)
 			}
 			keys <- Key{Name: "enter"}
 			waitFor(t, func() bool { return strings.Contains(out.text(), "metadata/statistics") })
+			if detailReads.Load() != 0 {
+				t.Fatal("opened detailed analysis before choosing a format")
+			}
 			keys <- Key{Name: "down"}
 			keys <- Key{Name: "enter"}
 			waitFor(t, func() bool { return strings.Contains(out.text(), "Analysis exported") })
-			if <-analysisExports != "Markdown" {
+			if <-analysisExports != "Markdown" || detailReads.Load() != 1 {
 				t.Fatal("analysis export path changed")
 			}
 			if files, _ := os.ReadDir(dir); len(files) != 1 {

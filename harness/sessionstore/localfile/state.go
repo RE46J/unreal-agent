@@ -23,13 +23,19 @@ type sessionHead struct {
 	ContextProjection  contextstate.Projection
 	ContextFacts       contextFacts
 	Operations         []operation.Operation
-	itemSequence       sessionstore.Sequence
-	latestTurnID       session.TurnID
-	turns              map[session.TurnID]struct{}
-	ownedTurns         map[session.TurnID]struct{}
-	respondedTurns     map[session.TurnID]struct{}
-	toolCallStatuses   map[toolCallStatusKey]struct{}
 	operationPositions map[operation.ID]int
+	historyHead
+}
+
+// historyHead tracks canonical item and turn identity without retaining items.
+// Both replay and the incremental analysis reader enforce these invariants.
+type historyHead struct {
+	itemSequence     sessionstore.Sequence
+	latestTurnID     session.TurnID
+	turns            map[session.TurnID]struct{}
+	ownedTurns       map[session.TurnID]struct{}
+	respondedTurns   map[session.TurnID]struct{}
+	toolCallStatuses map[toolCallStatusKey]struct{}
 }
 
 type storedState struct {
@@ -48,11 +54,17 @@ func newSessionHead(id session.ID, createdAt time.Time) sessionHead {
 		Snapshot: sessionstore.Snapshot{
 			Session: session.Session{ID: id, CreatedAt: createdAt},
 		},
-		turns:              make(map[session.TurnID]struct{}),
-		ownedTurns:         make(map[session.TurnID]struct{}),
-		respondedTurns:     make(map[session.TurnID]struct{}),
-		toolCallStatuses:   make(map[toolCallStatusKey]struct{}),
+		historyHead:        newHistoryHead(),
 		operationPositions: make(map[operation.ID]int),
+	}
+}
+
+func newHistoryHead() historyHead {
+	return historyHead{
+		turns:            make(map[session.TurnID]struct{}),
+		ownedTurns:       make(map[session.TurnID]struct{}),
+		respondedTurns:   make(map[session.TurnID]struct{}),
+		toolCallStatuses: make(map[toolCallStatusKey]struct{}),
 	}
 }
 
@@ -92,39 +104,52 @@ func (head *sessionHead) appendInput(
 		return sessionstore.Item{}, fmt.Errorf("append input to session %q: %w", id, err)
 	}
 
-	if input.Kind == inbox.InputControl {
-		c, err := input.DecodeControlMessage()
-		if err != nil {
-			return sessionstore.Item{}, err
+	op, err := inputOperation(input)
+	if err != nil {
+		return sessionstore.Item{}, err
+	}
+	if op.ID != "" {
+		if _, exists := head.operationPositions[op.ID]; exists {
+			return sessionstore.Item{}, fmt.Errorf("operation intent ID already exists")
 		}
-		if c.Mode == inbox.DispatchOperation {
-			op, err := sessionstore.DecodeOperationIntent(input)
-			if err != nil {
-				return sessionstore.Item{}, err
-			}
-			if err = validateOperation(op); err != nil {
-				return sessionstore.Item{}, err
-			}
-			if _, exists := head.operationPositions[op.ID]; exists {
-				return sessionstore.Item{}, fmt.Errorf("operation intent ID already exists")
-			}
-			head.operationPositions[op.ID] = len(head.Operations)
-			head.appendOperations(op)
-		}
+		head.operationPositions[op.ID] = len(head.Operations)
+		head.appendOperations(op)
 	}
 	return head.appendItem(sessionstore.ItemInput, input, recordedAt), nil
+}
+
+// inputOperation reads the operation initialized by an owned control input.
+func inputOperation(input inbox.Input) (operation.Operation, error) {
+	if input.Kind != inbox.InputControl {
+		return operation.Operation{}, nil
+	}
+	c, err := input.DecodeControlMessage()
+	if err != nil || c.Mode != inbox.DispatchOperation {
+		return operation.Operation{}, err
+	}
+	op, err := sessionstore.DecodeOperationIntent(input)
+	if err != nil {
+		return operation.Operation{}, err
+	}
+	return op, validateOperation(op)
 }
 
 func (head *sessionHead) appendTurn(
 	turn session.Turn,
 	recordedAt time.Time,
 ) (sessionstore.Item, error) {
-	id := head.Snapshot.Session.ID
+	if err := head.acceptTurn(head.Snapshot.Session.ID, turn); err != nil {
+		return sessionstore.Item{}, err
+	}
+	return head.appendItem(sessionstore.ItemTurn, turn, recordedAt), nil
+}
+
+func (head *historyHead) acceptTurn(id session.ID, turn session.Turn) error {
 	if turn.ID == "" {
-		return sessionstore.Item{}, fmt.Errorf("append turn to session %q: turn ID is empty", id)
+		return fmt.Errorf("append turn to session %q: turn ID is empty", id)
 	}
 	if turn.PreviousTurnID != head.latestTurnID {
-		return sessionstore.Item{}, fmt.Errorf(
+		return fmt.Errorf(
 			"append turn %q to session %q: previous turn is %q, want %q",
 			turn.ID,
 			id,
@@ -133,36 +158,43 @@ func (head *sessionHead) appendTurn(
 		)
 	}
 	if _, exists := head.turns[turn.ID]; exists {
-		return sessionstore.Item{}, fmt.Errorf("append turn %q: %w", turn.ID, fs.ErrExist)
+		return fmt.Errorf("append turn %q: %w", turn.ID, fs.ErrExist)
 	}
 
 	head.turns[turn.ID] = struct{}{}
 	head.ownedTurns[turn.ID] = struct{}{}
 	head.latestTurnID = turn.ID
-	return head.appendItem(sessionstore.ItemTurn, turn, recordedAt), nil
+	return nil
 }
 
 func (head *sessionHead) appendModelResponse(
 	response sessionstore.ModelResponse,
 	recordedAt time.Time,
 ) (sessionstore.Item, error) {
-	if _, exists := head.ownedTurns[response.TurnID]; !exists {
-		return sessionstore.Item{}, fmt.Errorf(
+	if err := head.acceptResponse(head.Snapshot.Session.ID, response.TurnID); err != nil {
+		return sessionstore.Item{}, err
+	}
+	return head.appendItem(sessionstore.ItemModelResponse, response, recordedAt), nil
+}
+
+func (head *historyHead) acceptResponse(id session.ID, turnID session.TurnID) error {
+	if _, exists := head.ownedTurns[turnID]; !exists {
+		return fmt.Errorf(
 			"append model response to session %q for turn %q: %w",
-			head.Snapshot.Session.ID,
-			response.TurnID,
+			id,
+			turnID,
 			fs.ErrNotExist,
 		)
 	}
-	if _, exists := head.respondedTurns[response.TurnID]; exists {
-		return sessionstore.Item{}, fmt.Errorf(
+	if _, exists := head.respondedTurns[turnID]; exists {
+		return fmt.Errorf(
 			"append model response for turn %q: %w",
-			response.TurnID,
+			turnID,
 			fs.ErrExist,
 		)
 	}
-	head.respondedTurns[response.TurnID] = struct{}{}
-	return head.appendItem(sessionstore.ItemModelResponse, response, recordedAt), nil
+	head.respondedTurns[turnID] = struct{}{}
+	return nil
 }
 
 func (head *sessionHead) appendToolCallStatus(
@@ -170,39 +202,58 @@ func (head *sessionHead) appendToolCallStatus(
 	operations []operation.Operation,
 	recordedAt time.Time,
 ) (sessionstore.Item, error) {
+	initialize, err := head.acceptToolCallStatus(head.Snapshot.Session.ID, status, operations, func(id operation.ID) bool {
+		_, exists := head.operationPositions[id]
+		return exists
+	})
+	if err != nil {
+		return sessionstore.Item{}, err
+	}
+	if initialize {
+		for _, value := range operations {
+			head.operationPositions[value.ID] = len(head.Operations)
+			head.appendOperations(value)
+		}
+	}
+	return head.appendItem(sessionstore.ItemToolCallStatus, status, recordedAt), nil
+}
+
+func (head *historyHead) acceptToolCallStatus(id session.ID, status sessionstore.ToolCallStatus,
+	operations []operation.Operation, hasOperation func(operation.ID) bool,
+) (bool, error) {
 	if _, exists := head.ownedTurns[status.TurnID]; !exists {
-		return sessionstore.Item{}, fmt.Errorf(
+		return false, fmt.Errorf(
 			"append tool-call status to session %q for turn %q: %w",
-			head.Snapshot.Session.ID,
+			id,
 			status.TurnID,
 			fs.ErrNotExist,
 		)
 	}
 	if status.CallID == "" {
-		return sessionstore.Item{}, fmt.Errorf(
+		return false, fmt.Errorf(
 			"append tool-call status for turn %q: call ID is empty",
 			status.TurnID,
 		)
 	}
 	key := toolCallStatusKey{turnID: status.TurnID, callID: status.CallID}
 	if _, exists := head.toolCallStatuses[key]; exists {
-		return head.appendItem(sessionstore.ItemToolCallStatus, status, recordedAt), nil
+		return false, nil
 	}
 	seen := make(map[operation.ID]struct{}, len(operations))
 	for index, value := range operations {
 		if err := validateOperation(value); err != nil {
-			return sessionstore.Item{}, fmt.Errorf("initialize operation %d: %w", index, err)
+			return false, fmt.Errorf("initialize operation %d: %w", index, err)
 		}
 		if _, exists := seen[value.ID]; exists {
-			return sessionstore.Item{}, fmt.Errorf(
+			return false, fmt.Errorf(
 				"initialize operation %q: %w",
 				value.ID,
 				fs.ErrExist,
 			)
 		}
 		seen[value.ID] = struct{}{}
-		if _, exists := head.operationPositions[value.ID]; exists {
-			return sessionstore.Item{}, fmt.Errorf(
+		if hasOperation(value.ID) {
+			return false, fmt.Errorf(
 				"initialize operation %q: %w",
 				value.ID,
 				fs.ErrExist,
@@ -210,7 +261,7 @@ func (head *sessionHead) appendToolCallStatus(
 		}
 	}
 	if err := validateStatusOperationReferences(status.Status, operations); err != nil {
-		return sessionstore.Item{}, fmt.Errorf(
+		return false, fmt.Errorf(
 			"append tool-call status for turn %q and call %q: %w",
 			status.TurnID,
 			status.CallID,
@@ -219,11 +270,7 @@ func (head *sessionHead) appendToolCallStatus(
 	}
 
 	head.toolCallStatuses[key] = struct{}{}
-	for _, value := range operations {
-		head.operationPositions[value.ID] = len(head.Operations)
-		head.appendOperations(value)
-	}
-	return head.appendItem(sessionstore.ItemToolCallStatus, status, recordedAt), nil
+	return true, nil
 }
 
 func (state *storedState) appendInput(input inbox.Input, recordedAt time.Time) error {
@@ -416,7 +463,7 @@ func forkStoredState(
 	return state, nil
 }
 
-func (head *sessionHead) appendItem(
+func (head *historyHead) appendItem(
 	kind sessionstore.ItemKind,
 	data any,
 	recordedAt time.Time,
@@ -439,38 +486,54 @@ func (state *storedState) appendFork(value sessionstore.Fork, recordedAt time.Ti
 }
 
 func (state *storedState) inheritItem(item sessionstore.Item) {
-	state.itemSequence = item.Sequence
-	switch item.Kind {
-	case sessionstore.ItemTurn:
-		turn := item.Data.(session.Turn)
-		state.turns[turn.ID] = struct{}{}
-		state.ownedTurns[turn.ID] = struct{}{}
-		state.latestTurnID = turn.ID
-	case sessionstore.ItemModelResponse:
-		response := item.Data.(sessionstore.ModelResponse)
-		state.respondedTurns[response.TurnID] = struct{}{}
-	case sessionstore.ItemToolCallStatus:
-		status := item.Data.(sessionstore.ToolCallStatus)
-		status.Operations = nil
-		item.Data = status
-		state.toolCallStatuses[toolCallStatusKey{
-			turnID: status.TurnID,
-			callID: status.CallID,
-		}] = struct{}{}
-	case sessionstore.ItemFork:
-		state.resetOwnedState()
+	item = state.historyHead.inheritItem(item)
+	if item.Kind == sessionstore.ItemFork {
+		state.resetOwnedOperationsAndContext()
 	}
 	state.Items = append(state.Items, item)
 }
 
+func (head *historyHead) inheritItem(item sessionstore.Item) sessionstore.Item {
+	head.itemSequence = item.Sequence
+	switch item.Kind {
+	case sessionstore.ItemTurn:
+		turn := item.Data.(session.Turn)
+		head.turns[turn.ID] = struct{}{}
+		head.ownedTurns[turn.ID] = struct{}{}
+		head.latestTurnID = turn.ID
+	case sessionstore.ItemModelResponse:
+		response := item.Data.(sessionstore.ModelResponse)
+		head.respondedTurns[response.TurnID] = struct{}{}
+	case sessionstore.ItemToolCallStatus:
+		status := item.Data.(sessionstore.ToolCallStatus)
+		status.Operations = nil
+		item.Data = status
+		head.toolCallStatuses[toolCallStatusKey{
+			turnID: status.TurnID,
+			callID: status.CallID,
+		}] = struct{}{}
+	case sessionstore.ItemFork:
+		head.resetOwnedHistory()
+	}
+	return item
+}
+
 func (head *sessionHead) resetOwnedState() {
+	head.resetOwnedHistory()
+	head.resetOwnedOperationsAndContext()
+}
+
+func (head *sessionHead) resetOwnedOperationsAndContext() {
 	head.ContextProjection = contextstate.Projection{}
 	head.ContextFacts = contextFacts{}
+	head.Operations = nil
+	head.operationPositions = make(map[operation.ID]int)
+}
+
+func (head *historyHead) resetOwnedHistory() {
 	head.ownedTurns = make(map[session.TurnID]struct{})
 	head.respondedTurns = make(map[session.TurnID]struct{})
 	head.toolCallStatuses = make(map[toolCallStatusKey]struct{})
-	head.Operations = nil
-	head.operationPositions = make(map[operation.ID]int)
 }
 
 func validateOperation(value operation.Operation) error {
@@ -500,6 +563,15 @@ func validateOperation(value operation.Operation) error {
 		return fmt.Errorf("operation %q idempotency data is not valid JSON", value.ID)
 	}
 	return nil
+}
+
+// The live writer validates later checkpoints using identity, type and version,
+// and projects their transitions using status. Terminal State stays on disk.
+func writeHeadOperation(op operation.Operation) operation.Operation {
+	if terminalOperationStatus(op.Status) {
+		op.State = nil
+	}
+	return op
 }
 
 func terminalOperationStatus(status operation.Status) bool {

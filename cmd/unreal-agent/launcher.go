@@ -105,6 +105,7 @@ func (l launcher) run(ctx context.Context, args []string, output io.Writer) (err
 	}
 	client := gateway.NewClient(o.socket)
 	defer client.Close()
+	profileTUIClient(ctx, client)
 	if l.choose == nil {
 		l.choose = chooseInitialProvider(output)
 	}

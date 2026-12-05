@@ -65,6 +65,29 @@ func (s *Store) Operations(ctx context.Context, id session.ID) ([]operation.Oper
 	return state.Operations, nil
 }
 
+// CommittedRecordSize returns the last validated byte boundary. The caller
+// holds the writer lease and serializes writes while capturing it.
+func (s *Store) CommittedRecordSize(ctx context.Context, id session.ID) (int64, error) {
+	if _, size, ok := s.getCachedWriteState(id); ok {
+		return size, nil
+	}
+	_, size, err := s.readState(ctx, id)
+	return size, err
+}
+
+// SameCommittedRecord verifies an old owner's boundary against the log,
+// not its possibly stale write head. The caller holds the writer lease.
+func (s *Store) SameCommittedRecord(ctx context.Context, snapshot sessionstore.Snapshot, size int64) (bool, error) {
+	state, current, err := s.readState(ctx, snapshot.Session.ID)
+	if err != nil {
+		return false, err
+	}
+	return state.Snapshot.Session.CreatedAt.Equal(snapshot.Session.CreatedAt) && current == size, nil
+}
+
+// ReleaseWriteHead drops the derived write cache after its owner has stopped.
+func (s *Store) ReleaseWriteHead(id session.ID) { s.evictCachedWriteState(id) }
+
 // CreateWithHostRecords publishes a new session whose first items are the
 // given records, so a session never exists without its creation bindings.
 func (s *Store) CreateWithHostRecords(ctx context.Context, id session.ID, records ...sessionstore.HostRecord) (sessionstore.Snapshot, error) {
@@ -81,7 +104,7 @@ func (s *Store) CreateWithHostRecords(ctx context.Context, id session.ID, record
 			return sessionstore.Snapshot{}, err
 		}
 		item := state.appendItem(sessionstore.ItemHostRecord, r, now)
-		if err := state.observeItem(itemRecord{Item: item}, nil); err != nil {
+		if err := state.observeItem(itemRecord{Item: item}); err != nil {
 			return sessionstore.Snapshot{}, err
 		}
 		state.Items = append(state.Items, item)

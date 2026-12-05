@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"path/filepath"
 	"slices"
@@ -71,7 +72,7 @@ func (s *Session) RecordArtifact(ctx context.Context, path string) (record.Locat
 }
 
 type recordLog struct {
-	*localfile.RecordLog
+	*localfile.RecordQueryView
 	handle    operation.ID
 	workspace string
 }
@@ -81,62 +82,80 @@ type recordLog struct {
 // A target limits the callback to that log and prefers its direct lineage.
 func (s *Session) walkRecordLogs(ctx context.Context, target session.ID, visit func(recordLog) (bool, error)) (bool, error) {
 	seen := make(map[session.ID]bool)
-	var walk func(session.ID, operation.ID) (bool, error)
-	walk = func(id session.ID, handle operation.ID) (bool, error) {
-		if seen[id] {
-			return false, nil
-		}
-		seen[id] = true
-		raw, err := s.store.ReadRecordLog(ctx, id)
+	type child struct {
+		id     session.ID
+		handle operation.ID
+	}
+	prepare := func(id session.ID, handle operation.ID) ([]child, bool, error) {
+		raw, err := s.store.OpenRecordQuery(ctx, id)
 		if err != nil {
 			if id != s.ID && errors.Is(err, fs.ErrNotExist) {
-				return false, nil // a start may never have created an executor
+				return nil, false, nil // a start may never have created an executor
 			}
-			return false, err
+			return nil, false, err
 		}
-		log := recordLog{RecordLog: raw, handle: handle}
+		defer raw.Close()
+		log := recordLog{RecordQueryView: raw, handle: handle}
 		if target == "" || target == id {
-			for _, item := range raw.Items {
-				if value, ok := item.Data.(sessionstore.HostRecord); ok && value.Kind == "configuration" {
-					var config struct {
-						Workspace   string
-						OperationID operation.ID
-						ChildID     session.ID
-					}
-					if json.Unmarshal(value.Configuration, &config) == nil {
-						log.workspace = config.Workspace
-						if log.handle == "" && config.ChildID == id {
-							log.handle = config.OperationID
-						}
+			err := log.WalkConfigurations(ctx, func(raw jsontext.Value) {
+				var config struct {
+					Workspace   string
+					OperationID operation.ID
+					ChildID     session.ID
+				}
+				if json.Unmarshal(raw, &config) == nil {
+					log.workspace = config.Workspace
+					if log.handle == "" && config.ChildID == id {
+						log.handle = config.OperationID
 					}
 				}
+			})
+			if err != nil {
+				return nil, false, err
 			}
 			if id == s.ID && log.workspace == "" {
 				log.workspace = s.workspace
 			}
 			stop, err := visit(log)
 			if stop || err != nil {
-				return stop, err
+				return nil, stop, err
 			}
 		}
-		type child struct {
-			id     session.ID
-			handle operation.ID
-		}
 		var children []child
-		for _, op := range raw.Operations {
+		var direct *child
+		err = raw.WalkOperations(ctx, func(_ operation.ID, typ operation.Type, _ operation.Status, _ time.Time) bool {
+			return typ == operation.TypeRemoteJob && direct == nil
+		}, func(op operation.Operation, _ time.Time) error {
 			p, ok := childArchivePlan(op)
 			if !ok || p.Action != "start" || p.ParentID != id {
-				continue
+				return nil
 			}
 			childID := identity.ChildID(id, op.ID)
 			if p.ChildID != "" && childID != p.ChildID {
-				continue
+				return nil
 			}
+			c := child{childID, op.ID}
 			if target == childID {
-				return walk(childID, op.ID)
+				direct = &c
+			} else {
+				children = append(children, c)
 			}
-			children = append(children, child{childID, op.ID})
+			return nil
+		})
+		if direct != nil {
+			children = []child{*direct}
+		}
+		return children, false, err
+	}
+	var walk func(session.ID, operation.ID) (bool, error)
+	walk = func(id session.ID, handle operation.ID) (bool, error) {
+		if seen[id] {
+			return false, nil
+		}
+		seen[id] = true
+		children, stop, err := prepare(id, handle)
+		if stop || err != nil {
+			return stop, err
 		}
 		for _, child := range children {
 			if stop, err := walk(child.id, child.handle); stop || err != nil {
@@ -155,20 +174,45 @@ func (s *Session) recordContent(ctx context.Context, log recordLog, a record.Add
 		return memoryRecord(raw), err
 	case record.OperationCheckpoint:
 		raw, err := log.RawOperation(operation.ID(a.Operation), a.Offset)
-		return memoryRecord(raw), err
+		if err != nil {
+			return recordContent{}, err
+		}
+		return sectionRecord(raw), nil
 	case record.OperationOutput:
-		op, ok := log.Operation(operation.ID(a.Operation))
-		if !ok || !terminal(op.Status) {
+		op, err := log.Operation(operation.ID(a.Operation))
+		if err != nil {
+			return recordContent{}, err
+		}
+		if !terminal(op.Status) {
 			return recordContent{}, fs.ErrNotExist
 		}
 		return s.operationRecordContent(ctx, log.ID, op, a.Stream)
+	case record.SessionItem:
+		seq := sessionstore.Sequence(a.Sequence)
+		raw, checkAccess, err := log.RawItem(seq)
+		if err != nil {
+			return recordContent{}, err
+		}
+		if checkAccess {
+			item, _, err := log.Item(seq)
+			if err != nil {
+				return recordContent{}, err
+			}
+			if err := allowRecordItem(ctx, log.workspace, item); err != nil {
+				return recordContent{}, err
+			}
+		}
+		return sectionRecord(raw), nil
 	}
 
-	raw := log.RawItem(sessionstore.Sequence(a.Sequence))
-	if raw == nil {
-		return recordContent{}, fs.ErrNotExist
+	item, raw, err := log.Item(sessionstore.Sequence(a.Sequence))
+	if err != nil {
+		return recordContent{}, err
 	}
-	item := log.Items[a.Sequence-1]
+	return s.recordItemContent(ctx, log, a, item, raw)
+}
+
+func (s *Session) recordItemContent(ctx context.Context, log recordLog, a record.Address, item sessionstore.Item, raw []byte) (recordContent, error) {
 	switch a.Kind {
 	case record.SessionItem:
 		if err := allowRecordItem(ctx, log.workspace, item); err != nil {
@@ -310,25 +354,21 @@ func (s *Session) RecordFind(ctx context.Context, query record.Query) ([]record.
 	ctx = s.WithExecutionPolicy(ctx)
 	var matches []record.Match
 	_, err := s.walkRecordLogs(ctx, "", func(log recordLog) (bool, error) {
-		appendMatch := func(a record.Address, handle string, at time.Time, excerpt []byte, captured []byte) error {
+		appendMatch := func(a record.Address, handle string, at time.Time, excerpt []byte, load func() (recordContent, error)) error {
 			if err := context.Cause(ctx); err != nil {
 				return err
 			}
 			if !recordMatches(query, a, handle, at) {
 				return nil
 			}
-			content := memoryRecord(captured)
-			if captured == nil {
-				var err error
-				content, err = s.recordContent(ctx, log, a)
-				if err != nil {
-					if permission.Failure(err) != nil || errors.Is(err, record.ErrUnavailable) || errors.Is(err, fs.ErrNotExist) {
-						return nil
-					}
-					return err
+			content, err := load()
+			if err != nil {
+				if permission.Failure(err) != nil || errors.Is(err, record.ErrUnavailable) || errors.Is(err, fs.ErrNotExist) {
+					return nil
 				}
-				defer content.close()
+				return err
 			}
+			defer content.close()
 			if query.Text != "" {
 				text := []byte(query.Text)
 				found, err := content.contains(ctx, text)
@@ -346,31 +386,65 @@ func (s *Session) RecordFind(ctx context.Context, query record.Query) ([]record.
 			matches = append(matches, record.Match{Locator: a.Locator(), Kind: a.Kind, Handle: handle, At: at, Excerpt: slices.Clone(excerpt)})
 			return nil
 		}
-		for _, item := range log.Items {
-			if err := findRecordItem(log, query, item, appendMatch); err != nil {
+		if query.Kind != record.OperationOutput && query.Kind != record.OperationCheckpoint && query.Kind != record.ContextIndex {
+			err := log.WalkItems(ctx, func(at time.Time) bool { return recordTimeMatches(query, at) },
+				func(item sessionstore.Item, raw []byte) error {
+					return findRecordItem(log, query, item, func(a record.Address, handle string, at time.Time, excerpt, captured []byte) error {
+						return appendMatch(a, handle, at, excerpt, func() (recordContent, error) {
+							if captured != nil {
+								return memoryRecord(captured), nil
+							}
+							return s.recordItemContent(ctx, log, a, item, raw)
+						})
+					})
+				})
+			if err != nil {
 				return false, err
 			}
 		}
 		if query.Kind == "" || query.Kind == record.OperationOutput {
-			for i, op := range log.Operations {
-				streams := operation.RecordStreams(op)
-				if len(streams) == 0 {
-					continue
-				}
-				at := log.OperationTime(i)
+			err := log.WalkOperations(ctx, func(id operation.ID, typ operation.Type, status operation.Status, at time.Time) bool {
+				return terminal(status) && recordTimeMatches(query, at) && log.possibleOperationHandle(query, id, typ)
+			}, func(op operation.Operation, at time.Time) error {
 				handle := operationRecordHandle(op, log.handle)
-				for _, stream := range streams {
+				for _, stream := range operation.RecordStreams(op) {
 					a := record.Address{Session: string(log.ID), Kind: record.OperationOutput, Operation: string(op.ID), Stream: stream}
-					if err := appendMatch(a, string(handle), at, nil, nil); err != nil {
-						return false, err
+					if err := appendMatch(a, string(handle), at, nil, func() (recordContent, error) {
+						return s.operationRecordContent(ctx, log.ID, op, stream)
+					}); err != nil {
+						return err
 					}
 				}
+				return nil
+			})
+			if err != nil {
+				return false, err
 			}
 		}
 		if query.Kind == "" || query.Kind == record.OperationCheckpoint {
-			err := log.WalkOperationEvidence(func(e localfile.OperationEvidence) error {
-				op, _ := log.Operation(operation.ID(e.Address.Operation))
-				return appendMatch(e.Address, string(operationRecordHandle(op, log.handle)), e.At, []byte("operation"), e.Bytes)
+			handles := make(map[operation.ID]operation.ID)
+			err := log.WalkCheckpoints(ctx, func(a record.Address, typ operation.Type, at time.Time, raw *io.SectionReader) error {
+				id := operation.ID(a.Operation)
+				if !recordTimeMatches(query, at) || !log.possibleOperationHandle(query, id, typ) {
+					return nil
+				}
+				handle := log.handle
+				if typ == operation.TypeRemoteJob {
+					var known bool
+					if handle, known = handles[id]; !known {
+						// Checkpoints are attributed to the latest operation's
+						// handle, even when the selected checkpoint predates it.
+						op, err := log.Operation(id)
+						if err != nil {
+							return err
+						}
+						handle = operationRecordHandle(op, log.handle)
+						handles[id] = handle
+					}
+				}
+				return appendMatch(a, string(handle), at, []byte("operation"), func() (recordContent, error) {
+					return sectionRecord(raw), nil
+				})
 			})
 			return false, err
 		}
@@ -394,9 +468,17 @@ func defaultRecordExcerpt(ctx context.Context, a record.Address, content recordC
 
 func recordMatches(q record.Query, a record.Address, handle string, at time.Time) bool {
 	return (q.Kind == "" || q.Kind == a.Kind) &&
-		(q.Handle == "" || q.Handle == handle || q.Handle == a.Operation) &&
-		(q.From.IsZero() && q.Before.IsZero() || !at.IsZero() &&
-			(q.From.IsZero() || !at.Before(q.From)) && (q.Before.IsZero() || at.Before(q.Before)))
+		recordHandleMatches(q, handle, a.Operation) &&
+		recordTimeMatches(q, at)
+}
+
+func recordHandleMatches(q record.Query, handle, id string) bool {
+	return q.Handle == "" || q.Handle == handle || q.Handle == id
+}
+
+func recordTimeMatches(q record.Query, at time.Time) bool {
+	return q.From.IsZero() && q.Before.IsZero() || !at.IsZero() &&
+		(q.From.IsZero() || !at.Before(q.From)) && (q.Before.IsZero() || at.Before(q.Before))
 }
 
 type recordMatchFunc func(record.Address, string, time.Time, []byte, []byte) error

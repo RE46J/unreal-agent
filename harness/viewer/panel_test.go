@@ -2,14 +2,15 @@ package viewer
 
 import (
 	"context"
-
 	"errors"
-	"github.com/rivo/uniseg"
-	"github.com/unreallabsai/unreal-agent/harness/host"
-	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/rivo/uniseg"
+	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/session"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 )
 
 func TestPanelSelectionPagingAndStableRetry(t *testing.T) {
@@ -37,13 +38,20 @@ func TestPanelSelectionPagingAndStableRetry(t *testing.T) {
 	if projection.ParentID != "parent" || projection.Selected != "child" || projection.Transcript == nil || projection.TranscriptAfter != 1 || projection.Transcript.NextAfter != 2 {
 		t.Fatalf("structured projection lost paging/selection: %+v", projection)
 	}
+	redraw := p.Snapshot(time.Now())
+	if redraw.Version != projection.Version || redraw.Transcript == nil || &redraw.Transcript.Items[0] != &projection.Transcript.Items[0] {
+		t.Fatal("an unchanged page was decoded again for redraw")
+	}
 	projection.Transcript.Items = nil
 	projection.Rows[0].Operations = nil
 	if len(p.transcript.Items) == 0 {
 		t.Fatal("frontend snapshot mutated panel history")
 	}
 	controls.err = errors.New("connection lost")
-	text, ok = p.Command(t.Context(), "/child-send ask parent")
+	if text, ok = p.Command(t.Context(), "/child-send ask parent"); ok {
+		t.Fatal("people must not steer a child directly", text)
+	}
+	text, ok = p.Command(t.Context(), "/child-cancel no longer needed")
 	if !ok || !strings.Contains(text, "/child-retry") || len(controls.calls) != 1 {
 		t.Fatal(text)
 	}
@@ -133,5 +141,43 @@ func TestPanelTerminalColumnBounds(t *testing.T) {
 	empty := &Panel{client: NewClient(nil, New(Options{}), nil)}
 	if uniseg.StringWidth(empty.Render(2, 1)) > 2 {
 		t.Fatal("loading panel exceeded width")
+	}
+}
+
+// A history response can return after the frontend selected another child.
+type panelBlockedHistory struct {
+	*fakeReader
+	started, release chan struct{}
+}
+
+func (r *panelBlockedHistory) childHistory(ctx context.Context, id session.ID, after sessionstore.Sequence, _ int) (host.HistoryPage, error) {
+	close(r.started)
+	select {
+	case <-ctx.Done():
+		return host.HistoryPage{}, ctx.Err()
+	case <-r.release:
+		return view(id, "g", 1, input(after+1, "retired-page")).History, nil
+	}
+}
+
+func TestPanelDoesNotCacheHistoryAfterLeavingSelection(t *testing.T) {
+	c := controlClient(t, &fakeControls{})
+	must(t, c.Model.Select("child"))
+	r := &panelBlockedHistory{fakeReader: &fakeReader{}, started: make(chan struct{}), release: make(chan struct{})}
+	c.Reader = r
+	p := &Panel{client: c, parent: "parent", updates: make(chan struct{}, 1)}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.Command(t.Context(), "/child-history")
+	}()
+	<-r.started
+	if text, _ := p.Command(t.Context(), "/child parent"); text != "Selected parent" {
+		t.Fatal(text)
+	}
+	close(r.release)
+	<-done
+	if got := p.Snapshot(epoch); got.Selected != "parent" || got.Transcript != nil || p.MemorySnapshot().TranscriptItemSlots != 0 {
+		t.Fatalf("hidden child's response occupied the panel page: %+v", got)
 	}
 }

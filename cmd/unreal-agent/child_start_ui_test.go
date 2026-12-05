@@ -23,7 +23,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 )
 
-// Only the child command's Inspect/Extension go through the fake local gateway.
+// Only the child command's Version/Extension go through the fake local gateway.
 // The parent subscription stays inert, and any public submission is a failure.
 type childCommandClient struct {
 	*gateway.Client
@@ -69,8 +69,8 @@ func TestPastedMultilineChildCommandReachesProductionStartHandler(t *testing.T) 
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
-		case "/v1/inspect":
-			body, e := json.Marshal(struct{ View host.View }{view})
+		case "/v1/version":
+			body, e := json.Marshal(struct{ Version host.ObservationVersion }{host.ObservationVersion{Generation: view.Generation}})
 			if e != nil {
 				t.Error(e)
 			}

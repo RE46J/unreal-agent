@@ -394,7 +394,7 @@ func TestSavedOperationChangedStateKeepsFullWireAndPublicDetachment(t *testing.T
 		t.Fatal(err)
 	}
 	afterSave := time.Now()
-	if len(s.operations) != 1 || !reflect.DeepEqual(s.operations[changed.ID], want) || len(events) != 1 {
+	if len(s.operations) != 0 || len(s.terminalOperations) != 1 || len(events) != 1 {
 		t.Fatal("changed checkpoint was not saved and published exactly once")
 	}
 	public := <-events
@@ -432,17 +432,17 @@ func TestSavedOperationChangedStateKeepsFullWireAndPublicDetachment(t *testing.T
 		source.Offset != int64(len(encoded)-len(wire)-1) {
 		t.Fatalf("terminal checkpoint locator does not address its canonical bytes: %+v (%v)", source, err)
 	}
-	view, err := s.Inspect(0, 1)
-	if err != nil || len(view.Operations) != 1 || !reflect.DeepEqual(view.Operations[0], want) {
-		t.Fatal("changed checkpoint public view differs", err)
+	checkpoint, ok := s.Operation(changed.ID)
+	if !ok || !reflect.DeepEqual(checkpoint, want) {
+		t.Fatal("changed checkpoint public lookup differs")
 	}
-	for _, exposed := range []*operation.Operation{&changed, public.Operation, &view.Operations[0]} {
+	for _, exposed := range []*operation.Operation{&changed, public.Operation, &checkpoint} {
 		exposed.State[0] = '['
 		exposed.Execution.Dependencies[0] = "changed"
 		exposed.Idempotence.Idempotency[0] = '['
 	}
-	if !reflect.DeepEqual(s.operations[initial.ID], want) || len(events) != 0 {
-		t.Fatal("incoming/event/Inspect mutation changed owner or republished state")
+	if got, ok := s.Operation(initial.ID); !ok || !reflect.DeepEqual(got, want) || len(events) != 0 {
+		t.Fatal("incoming/event/Operation mutation changed owner or republished state")
 	}
 	resumed, err := store.Resume(t.Context(), id)
 	if err != nil || len(resumed.Operations) != 1 || !reflect.DeepEqual(resumed.Operations[0], want) {

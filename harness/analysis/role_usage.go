@@ -38,21 +38,25 @@ func (m *modelCallUsage) add(a *Accumulator, observed bool) {
 		m.missingCall()
 	}
 	for _, request := range a.context.requests {
-		if !request.countKnown {
-			m.missingCall()
-			continue
-		}
-		m.calls.add(1, "measured")
-		if input := request.usage.Input; input != nil && *input >= 0 {
-			m.input.add(float64(*input), "measured")
-		} else {
-			m.input.Unknown++
-		}
+		m.request(request.countKnown, request.usage.Input)
 	}
 	for _, turn := range a.context.invocations {
 		if turn.latest == nil && turn.single == nil {
 			m.missingCall()
 		}
+	}
+}
+
+func (m *modelCallUsage) request(known bool, input *int64) {
+	if !known {
+		m.missingCall()
+		return
+	}
+	m.calls.add(1, "measured")
+	if input != nil && *input >= 0 {
+		m.input.add(float64(*input), "measured")
+	} else {
+		m.input.Unknown++
 	}
 }
 
@@ -74,7 +78,7 @@ func (t *Tree) roleUsage(sessions []SessionMetric) []RoleUsage {
 		if byRole[role] == nil {
 			byRole[role] = &modelCallUsage{}
 		}
-		byRole[role].add(node.acc, node.observed)
+		node.addModelCalls(byRole[role], node.observed)
 	}
 	rows := make([]RoleUsage, 0, len(byRole))
 	for _, role := range slices.Sorted(maps.Keys(byRole)) {

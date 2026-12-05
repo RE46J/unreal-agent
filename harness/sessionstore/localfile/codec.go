@@ -115,7 +115,7 @@ type historyItemJSON sessionstore.Item
 // The writer emits Kind before Data. For the common large record, decode the
 // typed response in the enclosing pass. The ordinary union decoder still
 // handles reordered fields, legacy layouts and detailed validation errors.
-func decodeResponseItem(line []byte) (itemRecord, bool) {
+func decodeResponseItem(line []byte, opts ...json.Options) (itemRecord, bool) {
 	if !bytes.HasPrefix(line, []byte(`{"type":"item","data":{"Item":{"Sequence":`)) ||
 		!bytes.Contains(line[:min(len(line), 160)], []byte(`,"Kind":"model_response","Data":`)) {
 		return itemRecord{}, false
@@ -130,7 +130,7 @@ func decodeResponseItem(line []byte) (itemRecord, bool) {
 			Operations []operation.Operation
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(line, &envelope); err != nil ||
+	if err := json.Unmarshal(line, &envelope, opts...); err != nil ||
 		envelope.Type != recordItem || envelope.Data.Item.Kind != sessionstore.ItemModelResponse || envelope.Data.Item.Data == nil {
 		return itemRecord{}, false
 	}
@@ -160,6 +160,10 @@ func decodeSessionHeader(data jsontext.Value) (session.Session, error) {
 }
 
 func replayLog(encoded []byte, value storedState, start int64, index *restoreIndex) (storedState, int64, error) {
+	return replayMeasuredLog(encoded, value, start, index, nil)
+}
+
+func replayMeasuredLog(encoded []byte, value storedState, start int64, index *restoreIndex, readStats *SnapshotReadStats) (storedState, int64, error) {
 	lastNewline := bytes.LastIndexByte(encoded, '\n')
 	if lastNewline < 0 {
 		return storedState{}, 0, fmt.Errorf("session log has no committed records")
@@ -200,6 +204,9 @@ func replayLog(encoded []byte, value storedState, start int64, index *restoreInd
 			}
 			value = newStoredState(header.ID, header.CreatedAt)
 		case recordItem:
+			if readStats != nil {
+				readStats.ItemRecordBytes += offset - recordOffset
+			}
 			if atStart {
 				return storedState{}, 0, fmt.Errorf("session record must be first")
 			}
@@ -209,23 +216,8 @@ func replayLog(encoded []byte, value storedState, start int64, index *restoreInd
 				}
 			}
 			wantSequence := sessionstore.Sequence(itemCount + 1)
-			if itemValue.Item.Sequence != wantSequence {
-				return storedState{}, 0, fmt.Errorf(
-					"item %d has sequence %d, want %d",
-					itemCount,
-					itemValue.Item.Sequence,
-					wantSequence,
-				)
-			}
-			if itemValue.Item.RecordedAt.IsZero() {
-				return storedState{}, 0, fmt.Errorf("item %d recorded time is zero", itemCount)
-			}
-			if itemValue.Item.Kind != sessionstore.ItemToolCallStatus && len(itemValue.Operations) != 0 {
-				return storedState{}, 0, fmt.Errorf(
-					"item %d of kind %q initializes operations",
-					itemCount,
-					itemValue.Item.Kind,
-				)
+			if err := validateItemRecord(itemValue, wantSequence); err != nil {
+				return storedState{}, 0, err
 			}
 			itemCount++
 			if itemValue.Item.Kind == sessionstore.ItemFork {
@@ -256,10 +248,6 @@ func replayLog(encoded []byte, value storedState, start int64, index *restoreInd
 
 	replayedItems := len(value.Items)
 	value.Items = slices.Grow(value.Items, itemCount-replayedItems)
-	var metrics *sessionstore.ContextFacts
-	if index != nil {
-		metrics = index.contextFacts
-	}
 	for recordIndex, record := range records {
 		switch record.Type {
 		case recordItem:
@@ -275,10 +263,16 @@ func replayLog(encoded []byte, value storedState, start int64, index *restoreInd
 				}
 				continue
 			}
+			previousCount := len(value.Operations)
 			if err := replayItem(&value, record.Item); err != nil {
 				return storedState{}, 0, fmt.Errorf("apply item %d: %w", itemIndex, err)
 			}
-			if err := value.observeItem(record.Item, metrics); err != nil {
+			if readStats != nil {
+				for _, op := range value.Operations[previousCount:] {
+					readStats.StateBytes += int64(len(op.State))
+				}
+			}
+			if err := value.observeItem(record.Item); err != nil {
 				return storedState{}, 0, fmt.Errorf("observe item %d: %w", itemIndex, err)
 			}
 			if index != nil {
@@ -291,7 +285,13 @@ func replayLog(encoded []byte, value storedState, start int64, index *restoreInd
 					recordIndex+2,
 				)
 			}
-			if err := value.applyOperationRecord(record.Operation, record.offset, metrics); err != nil {
+			if readStats != nil {
+				op := record.Operation.Operation
+				if pos, ok := value.operationPositions[op.ID]; ok {
+					readStats.StateBytes += int64(len(op.State)) - int64(len(value.Operations[pos].State))
+				}
+			}
+			if err := value.applyOperationRecord(record.Operation, record.offset); err != nil {
 				return storedState{}, 0, fmt.Errorf("apply operation record: %w", err)
 			}
 			if index != nil {
@@ -302,10 +302,20 @@ func replayLog(encoded []byte, value storedState, start int64, index *restoreInd
 			}
 		}
 	}
-	if metrics != nil {
-		metrics.Through = value.itemSequence
-	}
 	return value, committedSize, nil
+}
+
+func validateItemRecord(r itemRecord, want sessionstore.Sequence) error {
+	if r.Item.Sequence != want {
+		return fmt.Errorf("item %d has sequence %d, want %d", want-1, r.Item.Sequence, want)
+	}
+	if r.Item.RecordedAt.IsZero() {
+		return fmt.Errorf("item %d recorded time is zero", want-1)
+	}
+	if r.Item.Kind != sessionstore.ItemToolCallStatus && len(r.Operations) != 0 {
+		return fmt.Errorf("item %d of kind %q initializes operations", want-1, r.Item.Kind)
+	}
+	return nil
 }
 
 func replayItem(state *storedState, record itemRecord) error {

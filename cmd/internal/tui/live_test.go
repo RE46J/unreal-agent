@@ -525,21 +525,20 @@ func TestLivePhase2ToolsStayAtStepAndCollapseOnlyCompleted(t *testing.T) {
 	}
 	f := RenderFrame(m.Snapshot(), plainUI(), 80, 30)
 	text := frameText(f)
-	for _, want := range []string{"[ ✓ read one.go ] [ ✓ read two.go ]", "[ ✗ edit three.go 失敗 ]", "revision mismatch", "[ ▸ SubagentStart child task ]"} {
+	// The main agent's own tool runs fold into the background line; only the
+	// child dispatch stays as a chip (2026-11-29).
+	for _, want := range []string{"ツール3回", "[ ▸ SubagentStart child task ]"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q: %s", want, text)
 		}
 	}
-	if strings.Contains(text, "hidden-op") || strings.Contains(text, "SECRET") || strings.Count(text, "SubagentStart child task") != 1 || strings.Count(text, "edit three.go") != 1 {
+	if strings.Contains(text, "hidden-op") || strings.Contains(text, "SECRET") || strings.Count(text, "SubagentStart child task") != 1 || strings.Contains(text, "read one.go") || strings.Contains(text, "edit three.go") {
 		t.Fatal(text)
 	}
-	if strings.Index(text, "✓ read") < strings.Index(text, "I will inspect") {
-		t.Fatal("receipt before step")
-	}
-	op := ops[2]
+	op := ops[3]
 	op.Status = operation.StatusCanceled
 	s := m.Snapshot()
-	s.Operations[2] = op
+	s.Operations[3] = op
 	if !strings.Contains(frameText(RenderFrame(s, plainUI(), 80, 30)), "取消") {
 		t.Fatal("canceled hidden")
 	}
@@ -609,21 +608,74 @@ func TestLivePhase1ConversationWordsCJKGraphemesCodeAndMarkdown(t *testing.T) {
 		t.Fatalf("word split: %#v", words)
 	}
 	s, u := idleSnapshot(), plainUI()
-	s.Entries = []Entry{{Role: "you", Text: "# raw **bold** `code`"}, {Role: "agent", Text: "# Heading\n**bold** [docs](url)\n```go\n    abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\n```"}}
+	u.Theme = Theme{}
+	s.Entries = []Entry{{Role: "you", Text: "# raw **bold** `code`"}, {Role: "agent", Text: "# Heading\n**bold** [docs](url) `x`\n```go\n    abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\n```"}}
 	f := RenderFrame(s, u, 44, 30)
+	for i, row := range f.Lines {
+		f.Lines[i] = sgrRE.ReplaceAllString(row, "")
+	}
 	bounds(t, f, 44, 30)
 	text := frameText(f)
-	for _, want := range []string{"# raw **bold** `code`", "Heading", "bold docs (url)", "```go", "↪"} {
+	for _, want := range []string{"# raw **bold** `code`", "● Heading", "bold docs (url) x", "\n  go\n", "↪     "} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q: %s", want, text)
 		}
 	}
-	body := entryBody(s.Entries[1], 20, Theme{})
-	if body[0].text[0].style != strong || body[2].text[0].style != meta {
-		t.Fatal("heading/fence styles lost")
+	if strings.Contains(text, "# Heading") || strings.Contains(text, "```") {
+		t.Fatalf("colored headings or fences retained their Markdown markers: %s", text)
 	}
-	if table := entryBody(Entry{Role: "agent", Text: "| **literal** | [text](url) |"}, 70, Theme{}); table[0].text.plain() != "| **literal** | [text](url) |" {
-		t.Fatal("unsupported table transformed")
+
+	const (
+		codeFirst = "    abcdefghijklmnop"
+		codeRest  = "    qrstuvwxyzabcdef\n    ghijklmnopqrstuv\n    wxyz"
+	)
+	for _, tc := range []struct {
+		name  string
+		theme Theme
+		want  string
+		start int // index of the first code content row
+	}{
+		{"color", Theme{}, "Heading\nbold docs (url) x\ngo\n" + codeFirst + "\n" + codeRest, 3},
+		{"NO_COLOR", Theme{NoColor: true}, "Heading\nbold docs (url) `x`\n```go\n" + codeFirst + "\n" + codeRest + "\n```", 3},
+		{"plain", Theme{Plain: true}, "# Heading\n**bold** [docs](url)\n`x`\n```go\n" + codeFirst + "\n" + codeRest + "\n```", 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := entryBody(s.Entries[1], 20, tc.theme)
+			var rows []string
+			for i, row := range body {
+				rows = append(rows, row.text.plain())
+				wantSeam := ""
+				if i > tc.start && i <= tc.start+3 {
+					wantSeam = "↪"
+				}
+				if row.text.width() > 20 || row.seam != wantSeam {
+					t.Fatalf("body row %d: width=%d, seam=%q (want width <= 20, seam=%q)", i, row.text.width(), row.seam, wantSeam)
+				}
+			}
+			if got := strings.Join(rows, "\n"); got != tc.want {
+				t.Fatalf("body: got %q, want %q", got, tc.want)
+			}
+			if tc.theme.Plain {
+				return
+			}
+			heading := body[0].text.paint(tc.theme)
+			if heading != "\x1b[1;4mHeading\x1b[0m" && heading != "\x1b[4;1mHeading\x1b[0m" {
+				t.Fatalf("level-1 heading is not bold and underlined: %q", heading)
+			}
+			if body[2].text[0].style != meta {
+				t.Fatal("language label or fence line lost its faint style")
+			}
+			if !tc.theme.NoColor {
+				for _, i := range []int{1, tc.start} {
+					if got := body[i].text.paint(tc.theme); !strings.Contains(got, "\x1b[36m") {
+						t.Fatalf("missing code color in row %d: %q", i, got)
+					}
+				}
+			}
+		})
+	}
+	if rows := entryBody(Entry{Role: "agent", Text: "| **literal** | [text](url) |"}, 70, Theme{}); rows[0].text.plain() != "| literal | text (url) |" {
+		t.Fatal("a pipe-prefixed paragraph without a delimiter did not use normal inline rendering")
 	}
 }
 

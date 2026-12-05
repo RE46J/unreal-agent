@@ -176,16 +176,32 @@ Codex 無効・自動検出なしの Host でも、利用可能な Go または 
 - キーは要求ごとに管理ストア（`~/.local/state/unreal-agent/credentials`）から読みます。保存し直した
   場合は、Host を起動し直さなくてよいです。
 - 通常の Host は、起動時に必ず `https://opencode.ai` を通信の許可に加えます（設定ファイルには
-  書きません）。この許可を使うのはモデルへの要求と子の設定の確認だけで、AI が使うツールには関係
+  書きません）。この許可を使うのはモデルへの要求、利用枠の照会と子の設定の確認で、AI が使うツールには関係
   しません。キーがなければ何も送りません。
 
 ### 課金額と課金区分
 
-各 Responses の `usage.opencode` に `allowance`（消費した USD 枠）、`list_cost`（USD の定価）、`billing_source` があれば、応答の使用量に記録します。旧記録では保存済みの `Usage.Raw.opencode` を読みます。フィールドがない額は不明です。
+各 Responses の `response.usage.opencode` に `allowance`、`list_cost`、`billing_source` があれば、応答の使用量に記録します。旧記録では保存済みの `Usage.Raw.opencode` を読みます。額が報告されなければ不明です。[公式の Inference API（Cost）](https://opencode.ai/docs/console/api/inference/#cost) では、`allowance` はそのリクエストを Go の枠に計上した量（プランの月間枠の米ドル単位）、`list_cost` はモデルの定価（米ドル）、`billing_source` は課金区分です。`allowance` は枠の残りでも、残高からの従量請求額（`usage.cost`）でもありません。
 
 2026-11-24 の観測では、課金区分が `go` から `go-plus` に切り替わり、`allowance` と `list_cost` の比が 0.60 から 1.20 に変わりました。倍率は応答ごとに異なり得ます。`unreal-agent usage` と `/analyze` の **Usage** で、記録された区分別の実額と呼出単価を比較できます。
 
 [English billing notes](opencode-go-billing.md)
+
+### 提供元の利用枠と残り
+
+[公式 Go 文書](https://opencode.ai/docs/console/go/#usage) では、有料モデル間で利用枠を共有します。[提供元の表](https://opencode.ai/console/go#limits) のモデル別 **Monthly limit** は、そのモデルだけを使った場合の月間枠で、契約の月額料金や現在の残量とは別です。Unreal は上限表を内蔵せず、利用者に上限の設定も求めません。
+
+推論とは別の公式 `GET https://opencode.ai/inference/go/v1/usage` が、Go / Go Plus の有効なキー（契約者の personal API key または service account key）に対し、各窓の `status`（`ok` / `rate-limited`）、`percent`（使用済み、整数 0–100）、`resetsAt`（ISO 8601）を返す仕様です。
+
+| API の窓 | 公式仕様での枠とリセット |
+| --- | --- |
+| `usage.rolling`（5時間） | 月間枠の20%。最初に枠を消費してから5時間。窓が未開始のときは照会時点の5時間後が `resetsAt`。 |
+| `usage.weekly`（週） | 月間枠の50%。月曜 00:00 UTC にリセット。 |
+| `usage.monthly`（月） | 新しい有料契約期間の開始時にリセット（暦月の月初とは限らない）。 |
+
+明示選択された OpenCode Go 接続で、論理的な推論呼び出し（`Respond`）が実際の HTTP 応答を受けて終了したあと、同じ接続先（オリジン）・同じキーで Usage GET を行います。推論側で再試行しても、Session が背景処理を受け付けたときに背景で1回だけです。成功応答に限らず、利用枯渇として扱った HTTP 応答も対象です。HTTP 応答を一度も受けなかった場合やキャンセル済みの場合は照会しません。Usage GET は再試行せず、取得失敗の警告も出しません。推論の結果・既存の再試行や待機・接続選択・Extra Usage の設定は変えません。
+
+有効な窓の観測はその Session に記録します。TUI 下段には `100 - percent` の残りだけを表示し、リセット時刻は `/analyze` の **Subscription usage** に表示します。公式サンプルの使用済み 30/100/50% なら、下段は `OpenCode Go 5h 残り70% · 週 残り0% · 月 残り50%` です。取得できなかった窓に数値を補わず、リセット前の既存の観測はそのまま残します。未観測やリセット時刻を過ぎた値は、現在の 0% や 100% として表示しません。この API の実応答や Web Console との一致は今回未確認です。
 
 ### 上限とエラー
 
@@ -193,7 +209,7 @@ Codex と同じ経路に乗せます。ただし共通の再試行の判定は�
 OpenAI の名前で固定されています。OpenCode が枯渇を別のコードで返すと一時的な制限と判定され、子が枠の
 回復まで再試行を続け、親にも通知が届きません。そのため `opencodego` で、枯渇を示すエラーを
 `usage_limit_reached` に変換します。形式が分かるまでの暫定として、429 で `Retry-After` が既存の上限
-（30 秒）を超えるものを枯渇として扱います。
+（30 秒）を超えるものを枯渇として扱います。`usage_limit_reached` は Unreal 内部の正規化名で、提供元の推論 API がこの名前を返すかは未確認です。別の Usage GET が返す `rate-limited` はメーターの値であって推論の HTTP エラーではありません。公式文書の HTTP 401（有効なキーなし）・403（Go 対象外）も Usage GET の仕様です。
 
 | | 一時的な制限 | 利用枠の枯渇 |
 | --- | --- | --- |
@@ -226,7 +242,7 @@ OpenAI の名前で固定されています。OpenCode が枯渇を別のコー�
 | effort | `low`、`medium`、`high`、`xhigh`、`max` のすべてを受け付け、応答にもそのまま返った |
 | 使用量 | `usage.input_tokens` はキャッシュ分を含む合計。`reasoning_tokens` は推論要約があっても常に 0 |
 | `opencode.allowance` | `response.usage.opencode.allowance` に 1 回分の数値。同じ場所に `billing_source`、`list_cost`、`tokens` がある |
-| 応答ヘッダー | 上限や残量を示すヘッダーはない。`X-Opencode-Log-Id`、`X-Zen-Model` がある |
+| 応答ヘッダー | 成功した10応答では上限や残量を示すヘッダーは観測されなかった。`X-Opencode-Log-Id`、`X-Zen-Model` は観測した |
 
 ここから分かったこと:
 
@@ -267,6 +283,8 @@ OpenAI の名前で固定されています。OpenCode が枯渇を別のコー�
 | `cmd/unreal-agent` の `TestLiveOpenCodeGoThroughHost` | 実際のモデル一覧を読み、Host で 1 ターン送る | 1 回 |
 | `cmd/unreal-agent` の `TestLiveOpenCodeGoSubagentsThroughHost` | `lead` と worker を一周させる | 20 回まで |
 
+表の回数は推論 Responses の回数です。子の実機テスト用プロキシは Usage GET にローカルで HTTP 404 を返し、外へ転送せず推論の回数にも含めません。通常 Host を使う `TestLiveOpenCodeGoThroughHost` は、実行時に通常の背景照会も行い得ます。Usage API から Session の記録・TUI 下段への経路は、公式サンプルを使う別の偽 HTTP 試験の対象で、実 Usage API を検証する試験ではありません。
+
 ## 未確認事項
 
 2026-11-02 の接続検証で確かめた項目は「確認済み」とし、詳細は「接続検証（2026-11-02）」に書きました。
@@ -282,9 +300,8 @@ OpenAI の名前で固定されています。OpenCode が枯渇を別のコー�
 - 未確認: 画像入力（`images` は宣言していない）
 - 未確認: 途中の system メッセージがどう渡るか。user ターン内の文として渡っている可能性が高い。
   Unreal は途中に system を送らないので影響しない
-- 未確認: 上限到達時のエラー形式
-- 確認済み: `opencode.allowance` の位置と形式（`response.usage.opencode.allowance`、1 回分の数値）。
-  値の意味（利用枠から使った米ドル額か）は未確認
+- 公式文書で確認済み・実応答は未確認: Usage API の 3 窓と `rate-limited`、認証の 401 / 403。実契約での値や Web Console との一致、推論で枠が尽きたときの HTTP ステータス・エラー本文・`Retry-After` は未確認
+- 過去の実機で確認済み: `opencode.allowance` の位置と形式（`response.usage.opencode.allowance`、1 回分の数値）。値の定義は公式 Inference API の Cost 節で確認済み。枠全体の使用済み%は別の Usage API の値
 - 未確認: Linux での保存手順（`read -rs`）は、実際には試していない
 - 確認済み: 実際の API で、Flash の `lead` が `worker-low` を起動し、その報告を受けて終われる（2026-11-04。
   設計者の役はテストが担った）

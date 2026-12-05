@@ -7,10 +7,16 @@ import (
 	"strings"
 	"time"
 
+	"github.com/unreallabsai/unreal-agent/cmd/internal/tui/markdown"
+	"github.com/unreallabsai/unreal-agent/cmd/internal/tui/terminaltext"
+	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
+	"github.com/unreallabsai/unreal-agent/harness/subagent/identity"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
+	"github.com/unreallabsai/unreal-agent/internal/secretguard"
 )
 
 func children(u UIState, s Snapshot) []viewer.Row {
@@ -136,8 +142,31 @@ func focusRows(r viewer.Row, rows []viewer.Row, s Snapshot, u UIState, l layout)
 		value += "  " + elapsed
 	}
 	out := []line{l.gutter("子", u.Theme.symbol("›", "*"), textLine(tail(value, l.text, u.Theme), strong))}
-	add := func(label, text string, style style) {
-		out = append(out, l.gutter("", "", joined(textLine(label+"  ", meta), textLine(tail(protectedCardText(text), max(0, l.text-textLine(label, meta).width()-2), u.Theme), style))))
+	available := func(label string) int { return max(0, l.text-textLine(label, meta).width()-2) }
+	addRow := func(label, text string, st style) {
+		out = append(out, l.gutter("", "", joined(textLine(label+"  ", meta), textLine(tail(text, available(label), u.Theme), st))))
+	}
+	add := func(label, text string, st style) {
+		addRow(label, protectedCardText(text), st)
+	}
+	addModel := func(label, prefix, text, suffix string, st style, foldSpace bool) {
+		original := text
+		if foldSpace {
+			original = strings.Join(strings.Fields(text), " ")
+		}
+		// Keep the existing protection decision on the original complete row,
+		// before removing syntax or shortening the model text.
+		original = prefix + original + suffix
+		if secretguard.Sensitive(original) {
+			addRow(label, "[protected]", st)
+			return
+		}
+		if u.Theme.Plain {
+			addRow(label, SafeText(original), st)
+			return
+		}
+		width := max(0, available(label)-textLine(prefix, normal).width())
+		addRow(label, prefix+markdown.Preview(terminaltext.Clean(text), width, foldSpace)+suffix, st)
 	}
 	if page := u.Viewer.Transcript; page != nil && u.Viewer.Selected == r.ID {
 		more := "履歴の末尾"
@@ -149,7 +178,12 @@ func focusRows(r viewer.Row, rows []viewer.Row, s Snapshot, u UIState, l layout)
 		for _, item := range page.Items {
 			for _, entry := range projectEntries(item, &scopes) {
 				if entry.Text != "" {
-					add(fmt.Sprint(item.Sequence), focusRole(entry.Role)+"  "+strings.Join(strings.Fields(entry.Text), " "), normal)
+					label, prefix := fmt.Sprint(item.Sequence), focusRole(entry.Role)+"  "
+					if entry.Role == "agent" || entry.Role == "peer" && childHistoryPeerIsModel(item) {
+						addModel(label, prefix, entry.Text, "", normal, true)
+					} else {
+						add(label, prefix+strings.Join(strings.Fields(entry.Text), " "), normal)
+					}
 				}
 				for _, c := range entry.Calls {
 					name := c.Name
@@ -165,7 +199,11 @@ func focusRows(r viewer.Row, rows []viewer.Row, s Snapshot, u UIState, l layout)
 	}
 	if observed(r) {
 		if r.Activity != "" {
-			add("活動", r.Activity, normal)
+			if r.ActivityIsModel {
+				addModel("活動", "", r.Activity, "", normal, false)
+			} else {
+				add("活動", r.Activity, normal)
+			}
 		}
 		if len(r.Operations) > 0 {
 			counts := map[string]int{}
@@ -202,9 +240,10 @@ func focusRows(r viewer.Row, rows []viewer.Row, s Snapshot, u UIState, l layout)
 		}
 	}
 	if f := r.Finish; f != nil {
-		add("終了報告", fmt.Sprintf("%s: %s  変更%d件, テスト%d件, 支障%d件", word, f.Summary, len(f.ChangedFiles), len(f.Tests), len(f.Blockers)), st)
+		counts := fmt.Sprintf("  変更%d件, テスト%d件, 支障%d件", len(f.ChangedFiles), len(f.Tests), len(f.Blockers))
+		addModel("終了報告", word+": ", f.Summary, counts, st, false)
 		if len(f.Blockers) > 0 {
-			add("支障", f.Blockers[0], warningStyle)
+			addModel("支障", "", f.Blockers[0], "", warningStyle, false)
 		}
 	} else {
 		add("終了報告", "未記録", meta)
@@ -219,9 +258,22 @@ func focusRows(r viewer.Row, rows []viewer.Row, s Snapshot, u UIState, l layout)
 	if len(other) > 0 {
 		add("ほか", strings.Join(other, "  "), meta)
 	}
-	add("", "/child-send TEXT  /child-cancel  /child-history  /child ID", meta)
+	add("", "/child-cancel  /child-history  /child ID", meta)
 	return out
 }
+
+// SendParent produces send: peer input from a child to its parent. A send:
+// in the reverse direction may instead carry user text from a Host control.
+func childHistoryPeerIsModel(item host.HistoryItem) bool {
+	input, ok := item.Data.(inbox.Input)
+	if !ok || !strings.HasPrefix(string(input.ID), "send:") {
+		return false
+	}
+	peer, err := input.DecodePeerMessage()
+	return err == nil && (peer.Kind == "message" || peer.Kind == "progress") &&
+		peer.Sender == string(identity.ChildID(session.ID(peer.Target), operation.ID(peer.Handle)))
+}
+
 func focusRole(role string) string {
 	switch role {
 	case "you":
@@ -267,10 +319,18 @@ func childDock(s Snapshot, u UIState, l layout, compact bool) []line {
 		}
 	}
 	marks := marksFor(u, s)
-	// Finished children leave the dock; only failures stay in view.
+	// Finished children leave the dock. A failure stays in view for a while
+	// so it is noticed, then leaves too. A failure with no known end time is
+	// an old child the viewer no longer follows (only its parent operation is
+	// known), so it is not shown. /children and the Orchestration view keep
+	// every child.
 	rows = slices.DeleteFunc(slices.Clone(rows), func(r viewer.Row) bool {
 		state := childVisualState(r, s)
-		return state.ended() && state != stateFailed
+		if state == stateFailed {
+			ended := childEndedAt(r)
+			return ended.IsZero() || !u.Now.IsZero() && u.Now.Sub(ended) > failureDockTime
+		}
+		return state.ended()
 	})
 	if len(rows) == 0 {
 		return nil
@@ -347,4 +407,20 @@ func childRail(s Snapshot, u UIState, l layout, height int) []line {
 	}
 	out, _, _ := workCardPane(snapshot, u, l.rail, height-len(detail), true)
 	return append(out, detail...)
+}
+
+// failureDockTime is how long a failed child stays in the dock after it ended.
+const failureDockTime = 30 * time.Minute
+
+// childEndedAt is the latest recorded end of a child: its finish report, its
+// end record or its last canonical activity; zero when none is known.
+func childEndedAt(r viewer.Row) time.Time {
+	at := r.LastActivityAt
+	if r.Finish != nil && r.Finish.RecordedAt.After(at) {
+		at = r.Finish.RecordedAt
+	}
+	if r.End != nil && r.End.EndedAt.After(at) {
+		at = r.End.EndedAt
+	}
+	return at
 }

@@ -39,15 +39,16 @@ func (p contextPosition) dimensions() ContextDimensions {
 }
 
 type contextWindowLog struct {
-	key        ContextDimensions
-	at         time.Time
-	sequence   sessionstore.Sequence
-	open       string
-	boundary   *sessionstore.WindowBoundary
-	pending    *contextstate.PendingCounts
-	compaction *contextCompactionLog
-	l3Covered  bool
-	hasTurn    bool
+	key          ContextDimensions
+	at           time.Time
+	sequence     sessionstore.Sequence
+	open         string
+	boundary     *sessionstore.WindowBoundary
+	previousTail bool
+	pending      *contextstate.PendingCounts
+	compaction   *contextCompactionLog
+	l3Covered    bool
+	hasTurn      bool
 }
 
 type contextTurnLog struct {
@@ -286,12 +287,12 @@ func (m *contextReplay) contextRecord(seq sessionstore.Sequence, at time.Time, k
 		} else {
 			w = m.startWindow(at, seq, key, "window start")
 		}
-		w.boundary = c.Window
+		w.observeBoundary(c.Window)
 		w.l3Covered = c.Window != nil && c.Window.RecentEventLimit != nil
 	case sessionstore.ContextWindowBoundary:
 		key.Strategy = contextengine.WindowThreeLayer
 		w := m.startWindow(at, seq, key, "rebuild")
-		w.boundary = c.Window
+		w.observeBoundary(c.Window)
 		w.l3Covered = c.Window != nil && c.Window.Tail != nil
 		_, raw, ok := strings.Cut(c.Text, "\n")
 		var state contextstate.State
@@ -347,6 +348,20 @@ func (m *contextReplay) contextRecord(seq sessionstore.Sequence, at time.Time, k
 			m.reads = append(m.reads, *c.RecordRead)
 		}
 	}
+}
+
+func (w *contextWindowLog) observeBoundary(boundary *sessionstore.WindowBoundary) {
+	if boundary == nil {
+		return
+	}
+	b := *boundary
+	if b.Tail != nil {
+		// Only coverage (not the previous tail's full locator index) is
+		// needed to interpret absent record reads as measured zeroes.
+		w.previousTail = b.Tail.Previous != nil
+		b.Tail = &sessionstore.WindowTail{Tokens: b.Tail.Tokens, Items: b.Tail.Items}
+	}
+	w.boundary = &b
 }
 
 func (m *contextReplay) cliCompaction(seq sessionstore.Sequence, at time.Time, key ContextDimensions, v llm.ConversationRecord) {

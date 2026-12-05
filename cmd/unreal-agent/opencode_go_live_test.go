@@ -122,7 +122,8 @@ const liveSubagentBudget = 20
 // liveOpenCodeGoProxy forwards OpenCode Go's model list and Responses from a
 // loopback endpoint to opencode.ai, so the test sees each request the Host
 // sends. It refuses the Responses past the budget without sending them. It
-// passes the key the Host sends on and never records it.
+// passes the key the Host sends on and never records it. Usage GET is
+// answered locally and does not count toward the Responses budget.
 type liveOpenCodeGoProxy struct {
 	t       *testing.T
 	forward *httputil.ReverseProxy
@@ -151,6 +152,10 @@ func newLiveOpenCodeGoProxy(t *testing.T) *liveOpenCodeGoProxy {
 }
 
 func (p *liveOpenCodeGoProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet && r.URL.Path == "/inference/go/v1/usage" {
+		http.NotFound(w, r)
+		return
+	}
 	switch r.URL.Path {
 	case "/inference/go/v1/models":
 		if r.Header.Get("Authorization") != "" {

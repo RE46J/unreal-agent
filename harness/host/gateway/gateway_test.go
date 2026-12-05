@@ -328,6 +328,59 @@ func TestBoundedExtensionAndLocalRequestBoundary(t *testing.T) {
 	}
 }
 
+func TestExtensionPagesReadsOneResponseAndRejectsTruncation(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		body      string
+		truncated bool
+		want      []string
+	}{
+		{name: "complete", body: "{\"First\":1}\n{\"Second\":2}\n", want: []string{`{"First":1}`, `{"Second":2}`}},
+		{name: "partial JSON", body: "{\"First\":1}\n{\"Second\":", truncated: true, want: []string{`{"First":1}`}},
+		{name: "partial HTTP after complete JSON", body: "{\"First\":1}\n", truncated: true, want: []string{`{"First":1}`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const query = `{"Action":"analyze_export"}`
+			c := NewClient("unused")
+			t.Cleanup(func() { _ = c.Close() })
+			requests := 0
+			c.http.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				requests++
+				defer r.Body.Close()
+				body, err := io.ReadAll(r.Body)
+				if err != nil || string(body) != query || r.Method != http.MethodPost || r.Host != "localhost" || r.URL.Path != "/v1/extension" || r.Header.Get("Origin") != "" {
+					t.Fatalf("unexpected extension request: %s %s %s, %v", r.Method, r.URL, body, err)
+				}
+				var reader io.Reader = strings.NewReader(tc.body)
+				if tc.truncated {
+					reader = io.MultiReader(reader, errReader{io.ErrUnexpectedEOF})
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(reader)}, nil
+			})
+			var pages []string
+			err := c.ExtensionPages(t.Context(), jsontext.Value(query), func(page jsontext.Value) error {
+				pages = append(pages, string(page))
+				return nil
+			})
+			var frameErr *Error
+			if tc.truncated {
+				if !errors.As(err, &frameErr) || frameErr.Code != "invalid_extension_frame" {
+					t.Fatalf("truncation not propagated: %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if requests != 1 || strings.Join(pages, "\n") != strings.Join(tc.want, "\n") {
+				t.Fatalf("received %v across %d requests, want %v in one", pages, requests, tc.want)
+			}
+		})
+	}
+}
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
 func TestGatewayHistoryBeforeRoundTrip(t *testing.T) {
 	_, client, _, _ := fixture(t)
 	v, err := client.Open(bounded(t), host.Create, "backward")

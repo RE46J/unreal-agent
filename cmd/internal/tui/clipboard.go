@@ -7,18 +7,20 @@ import (
 	"strings"
 )
 
+func writeClipboard(w io.Writer, text string) error {
+	return writeClipboardFrom(w, strings.NewReader(text))
+}
+
 // Keep the render loop's exclusive output ownership while encoding directly
 // into bounded buffers, rather than allocating the entire OSC 52 payload.
-func writeClipboard(w io.Writer, text string) error {
+func writeClipboardFrom(w io.Writer, source io.Reader) error {
 	out := bufio.NewWriterSize(w, 32*1024)
 	if _, err := out.WriteString("\x1b]52;c;"); err != nil {
 		return err
 	}
 	encoder := base64.NewEncoder(base64.StdEncoding, out)
-	// Hide strings.Reader.WriteTo, which would convert the entire string to
-	// []byte in one allocation when writing to the base64 encoder.
-	source := struct{ io.Reader }{strings.NewReader(text)}
-	if _, err := io.CopyBuffer(encoder, source, make([]byte, 24*1024)); err != nil {
+	// Hide WriterTo (e.g. strings.Reader's whole-string write) to keep writes bounded.
+	if _, err := io.CopyBuffer(encoder, struct{ io.Reader }{source}, make([]byte, 24*1024)); err != nil {
 		return err
 	}
 	if err := encoder.Close(); err != nil {

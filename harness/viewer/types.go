@@ -5,6 +5,8 @@ package viewer
 import (
 	"context"
 	"errors"
+	"time"
+
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
@@ -12,7 +14,6 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/projectinstructions"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
-	"time"
 )
 
 var (
@@ -28,6 +29,12 @@ type Reader interface {
 	Subscribe(context.Context, session.ID, sessionstore.Sequence, int, int) (host.Subscription, error)
 }
 
+// OperationReader supplies latest values for known IDs omitted from a page.
+// A missing canonical ID returns an error matching fs.ErrNotExist.
+type OperationReader interface {
+	Operation(context.Context, session.ID, operation.ID) (operation.Operation, error)
+}
+
 type topologyInspector interface {
 	InspectTopology(context.Context, session.ID, sessionstore.Sequence, int) (host.View, error)
 }
@@ -39,8 +46,8 @@ type ObservationReader interface {
 }
 
 // PagedObservationReader supplies a fixed canonical prefix, with complete
-// recent items and no Operation snapshot. Subscribe or Inspect at the final
-// cursor supplies current Operations and anything committed during the read.
+// recent items and page-scoped Operations. Subscribe or Inspect at the final
+// cursor catches anything committed during the read.
 type PagedObservationReader interface {
 	ObservePages(context.Context, session.ID, int, func(host.View) error) error
 }
@@ -127,6 +134,7 @@ type Row struct {
 	End                   *sessionstore.EndRecord `json:",omitzero"`
 	Failure               string
 	Activity              string
+	ActivityIsModel       bool            `json:",omitzero"`
 	ModelPhase            host.ModelPhase `json:",omitzero"`
 	UsageWaitUntil        time.Time       `json:",omitzero"`
 	CreatedAt             time.Time

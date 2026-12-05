@@ -49,13 +49,64 @@ func TestWorkCardsTitleOperationAndInternalMetadata(t *testing.T) {
 	}
 	for _, tc := range []struct{ activity, want string }{{"tool: Read AGENTS.md", "Read AGENTS.md"}, {"input: 質問", "受信: 質問"}, {"", ""}} {
 		r.Operations, r.Activity = nil, tc.activity
-		if got := currentChildOperation(*r); got != tc.want {
+		if got, isModel := currentChildOperation(*r); got != tc.want || isModel {
 			t.Fatalf("fallback %q = %q", tc.activity, got)
 		}
 	}
 	r.Generation, r.Cursor, r.Activity = "", 0, "unobserved activity"
-	if got := currentChildOperation(*r); got != "" {
+	if got, isModel := currentChildOperation(*r); got != "" || isModel {
 		t.Fatalf("unobserved operation = %q", got)
+	}
+}
+
+func TestWorkCardsMarkdownOnlyForModelActivity(t *testing.T) {
+	s, u := idleSnapshot(), childUI(2)
+	r := &u.Viewer.Rows[1]
+	r.Generation, r.Label = "observed", childPreviewRaw
+	r.Activity, r.ActivityIsModel = childPreviewRaw, true
+	r.ModelPhase = host.ModelStreaming
+	u.Viewer.Rows[2].ParentID = r.ID // exercise the status prefix as well
+	u.cache = &bodyCache{}
+	card := BuildOrchestration(s, u.Viewer, u.Now, 64).cards[1]
+	const width = 90
+	for _, tt := range []struct {
+		name  string
+		theme Theme
+		want  string
+	}{
+		{"default", Theme{}, childPreviewStyled},
+		{"no-color ASCII", Theme{NoColor: true, ASCII: true}, childPreviewStyled},
+		{"Plain", Theme{Plain: true}, childPreviewRaw},
+		{"default again", Theme{}, childPreviewStyled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			u.Theme = tt.theme
+			rows := cardRows(card, width, u, false)
+			if len(rows) != 2 || !strings.Contains(rows[0].plain(), childPreviewRaw) || !strings.Contains(rows[1].plain(), "生成中 / 子が作業中 / "+tt.want) {
+				t.Fatalf("title, status prefix or activity changed incorrectly: %s", plainRows(rows))
+			}
+			if strings.Contains(rows[1].plain(), childPreviewRaw) != tt.theme.Plain {
+				t.Fatalf("unexpected raw activity: %s", rows[1].plain())
+			}
+		})
+	}
+	u.Theme = Theme{}
+	for _, tc := range []struct{ activity, want string }{
+		{childPreviewRaw, childPreviewRaw},
+		{"tool: " + childPreviewRaw, childPreviewRaw},
+		{"input: " + childPreviewRaw, "受信: " + childPreviewRaw},
+	} {
+		r.Activity, r.ActivityIsModel = tc.activity, false
+		card := BuildOrchestration(s, u.Viewer, u.Now, 64).cards[1]
+		if text := cardRows(card, width, u, false)[1].plain(); !strings.Contains(text, " / "+tc.want) || strings.Contains(text, childPreviewStyled) {
+			t.Fatalf("non-model activity = %q, want raw %q", text, tc.want)
+		}
+	}
+	r.ActivityIsModel = true
+	r.Operations = []viewer.OperationRow{{ID: "read", Tool: "Read", Target: childPreviewRaw, Status: operation.StatusReady}}
+	card = BuildOrchestration(s, u.Viewer, u.Now, 64).cards[1]
+	if text := cardRows(card, width, u, false)[1].plain(); !strings.Contains(text, "Read "+childPreviewRaw) {
+		t.Fatalf("active operation did not override model text: %s", text)
 	}
 }
 
@@ -309,6 +360,7 @@ func TestChildDockSingleLineBadgesStatesAndOverflow(t *testing.T) {
 	u.Viewer.Rows[1].ParentOperationStatus = operation.StatusAwaiting
 	u.Viewer.Rows[2].ParentOperationStatus = operation.StatusCanceling
 	u.Viewer.Rows[3].ParentOperationStatus = operation.StatusFailed
+	u.Viewer.Rows[3].LastActivityAt = u.Now
 	u.Viewer.Rows[4].NeedsResync = true
 	s.Permissions.Pending = []permission.Pending{{ID: "op-0"}}
 	rows = childDock(s, u, makeLayout(100, 24), false)
@@ -317,6 +369,7 @@ func TestChildDockSingleLineBadgesStatesAndOverflow(t *testing.T) {
 	}
 	u.Now = time.Unix(10000, 0)
 	u.Viewer.Rows[1].LastActivityAt = u.Now.Add(-5 * time.Minute)
+	u.Viewer.Rows[3].LastActivityAt = u.Now.Add(-time.Minute) // a recent failure stays
 	rows = childDock(s, u, makeLayout(100, 24), false)
 	if !strings.Contains(rows[0].plain(), "[A]!") || rows[0][6].style.fg != stateStall {
 		t.Fatal("stalled dock state", plainRows(rows))

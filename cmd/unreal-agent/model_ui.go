@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/cmd/internal/agentrunner"
 	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
@@ -48,6 +50,7 @@ type modelRequest struct {
 	Progress       bool                     `json:",omitzero"`
 }
 type modelReply struct {
+	Children     []childState                         `json:",omitzero"`
 	Catalog      *modelcatalog.Catalog                `json:",omitzero"`
 	Providers    []modelcatalog.Provider              `json:",omitzero"`
 	Error        string                               `json:",omitzero"`
@@ -88,12 +91,12 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid local request", 400)
 		return
 	}
-	if h.childLayer != "" && peek.Action != "child.start" && peek.Action != "child.send-parent" {
+	if h.childLayer != "" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "child.list" {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		h.next.ServeHTTP(w, r)
 		return
 	}
-	if peek.Action != "launcher.check" && peek.Action != "runtime.health" && peek.Action != "model.catalog" && peek.Action != "model.select" && peek.Action != "model.providers" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "subagent.providers" && peek.Action != "subagent.select" {
+	if peek.Action != "launcher.check" && peek.Action != "runtime.health" && peek.Action != "model.catalog" && peek.Action != "model.select" && peek.Action != "model.providers" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "child.list" && peek.Action != "subagent.providers" && peek.Action != "subagent.select" {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		h.next.ServeHTTP(w, r)
 		return
@@ -129,6 +132,16 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if e != nil {
 			out.Error = "session_unavailable"
 		} else {
+			if peek.Action == "child.list" {
+				s.VisitRemoteOperations(func(op operation.Operation) {
+					if child, ok := decodeChildState(s.ID, op); ok {
+						out.Children = append(out.Children, child)
+					}
+				})
+				slices.SortFunc(out.Children, func(a, b childState) int { return strings.Compare(string(a.Handle), string(b.Handle)) })
+				h.writeReply(w, out)
+				return
+			}
 			if peek.Action == "child.start" {
 				h.startChild(r.Context(), s, q, &out)
 				h.writeReply(w, out)
@@ -481,6 +494,7 @@ func (h modelUI) writeReply(w http.ResponseWriter, out modelReply) {
 	if e != nil {
 		encoded = []byte(`{"Error":"invalid_reply"}`)
 	}
+	gateway.ObserveExtensionFrame(int64(len(encoded)))
 	w.Write(encoded)
 }
 func modelExchange(ctx context.Context, call viewer.ExtensionCall, q modelRequest) (modelReply, error) {

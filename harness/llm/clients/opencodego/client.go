@@ -107,6 +107,9 @@ func NewClient(config Config) (*Client, error) {
 	}
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	remote := primitives.NewRemoteClientWithHTTPClient(&httpClient)
+	// The usage endpoint is on the same validated origin as inference.
+	origin, _, _ := strings.Cut(baseURL+"/", basePath)
+	authorization := "Bearer " + config.APIKey
 	attempts, streamAttempts := config.MaxAttempts, config.MaxStreamAttempts
 	if attempts == nil {
 		attempts = new(DefaultMaxAttempts)
@@ -117,7 +120,7 @@ func NewClient(config Config) (*Client, error) {
 	adapter, err := responsesapi.NewAdapter(remote, responsesapi.Config{
 		Endpoint: baseURL + "/responses",
 		Headers: map[string][]string{
-			"Authorization": {"Bearer " + config.APIKey},
+			"Authorization": {authorization},
 			"Content-Type":  {"application/json"},
 			"User-Agent":    {"unreal-agent"},
 		},
@@ -127,6 +130,9 @@ func NewClient(config Config) (*Client, error) {
 		MaxStreamAttempts: streamAttempts,
 		Trace:             config.Trace,
 		ClassifyError:     classifyError,
+		OnHTTPResponseComplete: func(ctx context.Context, model llm.Model, options llm.RequestOptions) {
+			startUsageObservation(ctx, remote, origin+basePath+"v1/usage", authorization, model, options)
+		},
 	})
 	if err != nil {
 		_ = remote.Close()

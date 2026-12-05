@@ -1,15 +1,12 @@
 package analysis
 
 import (
-	"context"
 	"crypto/sha256"
 	"fmt"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
-	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
@@ -17,8 +14,6 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
-
-type InspectFunc func(context.Context, session.ID, sessionstore.Sequence, int) (host.View, error)
 
 type SessionMetric struct {
 	ModelKey
@@ -92,7 +87,8 @@ type TreeReport struct {
 	ContextMeasurements *ContextMeasurements `json:",omitzero"`
 }
 
-type treeNode struct {
+// TreeNode holds the analysis for one Session, without a transcript.
+type TreeNode struct {
 	acc              *Accumulator
 	after            sessionstore.Sequence
 	parent           session.ID
@@ -103,12 +99,17 @@ type treeNode struct {
 	status           operation.Status
 	observed         bool
 	facts            *sessionstore.ContextFacts
-	operations       []operation.Operation
+	exportUsage      []exportUsageRef
 	archivedEnd      time.Time
 	liveUsageRetryAt time.Time
+	memo             nodeMemo
+	// frozen replaces acc for a finished child projected from its archived
+	// summary. Reports read a node through its methods, never acc directly.
+	frozen *frozenNode
 }
+
 type Tree struct {
-	nodes      []*treeNode
+	nodes      []*TreeNode
 	observedAt time.Time
 	partial    bool
 }
@@ -116,129 +117,9 @@ type Tree struct {
 func (t *Tree) SubscriptionObservations() llm.SubscriptionObservations {
 	var latest llm.SubscriptionObservations
 	for _, n := range t.nodes {
-		latest.Merge(n.acc.subscriptionUsage)
+		latest.Merge(n.subscriptionUsage())
 	}
 	return latest.Clone()
-}
-
-// ReadTree traverses canonical start Operations, never the live-session list:
-// the same reader therefore includes archived children and grandchildren.
-// Missing descendants remain explicit unobserved nodes, not measured zeros.
-func ReadTree(ctx context.Context, root session.ID, inspect InspectFunc) (*Tree, error) {
-	tree := &Tree{}
-	if err := tree.Refresh(ctx, root, inspect); err != nil {
-		return nil, err
-	}
-	return tree, nil
-}
-
-// Refresh reuses canonical prefixes, including those of archived descendants.
-// Callers serialize Refresh and report projection on this tree.
-func (t *Tree) Refresh(ctx context.Context, root session.ID, inspect InspectFunc) error {
-	cached := make(map[session.ID]*treeNode, len(t.nodes))
-	if len(t.nodes) > 0 && t.nodes[0].acc.id == root {
-		for _, n := range t.nodes {
-			cached[n.acc.id] = n
-		}
-	}
-	reuse := func(id session.ID) *treeNode {
-		if n := cached[id]; n != nil {
-			return n
-		}
-		return &treeNode{acc: New(id)}
-	}
-	queue := []*treeNode{reuse(root)}
-	seen := map[session.ID]bool{root: true}
-	var nodes []*treeNode
-	partial := false
-	for len(queue) > 0 {
-		n := queue[0]
-		queue = queue[1:]
-		err := n.read(ctx, inspect)
-		n.observed = err == nil
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if len(nodes) == 0 {
-				return err
-			}
-			partial = true
-		}
-		nodes = append(nodes, n)
-		for _, op := range n.operations {
-			p, err := subagent.DecodePlan(op)
-			if err != nil {
-				if state, e := operation.DecodeRemoteJobState(op); e == nil && state.Plan.Type == subagent.PlanType {
-					partial = true
-				}
-				continue
-			}
-			if p.Action != "start" || p.ParentID != n.acc.id {
-				continue
-			}
-			if seen[p.ChildID] {
-				partial = true
-				continue
-			}
-			seen[p.ChildID] = true
-			child := reuse(p.ChildID)
-			child.parent, child.handle, child.status = n.acc.id, op.ID, op.Status
-			child.template, child.layer, child.title = p.Template, p.Configuration.Layer, taskTitle(p.Title())
-			child.selection = sessionstore.SelectionFromConfiguration(p.Configuration.Runtime)
-			queue = append(queue, child)
-		}
-	}
-	t.nodes, t.partial, t.observedAt = nodes, partial, time.Now().UTC()
-	return nil
-}
-
-func (n *treeNode) read(ctx context.Context, inspect InspectFunc) error {
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		v, err := inspect(ctx, n.acc.id, n.after, 256)
-		if err != nil {
-			return err
-		}
-		page := v.History
-		if id := v.Session.Session.ID; id != "" && id != n.acc.id {
-			return viewer.ErrInvalidPage
-		}
-		if page.NextAfter != n.after+sessionstore.Sequence(len(page.Items)) || page.More && len(page.Items) == 0 {
-			return viewer.ErrInvalidPage
-		}
-		for i, item := range page.Items {
-			if item.Sequence != n.after+sessionstore.Sequence(i)+1 {
-				return viewer.ErrInvalidPage
-			}
-		}
-		n.acc.Created(v.Session.Session.CreatedAt)
-		for _, item := range page.Items {
-			n.acc.Apply(item)
-		}
-		if facts := v.ContextFacts; facts != nil && facts.Through == page.NextAfter {
-			if n.after == 0 {
-				n.facts = &sessionstore.ContextFacts{}
-			}
-			if n.facts != nil && n.facts.Through == n.after {
-				n.facts.Through = page.NextAfter
-				n.facts.Rows = append(n.facts.Rows, facts.Rows...)
-			}
-		}
-		n.after = page.NextAfter
-		n.operations = slices.Clone(v.Operations)
-		sort.Slice(n.operations, func(i, j int) bool { return n.operations[i].ID < n.operations[j].ID })
-		for _, op := range n.operations {
-			n.acc.operations[op.ID] = op
-		}
-		if !page.More {
-			n.archivedEnd = v.ArchivedEndedAt
-			n.liveUsageRetryAt = v.Progress.UsageRetryAt()
-			return nil
-		}
-	}
 }
 
 // Report projects the same root prefix as the tree. Canonical child usage and
@@ -251,13 +132,14 @@ func (t *Tree) Report(now time.Time, rows []viewer.Row) Report {
 		live[row.ID] = row
 	}
 	direct := make([]viewer.Row, 0, len(tree.Sessions))
+	operationCounts := make(map[session.ID]int)
 	for i, s := range tree.Sessions {
 		n := t.nodes[i]
 		if n.parent != root.acc.id && n != root {
 			continue
 		}
 		row := viewer.Row{ID: s.ID, ParentID: n.parent, ParentOperationStatus: n.status, Cursor: n.after,
-			More: !n.observed, Runtime: live[s.ID].Runtime, Usage: n.acc.usage, Selection: n.acc.active}
+			More: !n.observed, Runtime: live[s.ID].Runtime, Usage: n.usage(), Selection: n.activeSelection()}
 		if row.Runtime == "" {
 			row.Runtime = viewer.RuntimeUnknown
 		}
@@ -272,26 +154,17 @@ func (t *Tree) Report(now time.Time, rows []viewer.Row) Report {
 		if !s.StartedAt.IsZero() && !end.IsZero() && !end.Before(s.StartedAt) {
 			row.Elapsed = viewer.Duration{Known: true, Value: end.Sub(s.StartedAt)}
 		}
-		if len(n.acc.turns) > 0 {
-			row.ObservedModel = n.acc.turns[len(n.acc.turns)-1].ObservedModel
+		row.ObservedModel = n.observedModel()
+		if n != root {
+			operationCounts[s.ID] = n.operationCount()
 		}
-		row.Operations = make([]viewer.OperationRow, len(n.operations))
 		direct = append(direct, row)
 	}
-	r := root.acc.Snapshot(now, false, false, direct, nil)
+	r := root.acc.snapshot(now, false, direct, operationCounts)
 	r.UsageRetryAt = tree.Sessions[0].UsageRetryAt
 	r.Tree = tree
 	r.Dashboard = root.acc.dashboard(&r, t, rows)
 	return r
-}
-
-func taskTitle(text string) string {
-	for _, line := range strings.Split(text, "\n") {
-		if line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#")); line != "" {
-			return strings.Join(strings.Fields(line), " ")
-		}
-	}
-	return ""
 }
 
 func interval(start, end time.Time, source string) Metric {
@@ -309,111 +182,115 @@ func (t *Tree) Snapshot(root *Accumulator) *TreeReport {
 	metrics := map[session.ID]*sessionMetrics{}
 	routing := routingCounts{}
 	for _, n := range t.nodes {
-		metrics[n.acc.id] = n.acc.metrics
-		if root != nil && root.id == n.acc.id {
+		metrics[n.sessionID()] = n.metrics()
+		if root != nil && root.id == n.sessionID() {
 			routing.merge(root.routing())
 		} else {
-			routing.merge(n.acc.routing())
+			routing.merge(n.routing())
 		}
 	}
 	if root != nil {
 		metrics[root.id] = root.metrics
 	}
 	for _, n := range t.nodes {
-		m := metrics[n.acc.id]
-		s := SessionMetric{ID: n.acc.id, ParentID: n.parent, Handle: n.handle, ModelKey: modelKey(n.selection), Layer: subagent.RoleGroup(n.template), LayerSource: "derived", SelectionSource: "derived", Observed: n.observed, Finish: m.finish, EndedAt: m.ended, Requests: append([]RequestMetric(nil), m.requests...), title: n.title}
-		if s.ParentID == "" {
-			s.ParentID = m.parent
-			s.Layer = subagent.RoleGroup(m.template)
-			if m.parent == "" {
-				s.Layer, s.LayerSource = "main", "measured"
-			}
-			s.ModelKey = modelKey(m.selection)
-		}
-		if n.layer != "" {
-			s.Layer, s.LayerSource = viewer.SafeText(n.layer), "measured"
-		} else if m.layer != "" {
-			s.Layer, s.LayerSource = viewer.SafeText(m.layer), "measured"
-		}
-		s.StartedAt = m.created
-		source := "derived"
-		if parent := metrics[n.parent]; parent != nil {
-			s.Review, s.RejectionEvents = parent.reviews[string(n.handle)].decision, parent.reviews[string(n.handle)].rejections
-			if start, ok := parent.starts[string(n.handle)]; ok {
-				a := start.activity
-				s.StartedAt = a.StartedAt
-				if s.StartedAt.IsZero() {
-					s.StartedAt = start.recordedAt
-				} else {
-					source = "measured"
-				}
-				if a.Layer != "" {
-					s.Layer, s.LayerSource = viewer.SafeText(a.Layer), "measured"
-				}
-				if a.Provider != "" && a.Model != "" {
-					s.ModelKey, s.SelectionSource = ModelKey{viewer.SafeText(a.Provider), viewer.SafeText(a.Model), viewer.SafeText(a.Effort)}, "measured"
-				}
-			} else if at := parent.times[n.handle].start; !at.IsZero() {
-				s.StartedAt = at
-			}
-			if s.EndedAt.IsZero() {
-				s.EndedAt = parent.times[n.handle].end
-				if !s.EndedAt.IsZero() {
-					source = "derived"
-				}
-			}
-		}
-		if s.EndedAt.IsZero() && !n.archivedEnd.IsZero() {
-			s.EndedAt, source = n.archivedEnd, "derived"
-		}
-		if n.status == operation.StatusCanceled {
-			s.Finish = "canceled"
-		} else if n.status == operation.StatusFailed {
-			s.Finish = "failed"
-		} else if s.Finish == "" && n.status == operation.StatusCompleted {
-			s.Finish = "completed"
-		}
-		if s.SelectionSource != "measured" {
-			for _, req := range s.Requests {
-				if req.Kind == "response" && req.SelectionSource == "derived-from-responses" {
-					s.ModelKey, s.SelectionSource = req.ModelKey, req.SelectionSource
-					break
-				}
-			}
-			if s.ModelKey == (ModelKey{}) {
-				s.SelectionSource = "unknown"
-			}
-		}
-		if s.Finish == "success" {
-			s.Finish = "completed"
-		}
-		if s.Finish == "failure" {
-			s.Finish = "failed"
-		}
-		wallSource := source
-		if m.endSource == "derived" {
-			wallSource = "derived"
-		}
-		s.WallTime = interval(s.StartedAt, s.EndedAt, wallSource)
-		s.FirstResponse.Unknown++
-		for _, req := range s.Requests {
-			if req.Kind == "response" {
-				s.FirstResponse = interval(s.StartedAt, req.At, source)
-				break
-			}
-		}
-		s.UsageLimitWait = m.waitMetric(n.observed)
-		s.UsageRetryAt = m.waitRetryAt
-		if n.observed && !n.liveUsageRetryAt.IsZero() {
-			s.UsageRetryAt = n.liveUsageRetryAt
-		}
-		r.Sessions = append(r.Sessions, s)
+		r.Sessions = append(r.Sessions, n.sessionMetric(metrics[n.sessionID()], metrics[n.parent]))
 	}
 	r.buildTasks()
 	r.aggregate()
 	r.Routing = routing.sorted()
 	r.ContextMeasurements = t.contextReport(root, r.Sessions)
 	return r
+}
+
+// sessionMetric derives a node's row from its own metrics m and its parent's
+// metrics, if the parent is in the tree. Tasks and aggregates come later.
+func (n *TreeNode) sessionMetric(m, parent *sessionMetrics) SessionMetric {
+	s := SessionMetric{ID: n.sessionID(), ParentID: n.parent, Handle: n.handle, ModelKey: modelKey(n.selection), Layer: subagent.RoleGroup(n.template), LayerSource: "derived", SelectionSource: "derived", Observed: n.observed, Finish: m.finish, EndedAt: m.ended, Requests: append([]RequestMetric(nil), m.requests...), title: n.title}
+	if s.ParentID == "" {
+		s.ParentID = m.parent
+		s.Layer = subagent.RoleGroup(m.template)
+		if m.parent == "" {
+			s.Layer, s.LayerSource = "main", "measured"
+		}
+		s.ModelKey = modelKey(m.selection)
+	}
+	if n.layer != "" {
+		s.Layer, s.LayerSource = viewer.SafeText(n.layer), "measured"
+	} else if m.layer != "" {
+		s.Layer, s.LayerSource = viewer.SafeText(m.layer), "measured"
+	}
+	s.StartedAt = m.created
+	source := "derived"
+	if parent != nil {
+		s.Review, s.RejectionEvents = parent.reviews[string(n.handle)].decision, parent.reviews[string(n.handle)].rejections
+		if start, ok := parent.starts[string(n.handle)]; ok {
+			s.StartedAt = start.startedAt
+			if s.StartedAt.IsZero() {
+				s.StartedAt = start.recordedAt
+			} else {
+				source = "measured"
+			}
+			if start.layer != "" {
+				s.Layer, s.LayerSource = viewer.SafeText(start.layer), "measured"
+			}
+			if start.provider != "" && start.model != "" {
+				s.ModelKey, s.SelectionSource = ModelKey{viewer.SafeText(start.provider), viewer.SafeText(start.model), viewer.SafeText(start.effort)}, "measured"
+			}
+		} else if at := parent.times[n.handle].start; !at.IsZero() {
+			s.StartedAt = at
+		}
+		if s.EndedAt.IsZero() {
+			s.EndedAt = parent.times[n.handle].end
+			if !s.EndedAt.IsZero() {
+				source = "derived"
+			}
+		}
+	}
+	if s.EndedAt.IsZero() && !n.archivedEnd.IsZero() {
+		s.EndedAt, source = n.archivedEnd, "derived"
+	}
+	if n.status == operation.StatusCanceled {
+		s.Finish = "canceled"
+	} else if n.status == operation.StatusFailed {
+		s.Finish = "failed"
+	} else if s.Finish == "" && n.status == operation.StatusCompleted {
+		s.Finish = "completed"
+	}
+	if s.SelectionSource != "measured" {
+		for _, req := range s.Requests {
+			if req.Kind == "response" && req.SelectionSource == "derived-from-responses" {
+				s.ModelKey, s.SelectionSource = req.ModelKey, req.SelectionSource
+				break
+			}
+		}
+		if s.ModelKey == (ModelKey{}) {
+			s.SelectionSource = "unknown"
+		}
+	}
+	if s.Finish == "success" {
+		s.Finish = "completed"
+	}
+	if s.Finish == "failure" {
+		s.Finish = "failed"
+	}
+	wallSource := source
+	if m.endSource == "derived" {
+		wallSource = "derived"
+	}
+	s.WallTime = interval(s.StartedAt, s.EndedAt, wallSource)
+	s.FirstResponse.Unknown++
+	for _, req := range s.Requests {
+		if req.Kind == "response" {
+			s.FirstResponse = interval(s.StartedAt, req.At, source)
+			break
+		}
+	}
+	s.UsageLimitWait = m.waitMetric(n.observed)
+	s.UsageRetryAt = m.waitRetryAt
+	if n.observed && !n.liveUsageRetryAt.IsZero() {
+		s.UsageRetryAt = n.liveUsageRetryAt
+	}
+	return s
 }
 
 func (r *TreeReport) buildTasks() {

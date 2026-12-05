@@ -46,8 +46,8 @@ func TestGenerationClockExcludesApprovalAndToolWaitAndFreezes(t *testing.T) {
 			t.Fatal("wait changed frozen inference statistics")
 		}
 		s.mu.Lock()
-		s.rememberItem(sessionstore.Item{Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{TurnID: "turn1", Response: response}}, false)
-		s.rememberItem(sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "turn2", PreviousTurnID: "turn1", ToolContinuation: "turn1"}}, false)
+		rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{TurnID: "turn1", Response: response}})
+		rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "turn2", PreviousTurnID: "turn1", ToolContinuation: "turn1"}})
 		s.mu.Unlock()
 		return nil, nil
 	}})

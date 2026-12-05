@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -42,6 +43,10 @@ func (s *Store) ReadRecordLog(ctx context.Context, id session.ID) (*RecordLog, e
 	if err != nil {
 		return nil, err
 	}
+	return readRecordLog(id, encoded)
+}
+
+func readRecordLog(id session.ID, encoded []byte) (*RecordLog, error) {
 	var checkpoints []int64
 	index := restoreIndex{scanOperations: &checkpoints}
 	state, size, err := replayLog(encoded, storedState{}, 0, &index)
@@ -54,6 +59,21 @@ func (s *Store) ReadRecordLog(ctx context.Context, id session.ID) (*RecordLog, e
 	return &RecordLog{ID: id, Items: state.Items, Operations: state.Operations,
 		encoded: encoded[:size], index: index, positions: state.operationPositions, checkpoints: checkpoints,
 		context: state.ContextProjection.State}, nil
+}
+
+// ContextIndex needs the derived reducer state (including cross-record
+// settlement and source attribution). Keep that replay confined to explicit
+// ContextIndex requests and to the same committed prefix as the query.
+func (v *RecordQueryView) ContextIndex(slot string) ([]byte, error) {
+	encoded, err := readRecordSection(io.NewSectionReader(v.file, 0, v.size))
+	if err != nil {
+		return nil, err
+	}
+	log, err := readRecordLog(v.ID, encoded)
+	if err != nil {
+		return nil, err
+	}
+	return log.ContextIndex(slot)
 }
 
 // ContextIndex reads state or its source locators from the canonical log.

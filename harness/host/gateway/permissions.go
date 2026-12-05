@@ -14,29 +14,29 @@ func servePermissions(w http.ResponseWriter, r *http.Request, c Config) {
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	w.Header().Set("Cache-Control", "no-store")
 	if !authenticated(r.Context()) {
-		writeFrame(w, frame{Error: "unauthenticated_control"})
+		writeFrame(w, framePermissions, frame{Error: "unauthenticated_control"})
 		return
 	}
 	body, err := io.ReadAll(r.Body)
 	defer clear(body)
 	var q request
 	if err != nil || json.Unmarshal(body, &q, json.RejectUnknownMembers(true)) != nil || q.Permission == nil {
-		writeFrame(w, frame{Error: "invalid_permission_control"})
+		writeFrame(w, framePermissions, frame{Error: "invalid_permission_control"})
 		return
 	}
 	s, err := c.Host.Attach(q.ID)
 	if err != nil {
-		writeFrame(w, frame{Error: errorCode(err)})
+		writeFrame(w, framePermissions, frame{Error: errorCode(err)})
 		return
 	}
 	control, err := s.PermissionControl(q.Generation)
 	if err != nil {
-		writeFrame(w, frame{Error: "permission_control_unavailable"})
+		writeFrame(w, framePermissions, frame{Error: "permission_control_unavailable"})
 		return
 	}
 	p := q.Permission
 	if !validPermissionRequest(*p) {
-		writeFrame(w, frame{Error: "invalid_permission_control"})
+		writeFrame(w, framePermissions, frame{Error: "invalid_permission_control"})
 		return
 	}
 	var reply permission.ControlReply
@@ -47,7 +47,7 @@ func servePermissions(w http.ResponseWriter, r *http.Request, c Config) {
 		for {
 			snapshot, changed := control.Watch()
 			reply = permission.ControlReply{Snapshot: snapshot, Lease: key}
-			if writeFrame(w, frame{Permission: &reply}) != nil {
+			if writeFrame(w, framePermissions, frame{Permission: &reply}) != nil {
 				return
 			}
 			key = "" // authority is sent once, never repeated in projections
@@ -67,11 +67,11 @@ func servePermissions(w http.ResponseWriter, r *http.Request, c Config) {
 		err = permission.ErrControl
 	}
 	if err != nil {
-		writeFrame(w, frame{Error: "stale_permission_control"})
+		writeFrame(w, framePermissions, frame{Error: "stale_permission_control"})
 		return
 	}
 	reply.Snapshot = control.Snapshot()
-	writeFrame(w, frame{Permission: &reply})
+	writeFrame(w, framePermissions, frame{Permission: &reply})
 }
 
 func validPermissionRequest(p permission.ControlRequest) bool {
@@ -102,6 +102,7 @@ func (c *Client) WatchPermissions(ctx context.Context, id session.ID, generation
 	}
 	first, err := next(scanner)
 	if err != nil || first.Permission == nil || first.Permission.Lease == "" {
+		scanner.release()
 		response.Body.Close()
 		cancel()
 		if err == nil {
@@ -115,6 +116,7 @@ func (c *Client) WatchPermissions(ctx context.Context, id session.ID, generation
 	closeStream := func() { once.Do(func() { cancel(); response.Body.Close() }) }
 	go func() {
 		defer close(updates)
+		defer scanner.release()
 		defer closeStream()
 		for {
 			f, e := next(scanner)

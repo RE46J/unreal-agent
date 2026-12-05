@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/llm"
+	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/internal/secretguard"
 )
@@ -37,12 +38,19 @@ func (current *coordinator) failModelTurn(ctx context.Context, turn session.Turn
 func (current *coordinator) hasStartedChild() bool {
 	// A child can finish before the failed model response is processed. Its
 	// report still needs the live Coordinator, even with a terminal start.
+	if current.state.settledStarts != 0 {
+		return true
+	}
 	for _, op := range current.state.operations {
-		if op.ToolName == "SubagentStart" && subagentOperation(op) {
+		if isChildStart(op) {
 			return true
 		}
 	}
 	return false
+}
+
+func isChildStart(op operation.Operation) bool {
+	return op.ToolName == "SubagentStart" && subagentOperation(op)
 }
 
 func (current *coordinator) noteModelFailure(turn session.TurnID, cause error) {

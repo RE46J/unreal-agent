@@ -96,6 +96,9 @@ func hookOutput(answer map[string]any, field string) string {
 }
 
 func fakeCLI(scenario string, args []string) int {
+	if slices.Contains(args, "/usage") {
+		return fakeUsageProbe(args)
+	}
 	if strings.HasPrefix(scenario, "api_") && os.Getenv("ANTHROPIC_API_KEY") != "chosen-api-test-key" {
 		return 2
 	}

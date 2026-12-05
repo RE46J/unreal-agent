@@ -91,11 +91,16 @@ func Terminal(ctx context.Context, c Config) error {
 		}
 		return w, h
 	}
-	if _, err = c.Output.Write([]byte("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h")); err != nil {
+	if _, err = c.Output.Write([]byte("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h" + keyReportsOn)); err != nil {
 		return err
 	}
+	title := &terminalTitle{}
+	c.title = title
 	defer func() {
-		_, _ = (terminalWriter{ctx: context.Background(), fd: fd}).Write([]byte("\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l"))
+		leave := terminalWriter{ctx: context.Background(), fd: fd}
+		// Run restores the title itself, unless cancellation stopped its write.
+		_ = title.restore(leave)
+		_, _ = leave.Write([]byte(keyReportsOff + "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l"))
 	}()
 	return Run(ctx, c)
 }
@@ -136,3 +141,12 @@ func (w terminalWriter) Write(data []byte) (int, error) {
 	}
 	return written, nil
 }
+
+// keyReportsOn asks the terminal to report modified keys distinctly, so that
+// Shift+Enter differs from Enter: the kitty keyboard protocol (disambiguate,
+// pushed so it can be popped) and xterm's modifyOtherKeys level 2. Terminals
+// that support neither ignore both; keyReport decodes either form.
+const keyReportsOn = "\x1b[>1u\x1b[>4;2m"
+
+// keyReportsOff restores the terminal's previous key reporting.
+const keyReportsOff = "\x1b[<u\x1b[>4m"

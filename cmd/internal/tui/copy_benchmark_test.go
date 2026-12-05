@@ -127,6 +127,15 @@ func BenchmarkCopyLargeSession(b *testing.B) {
 					if err == nil {
 						RenderFrame(idleSnapshot(), UIState{Picker: p, Theme: Theme{Plain: true}}, 120, 32)
 					}
+				} else if action == "all" {
+					source, _, prepareErr := prepareConversationCopy(b.Context(), r, client.owner.ID, p.CopyThrough, true)
+					if prepareErr != nil {
+						b.Fatal(prepareErr)
+					}
+					err = writeClipboardFrom(io.Discard, source)
+					if closeErr := source.Close(); closeErr != nil {
+						b.Fatal(closeErr)
+					}
 				} else {
 					var text string
 					text, err = copyPickerText(b.Context(), r, client.owner.ID, p)

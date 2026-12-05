@@ -72,8 +72,9 @@ func (s *Store) openRestoreView(ctx context.Context, id session.ID, checkpoint b
 	}
 	if !hit || err != nil {
 		start, state = 0, storedState{}
+		index = &restoreIndex{}
 		if checkpoint {
-			index = &restoreIndex{prefix: sha256.New()}
+			index.prefix = sha256.New()
 		}
 		state, committedSize, err = replayLog(encoded, state, start, index)
 	}
@@ -83,7 +84,7 @@ func (s *Store) openRestoreView(ctx context.Context, id session.ID, checkpoint b
 	if state.Snapshot.Session.ID != id {
 		return nil, fmt.Errorf("restore session identity mismatch")
 	}
-	if index != nil {
+	if index.prefix != nil {
 		index.prefix.Write(encoded[start:committedSize])
 	}
 	v := &RestoreView{store: s, id: id, ctx: ctx, state: &state, index: index, committedSize: committedSize}
@@ -131,9 +132,19 @@ func (v *RestoreView) Take(ctx context.Context, id session.ID) ([]sessionstore.I
 	if err := v.checkLocked(ctx, id); err != nil {
 		return nil, nil, err
 	}
-	head, err := cloneRestoreValue(v.state.sessionHead)
+	// Detach the write head without copying terminal State, while returning
+	// the original full-fidelity Items and Operations to the caller.
+	seed := v.state.sessionHead
+	seed.Operations = nil
+	head, err := cloneRestoreValue(seed)
 	if err != nil {
 		return nil, nil, err
+	}
+	if v.state.Operations != nil {
+		head.Operations = make([]operation.Operation, len(v.state.Operations))
+		for pos, op := range v.state.Operations {
+			head.Operations[pos], _ = cloneRestoreValue(writeHeadOperation(op))
+		}
 	}
 	v.store.setCachedWriteState(id, cachedWriteState{head: head, committedSize: v.committedSize, restoreIndex: v.index})
 	items, ops := v.state.Items, v.state.Operations

@@ -200,7 +200,7 @@ func (c *Client) Respond(ctx context.Context, request llm.Request, opt llm.Reque
 	}
 	wait := cliUpdateWait{path: c.config.Binary, remaining: c.updateWaitLimit, progress: opt.Progress}
 	for conversationRetried := false; ; {
-		response, err := c.run(ctx, request, opt, session, resume, prompt, &wait)
+		response, err := c.run(ctx, request, opt, base, session, resume, prompt, &wait)
 		var unavailable *cliUnavailable
 		if errors.As(err, &unavailable) {
 			if err := wait.untilReady(ctx); err == nil {
@@ -244,7 +244,7 @@ type startError struct {
 
 func (e *startError) Error() string { return "Claude Code: " + e.message }
 
-func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOptions, session string, resume bool, prompt string, wait *cliUpdateWait) (llm.Response, error) {
+func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOptions, base, session string, resume bool, prompt string, wait *cliUpdateWait) (llm.Response, error) {
 	if err := ctx.Err(); err != nil {
 		return llm.Response{}, err
 	}
@@ -365,7 +365,13 @@ func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOp
 		t.endNativeBashCalls()
 		t.endNativeToolCalls()
 	})
-	defer finishProcess()
+	var probeModel *llm.Model
+	defer func() {
+		finishProcess()
+		if probeModel != nil {
+			startUsageObservation(ctx, base, cmd, *probeModel, opt)
+		}
+	}()
 	hooks := map[string]any{
 		"PreToolUse":    []any{map[string]any{"matcher": gateMatcher, "hookCallbackIds": []string{gateHook}}},
 		"PostToolBatch": []any{map[string]any{"hookCallbackIds": []string{batchHook}, "timeout": batchHookSeconds}},
@@ -447,6 +453,13 @@ func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOp
 			}
 		}
 		return llm.Response{}, failure
+	}
+	if subscription {
+		model := request.Model
+		t.mu.Lock()
+		model.ID = first(t.model, model.ID)
+		t.mu.Unlock()
+		probeModel = &model
 	}
 	t.recordTurnUsage(result)
 	// The last main message reports the current context size. The CLI's

@@ -3,6 +3,8 @@ package host
 import (
 	"context"
 	"encoding/json/v2"
+	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -13,6 +15,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
 )
 
 // Observe captures the metadata needed by a viewer in one revision. The recent
@@ -26,47 +29,134 @@ func (s *Session) Observe(ctx context.Context, recent int) (View, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	v, err := s.view(sessionstore.Sequence(len(s.items)), 1)
+	unload, err := s.loadStopped(ctx)
 	if err != nil {
 		return View{}, err
 	}
-	v.History.Items, err = observationItems(ctx, s.items, len(s.items)-max(recent, 0))
-	if err != nil {
+	defer unload()
+	v := s.viewPage(HistoryPage{NextAfter: s.lastItem})
+	history := sessionHistory{Session: s}
+	defer history.close()
+	fullFrom := observationFullFrom(s.lastItem, recent)
+	v.History.Items = make([]HistoryItem, 0, s.lastItem)
+	for after := sessionstore.BeforeFirst; after < s.lastItem; {
+		page, err := history.itemsPage(ctx, after, observationPageSize)
+		if err != nil {
+			return View{}, err
+		}
+		items, err := observationItems(ctx, page.Items, int(fullFrom)-int(after))
+		if err != nil {
+			return View{}, err
+		}
+		v.History.Items = append(v.History.Items, items...)
+		after = page.NextAfter
+	}
+	if err := history.addViewOperations(ctx, &v); err != nil {
 		return View{}, err
 	}
 	return v, nil
 }
 
+const observationPageSize = 1024
+
+func observationFullFrom(last sessionstore.Sequence, recent int) sessionstore.Sequence {
+	return last - min(sessionstore.Sequence(max(recent, 0)), last)
+}
+
 // ObservePages streams a fixed history prefix in bounded pages. The viewer
-// subscribes from the final cursor to obtain Operations and any later commits.
-// Items are Session-owned and immutable after append, so encoding a page does
-// not hold the Session lock or delay a live turn.
-func (s *Session) ObservePages(ctx context.Context, recent int, send func(View) error) error {
+// subscribes from the final cursor for later commits. The captured inode and
+// latest Operation positions remain unchanged while the owner appends.
+func (s *Session) ObservePages(ctx context.Context, recent int, send func(View) error) (err error) {
 	defer startupPhase(ctx, s.ID, "viewer.observe")()
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
 	s.mu.Lock()
-	items := s.items
+	unload, err := s.loadStopped(ctx)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	last := s.lastItem
 	v := clone(View{Session: s.snapshot, Generation: s.Generation, Revision: s.revision, Running: s.running,
 		ProjectInstructions: s.instructions})
 	if s.err != nil {
 		v.Failure = s.err.Error()
 	}
+	unfinished := maps.Clone(s.operations)
+	// A live tool receipt can supply the latest Host checkpoint without a
+	// standalone SaveOperation. Capture its position, never its payload.
+	var receipts map[operation.ID]sessionstore.Sequence
+	for id, sequence := range s.terminalOperations {
+		if sequence != 0 {
+			if receipts == nil {
+				receipts = make(map[operation.ID]sessionstore.Sequence)
+			}
+			receipts[id] = sequence
+		}
+	}
+	var prefix *localfile.HistoryPrefix
+	var release func() error
+	switch {
+	case s.stoppedHistory != nil:
+		stopped := s.stoppedHistory
+		stopped.retain()
+		prefix, release = stopped.HistoryPrefix, stopped.release
+	case !s.running && s.stoppedSize != 0:
+		_, _, prefix, err = s.store.ReadStoppedHistory(ctx, s.snapshot, s.stoppedSize)
+	case s.store != nil:
+		prefix, err = s.store.OpenHistoryPrefix(ctx, s.ID)
+	}
+	unload()
 	s.mu.Unlock()
-	const pageSize = 1024
-	fullFrom := len(items) - min(max(recent, 0), len(items))
-	for start := 0; ; {
-		end := min(start+pageSize, len(items))
-		page, err := observationItems(ctx, items[start:end], fullFrom-start)
+	if err != nil {
+		return err
+	}
+	if prefix != nil {
+		if release == nil {
+			release = prefix.Close
+		}
+		defer func() {
+			if closeErr := release(); closeErr != nil {
+				err = errors.Join(err, closeErr)
+			}
+		}()
+	}
+	fullFrom := observationFullFrom(last, recent)
+	for after := sessionstore.BeforeFirst; ; {
+		end := after + min(observationPageSize, last-after)
+		var items []sessionstore.Item
+		if end > after {
+			page, err := prefix.Items(ctx, after, int(end-after))
+			if err != nil {
+				return err
+			}
+			items = page.Items
+		}
+		page, err := observationItems(ctx, items, int(fullFrom)-int(after))
 		if err != nil {
 			return err
 		}
-		v.History = HistoryPage{Items: page, NextAfter: sessionstore.Sequence(end), More: end < len(items)}
+		v.History = HistoryPage{Items: page, NextAfter: end, More: end < last}
+		selected, err := selectViewOperations(&v, unfinished, func(id operation.ID) (operation.Operation, bool, error) {
+			if seq := receipts[id]; seq != 0 {
+				item, err := readHistoryItem(ctx, prefix.Items, seq)
+				if err != nil {
+					return operation.Operation{}, false, err
+				}
+				op, ok := receiptOperation(item, id)
+				return op, ok, nil
+			}
+			return prefix.Operation(ctx, id)
+		})
+		if err != nil {
+			return err
+		}
+		v.Operations = cloneViewOperations(selected)
 		if err = send(v); err != nil || !v.History.More {
 			return err
 		}
-		start = end
+		after = end
 	}
 }
 

@@ -70,8 +70,8 @@ func Extensions(owner session.ID, templates map[string]runtime.Template, child b
 		"budget_steps":        map[string]any{"type": "integer", "minimum": 0, "description": "Expected model calls for the child and all its descendants. Omit or use zero for no budget."},
 		"title":               map[string]any{"type": "string", "description": "One-line task title"},
 		"purpose":             map[string]any{"type": "string", "description": "What the work will help decide"},
-		"inputs":              map[string]any{"type": "string", "description": "Paths, references and sections to read"},
-		"outputs":             map[string]any{"type": "string", "description": "Artifacts, formats and destinations"},
+		"inputs":              map[string]any{"type": "string", "description": "What is already known and where (results, decisions, what must not be redone), and what to read first"},
+		"outputs":             map[string]any{"type": "string", "description": "Deliverables, where to put them, and the report format"},
 		"verification":        map[string]any{"type": "string", "description": "Checks to run and expected results"},
 		"acceptance_criteria": map[string]any{"type": "string", "description": "What the parent will check before accepting, including evidence, completeness, verification, format and scope as applicable"},
 	}}

@@ -50,16 +50,18 @@ func ReadChild(ctx context.Context, directory string, id session.ID, after sessi
 // viewer may reuse it while the log's identity, size and modification time are
 // unchanged. It never acquires writer ownership or infers runtime liveness.
 func ReadChildSnapshot(ctx context.Context, directory string, id session.ID) (ChildView, error) {
-	return readChildSnapshot(ctx, directory, id, false)
+	return readChildSnapshot(ctx, directory, id, nil)
 }
 
-// ReadAnalysisSnapshot also observes machine-made L2 facts during the same
-// committed replay. It can read the selected root as well as descendants.
-func ReadAnalysisSnapshot(ctx context.Context, directory string, id session.ID) (ChildView, error) {
-	return readChildSnapshot(ctx, directory, id, true)
+// ReadChildSnapshotMeasured reads the same canonical observation, returning
+// scalar read and retention inputs even when replay fails.
+func ReadChildSnapshotMeasured(ctx context.Context, directory string, id session.ID) (ChildView, localfile.SnapshotReadStats, error) {
+	var stats localfile.SnapshotReadStats
+	child, err := readChildSnapshot(ctx, directory, id, &stats)
+	return child, stats, err
 }
 
-func readChildSnapshot(ctx context.Context, directory string, id session.ID, analysis bool) (ChildView, error) {
+func readChildSnapshot(ctx context.Context, directory string, id session.ID, stats *localfile.SnapshotReadStats) (ChildView, error) {
 	if _, err := os.Stat(directory); err != nil {
 		return ChildView{}, err
 	}
@@ -70,17 +72,16 @@ func readChildSnapshot(ctx context.Context, directory string, id session.ID, ana
 	var snapshot sessionstore.Snapshot
 	var items []sessionstore.Item
 	var ops []operation.Operation
-	var facts *sessionstore.ContextFacts
-	if analysis {
-		snapshot, items, ops, facts, err = store.ReadAnalysisSnapshot(ctx, id)
-	} else {
+	if stats == nil {
 		snapshot, items, ops, err = store.ReadSnapshot(ctx, id)
+	} else {
+		snapshot, items, ops, *stats, err = store.ReadSnapshotMeasured(ctx, id)
 	}
 	if err != nil {
 		return ChildView{}, err
 	}
 	page := sessionstore.Page{Items: items, NextAfter: sessionstore.Sequence(len(items))}
-	result := ChildView{View: host.View{Session: snapshot, History: host.ProjectHistoryPage(page), Operations: ops, ContextFacts: facts}, LastRecordedAt: snapshot.Session.CreatedAt}
+	result := ChildView{View: host.View{Session: snapshot, History: host.ProjectHistoryPage(page), Operations: ops}, LastRecordedAt: snapshot.Session.CreatedAt}
 	var finishSequence sessionstore.Sequence
 	var active *sessionstore.RuntimeSelection
 	for _, item := range items {

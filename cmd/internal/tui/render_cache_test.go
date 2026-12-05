@@ -37,7 +37,8 @@ func TestRenderCacheInvalidationMatchesFreshFrames(t *testing.T) {
 	s, u := orchestrationFixture()
 	s.Version, u.Viewer.Version = 1, 1
 	s.Progress = nil
-	s.Entries = []Entry{{Role: "you", Text: "inspect"}, {Role: "agent", Text: "original answer", Calls: []Receipt{{Name: "Bash", Target: "go test ./...", Operations: []operation.ID{"test"}, Status: operation.StatusReady, StartedAt: u.Now.Add(-time.Second)}}}}
+	u.Theme = Theme{Hyperlinks: true}
+	s.Entries = []Entry{{Role: "you", Text: "inspect"}, {Role: "agent", Text: markdownRenderSample1, Calls: []Receipt{{Name: "Bash", Target: "go test ./...", Operations: []operation.ID{"test"}, Status: operation.StatusReady, StartedAt: u.Now.Add(-time.Second)}}}}
 	s.Operations = []operation.Operation{{ID: "test", ToolName: "Bash", Status: operation.StatusReady}}
 	u.cache = &bodyCache{}
 	u.View = ViewSplit
@@ -51,14 +52,16 @@ func TestRenderCacheInvalidationMatchesFreshFrames(t *testing.T) {
 	}{
 		{"typing", func() { u.Input = "hello 日本語"; u.Cursor = len(u.Input) }},
 		{"cursor", func() { u.Cursor = 1 }},
-		{"entry update", func() { s.Entries[1].Text = "updated **answer**"; s.Version++ }},
+		{"entry update", func() { s.Entries[1].Text = markdownRenderSample2 + "\n\n[docs](https://example.com)"; s.Version++ }},
 		{"operation update", func() { s.Operations[0].Status = operation.StatusCompleted; s.Version++ }},
 		{"child finish", func() {
 			u.Viewer.Rows[1].Finish = &viewer.Finish{Status: "completed", RecordedAt: u.Now}
 			u.Viewer.Version++
 		}},
 		{"width", func() { width = 100 }},
-		{"theme", func() { u.Theme.NoColor = true }},
+		{"NO_COLOR", func() { u.Theme.NoColor = true }},
+		{"plain", func() { u.Theme.Plain = true }},
+		{"restore color", func() { u.Theme.NoColor, u.Theme.Plain = false, false }},
 		{"ascii", func() { u.Theme.ASCII = true }},
 		{"time and spinner", func() { s.WaitingForModel = true; s.LatestAt = u.Now; s.Version++; u.Now = u.Now.Add(3 * time.Second) }},
 		{"spinner without data update", func() { u.Now = u.Now.Add(120 * time.Millisecond) }},
@@ -69,7 +72,10 @@ func TestRenderCacheInvalidationMatchesFreshFrames(t *testing.T) {
 		}},
 		{"approval picker", func() { u.Picker = operationPermissionConfirmation(s, s.Permissions.Pending[0]) }},
 		{"approval leaves", func() { s.Permissions.Pending = nil; s.Permissions.Revision++; s.Version++; u.Picker = nil }},
-		{"progress", func() { s.Progress = &host.Progress{Mode: "streaming", Text: "new draft"}; s.Version++ }},
+		{"progress", func() {
+			s.Progress = &host.Progress{Mode: "streaming", Text: "## New draft\n\n| **Key** | Value |\n|---|---|\n| Go | `fmt` |\n\n```go\nreturn 1\n"}
+			s.Version++
+		}},
 		{"disconnect", func() { s.Connected = false; s.OfflineSince = u.Now; s.Version++ }},
 		{"reconnect", func() { s.Connected = true; s.Version++ }},
 		{"command menu", func() { u.Input = "/view"; u.Cursor = len(u.Input) }},
@@ -112,6 +118,81 @@ func TestRenderCacheRetainsBodiesAndProtectsUpdatedLabels(t *testing.T) {
 	text := strings.Join(f.Lines, "\n")
 	if strings.Contains(text, "synthetic-sensitive-value") || !strings.Contains(text, "[protected]") {
 		t.Fatal("updated label bypassed the secret guard")
+	}
+}
+
+func TestMarkdownCacheRetainsAnalysisOnlyAcrossLayoutChanges(t *testing.T) {
+	t.Parallel()
+	s, u := idleSnapshot(), UIState{View: ViewChat, Now: time.Unix(100, 0), cache: &bodyCache{}}
+	s.Version, u.Viewer.Version = 1, 1
+	s.Entries = []Entry{{Role: "agent", Text: markdownRenderSample1}}
+	c := u.cache
+	key := bodyKey{role: "agent", text: markdownRenderSample1}
+	cachedFrameOracle(t, s, u, 160, 48)
+	first := c.entries[key]
+	if len(first.markdown.blocks) == 0 || len(first.rows) == 0 {
+		t.Fatal("canonical Markdown analysis or layout was not cached")
+	}
+	previous := &first.rows[0]
+	for _, view := range []struct {
+		width int
+		theme Theme
+	}{
+		{79, Theme{}},
+		{79, Theme{NoColor: true}},
+		{79, Theme{Plain: true}},
+		{79, Theme{ASCII: true}},
+		{160, Theme{}},
+	} {
+		u.Theme = view.theme
+		cachedFrameOracle(t, s, u, view.width, 48)
+		entry := c.entries[key]
+		if len(entry.markdown.blocks) == 0 || &entry.markdown.blocks[0] != &first.markdown.blocks[0] {
+			t.Fatalf("analysis not reused at width %d with theme %+v", view.width, view.theme)
+		}
+		if len(entry.rows) == 0 || &entry.rows[0] == previous || &entry.rows[0] == &first.rows[0] {
+			t.Fatalf("stale layout used at width %d with theme %+v", view.width, view.theme)
+		}
+		previous = &entry.rows[0]
+	}
+	s.Entries[0].Text = markdownRenderSample2
+	s.Version++
+	cachedFrameOracle(t, s, u, 160, 48)
+	if _, ok := c.entries[key]; ok || len(c.entries) != 1 {
+		t.Fatal("analysis/layout of a dropped entry retained")
+	}
+}
+
+func TestConversationEntryRangesTrackTimedChipWrap(t *testing.T) {
+	t.Parallel()
+	s, u := idleSnapshot(), UIState{Now: time.Unix(100, 0), cache: &bodyCache{}}
+	s.Version, u.Viewer.Version = 1, 1
+	s.Entries = []Entry{
+		{Sequence: 1, Role: "agent", Text: "**first**", Calls: []Receipt{
+			{Name: "SubagentStart", Status: operation.StatusReady, StartedAt: u.Now.Add(-9 * time.Second)},
+			{Name: "SubagentStart", Status: operation.StatusCompleted},
+		}},
+		{Sequence: 1, Role: "agent", Text: "**second**"},
+	}
+	s.Progress = &host.Progress{Mode: "streaming", Text: "**draft**"}
+	l := layout{text: 38} // two child-dispatch chips fit at 9s, not at 10s
+	c := u.cache
+	c.conversationRows(s, u, l)
+	before := []scrollEntryRange{
+		{id: scrollEntryID{sequence: 1, ordinal: 2}, start: 0, end: 2},
+		{id: scrollEntryID{sequence: 1, ordinal: 1}, start: 3, end: 4},
+		{id: scrollEntryID{ordinal: -1}, start: 5, end: 6},
+	}
+	if got := c.conversation.entryRanges; !reflect.DeepEqual(got, before) {
+		t.Fatalf("before elapsed-width change: got %+v, want %+v", got, before)
+	}
+	u.Now = u.Now.Add(time.Second) // 9s -> 10s forces the second chip onto its own row.
+	got := c.conversationRows(s, u, l)
+	var fresh conversationCache
+	u.cache, u.collect = nil, &fresh
+	want := conversation(s, u, l)
+	if len(want) != 7 || !reflect.DeepEqual(got, want) || !reflect.DeepEqual(c.conversation.entryRanges, fresh.entryRanges) {
+		t.Fatalf("after elapsed-width change: got %d rows / %+v, want %d rows / %+v", len(got), c.conversation.entryRanges, len(want), fresh.entryRanges)
 	}
 }
 
@@ -192,5 +273,49 @@ func TestStoppedTUIWatchUsesVersionAndObservesResume(t *testing.T) {
 	s := m.Snapshot()
 	if r.subscribes != 2 || s.Generation != "resumed" || s.After != 2 || len(s.Entries) != 2 {
 		t.Fatal("unchanged poll copied snapshot or resume was missed", r.subscribes, s.Generation, s.After)
+	}
+}
+
+func TestOffscreenCardRowsAreNotRetainedAcrossScrollOrView(t *testing.T) {
+	t.Parallel()
+	const width, height = 160, 32
+	s, u := renderSession(8, 80, 3, 0)
+	u.View = ViewOrchestration
+	first := cachedFrameOracle(t, s, u, width, height)
+	if first.OrchestrationMax <= 0 || len(u.cache.cardRows) == 0 || len(u.cache.cardRows) > first.OrchestrationHeight/2+1 {
+		t.Fatalf("card cache includes offscreen rows: %d for %d rows", len(u.cache.cardRows), first.OrchestrationHeight)
+	}
+	firstIDs := make(map[session.ID]bool)
+	for id := range u.cache.cardRows {
+		firstIDs[id] = true
+	}
+	u.OrchestrationScroll = first.OrchestrationMax
+	cachedFrameOracle(t, s, u, width, height)
+	for id := range u.cache.cardRows {
+		if firstIDs[id] {
+			t.Fatalf("first viewport's laid-out rows retained at the bottom: %s", id)
+		}
+	}
+	u.View = ViewChat
+	chat := cachedFrameOracle(t, s, u, width, height)
+	if chat.ConversationRows == 0 || u.cache.work != nil || u.cache.cardRows != nil {
+		t.Fatal("Chat retains the hidden work pane's projection or rows")
+	}
+	u.View = ViewOrchestration
+	cachedFrameOracle(t, s, u, width, height)
+	if u.cache.conversation.valid || u.cache.conversation.rows != nil || u.cache.entries != nil {
+		t.Fatal("Orchestration retains the hidden conversation row and body backing")
+	}
+}
+
+func TestRendererReleasesRowsBeyondShorterFrame(t *testing.T) {
+	t.Parallel()
+	var r Renderer
+	r.Draw(Frame{Width: 80, Height: 24, Lines: []string{"one", "two", "old row"}})
+	if got := r.Draw(Frame{Width: 80, Height: 24, Lines: []string{"one"}}); !strings.Contains(got, "\x1b[3;1H\x1b[K") {
+		t.Fatalf("old terminal row was not erased: %q", got)
+	}
+	if r.previous[:cap(r.previous)][2] != "" {
+		t.Fatal("shorter cached frame still references old painted rows")
 	}
 }

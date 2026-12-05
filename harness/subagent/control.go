@@ -39,14 +39,7 @@ func validateControl(owner *host.Session, r ControlRequest) (operation.Operation
 	if r.InputID == "" || len(r.Text) > 32768 {
 		return operation.Operation{}, fmt.Errorf("invalid child control")
 	}
-	view, err := owner.Inspect(0, 1)
-	if err != nil {
-		return operation.Operation{}, err
-	}
-	for _, op := range view.Operations {
-		if op.ID != r.OperationID {
-			continue
-		}
+	if op, ok := owner.Operation(r.OperationID); ok {
 		p, err := DecodePlan(op)
 		if err == nil && p.Action == "start" && p.ParentID == owner.ID && p.ChildID == r.ChildID {
 			return op, nil

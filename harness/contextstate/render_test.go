@@ -132,9 +132,11 @@ func TestRenderLargeSessionWithUnreviewedChildren(t *testing.T) {
 		}
 	}
 	setChild := func(handle string, status ChildStatus) {
+		report := record.Address{Session: "child-" + handle, Kind: record.ChildReport, Sequence: 1, Handle: handle}.Locator()
 		apply(ChildChanged, ChildUpdate{Child: Child{
 			Handle: handle, Template: "worker", Model: "fixture", State: status, EndedAfter: uint64(seq + 1),
 			EndedBy: EndedByFinish, Title: "Historical report with a long brief", Purpose: strings.Repeat("work ", 128),
+			LastEvent: record.Item("events", uint64(seq+1)), Report: report,
 		}})
 		apply(ArtifactChanged, Artifact{Path: "path-" + handle, LastWriter: handle})
 	}
@@ -167,5 +169,21 @@ func TestRenderLargeSessionWithUnreviewedChildren(t *testing.T) {
 	}
 	if data := stateBytes(t, s); len(data) >= 12_000 || len(s.RecentEvents) != 0 {
 		t.Fatalf("bounded current state contains %d bytes and %d recent events", len(data), len(s.RecentEvents))
+	}
+
+	window := p.State.RenderWindow(0)
+	if len(window.Children.Current) != children+4 || len(window.RecentEvents) != 0 ||
+		window.Children.Processed.Count != s.Children.Processed.Count || !slices.Equal(window.Children.ByEnding, s.Children.ByEnding) ||
+		window.Artifacts.Processed.Count != s.Artifacts.Processed.Count || len(window.Artifacts.Current) != len(s.Artifacts.Current) {
+		t.Fatal("window should add report rows without changing terminal counts, current artifacts or recent events")
+	}
+	for i := range children {
+		handle := fmt.Sprintf("finished-%d", i)
+		child := p.State.Children.Current[handle]
+		got := window.Children.Current[handle]
+		if got.Title != child.Title || got.Report != child.Report || got.LastEvent != child.LastEvent || got.Accept != AcceptPending ||
+			got.Purpose != "" || len(got.Sources) != 0 || child.Purpose == "" || !child.ReportSeen || window.Artifacts.Current["path-"+handle].Path != "" {
+			t.Fatalf("historical child should be a compact pending review without current artifacts: %+v", got)
+		}
 	}
 }

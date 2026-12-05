@@ -82,6 +82,50 @@ func parentView(status operation.Status) host.View {
 	v.Operations = []operation.Operation{{ID: "op-child", Type: "child", Status: status, ToolName: "child"}}
 	return v
 }
+func TestRowActivityModelSource(t *testing.T) {
+	const markdown = "# **bold** `code` \\* [t](u)"
+	assistant := llm.Item{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleAssistant, Text: "  " + markdown + "\n" + strings.Repeat("a", 180)}}
+	tool := llm.Item{Type: llm.ItemToolCall, Data: llm.ToolCall{Name: markdown, CallID: "call"}}
+	modelItem := func(seq sessionstore.Sequence, output ...llm.Item) host.HistoryItem {
+		return host.HistoryItem{Sequence: seq, Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{Response: llm.Response{Output: output}}}
+	}
+	m := New(Options{})
+	check := func(want string, isModel bool) {
+		t.Helper()
+		r := row(t, m, "s")
+		if r.Activity != want || r.ActivityIsModel != isModel {
+			t.Fatalf("activity = %q (model=%v), want %q (model=%v)", r.Activity, r.ActivityIsModel, want, isModel)
+		}
+		raw, err := json.Marshal(r, jsonv1.FormatDurationAsNano(true))
+		must(t, err)
+		if strings.Contains(string(raw), `"ActivityIsModel"`) != isModel {
+			t.Fatalf("optional source flag: %s", raw)
+		}
+	}
+	wantModel := markdown + " " + strings.Repeat("a", 159-len(markdown)) + "..."
+	must(t, m.Replace("s", view("s", "g", 1, modelItem(1, tool, assistant))))
+	check(wantModel, true)
+	apply := func(item host.HistoryItem, want string, fromModel bool) {
+		t.Helper()
+		must(t, m.Apply("s", host.Event{Kind: "item", Generation: "g", Revision: uint64(item.Sequence), Item: &item}))
+		check(want, fromModel)
+	}
+	apply(modelItem(2, assistant, tool), "tool: "+markdown, false)
+	apply(modelItem(3, assistant), wantModel, true)
+	payload, err := json.Marshal(markdown)
+	must(t, err)
+	inputItem := func(seq sessionstore.Sequence, kind inbox.InputKind, payload jsontext.Value) host.HistoryItem {
+		return host.HistoryItem{Sequence: seq, Kind: sessionstore.ItemInput, Data: inbox.Input{ID: inbox.ID(kind), Kind: kind, Payload: payload}}
+	}
+	apply(inputItem(4, inbox.InputExternal, payload), "input: "+markdown, false)
+	apply(modelItem(5, assistant), wantModel, true)
+	apply(inputItem(6, inbox.InputControl, jsontext.Value(`{"Mode":"hard"}`)), "control received", false)
+	apply(modelItem(7, assistant), wantModel, true)
+	apply(inputItem(8, inbox.InputCrash, nil), "crash recorded", false)
+	must(t, m.Replace("s", view("s", "new", 1)))
+	check("", false)
+}
+
 func TestPagingLatestSnapshotAndUsageDedup(t *testing.T) {
 	m := New(Options{RecentLimit: 2})
 	first := view("one", "g", 9, response(1, "a", 100, 20))

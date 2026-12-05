@@ -78,6 +78,10 @@ type Config struct {
 	// failure unchanged. Nil keeps the shared classification.
 	ClassifyError  func(failure *APIError, headers http.Header) *APIError
 	ObserveHeaders func(context.Context, llm.Model, llm.RequestOptions, http.Header)
+
+	// OnHTTPResponseComplete runs once at the end of Respond if any attempt
+	// received an HTTP response and the request was not canceled.
+	OnHTTPResponseComplete func(context.Context, llm.Model, llm.RequestOptions)
 }
 
 type adapter struct {
@@ -92,6 +96,8 @@ type adapter struct {
 	extensions        map[string]jsontext.Value
 	classifyError     func(*APIError, http.Header) *APIError
 	observeHeaders    func(context.Context, llm.Model, llm.RequestOptions, http.Header)
+
+	onHTTPResponseComplete func(context.Context, llm.Model, llm.RequestOptions)
 }
 
 var _ llm.Adapter = (*adapter)(nil)
@@ -129,6 +135,8 @@ func NewAdapter(remote *primitives.RemoteClient, config Config) (llm.Adapter, er
 		extensions:        config.Extensions,
 		classifyError:     config.ClassifyError,
 		observeHeaders:    config.ObserveHeaders,
+
+		onHTTPResponseComplete: config.OnHTTPResponseComplete,
 	}, nil
 }
 
@@ -148,8 +156,22 @@ func (adapter *adapter) Respond(ctx context.Context, request llm.Request, option
 	}
 	ctx = context.WithValue(ctx, progressKey{}, options.Progress)
 	var observe func(http.Header)
-	if adapter.observeHeaders != nil && options.RecordActivity != nil {
-		observe = func(headers http.Header) { adapter.observeHeaders(ctx, request.Model, options, headers) }
+	observeHeaders := adapter.observeHeaders != nil && options.RecordActivity != nil
+	if complete := adapter.onHTTPResponseComplete; complete != nil || observeHeaders {
+		receivedHTTP := false
+		observe = func(headers http.Header) {
+			receivedHTTP = true
+			if observeHeaders && len(headers) > 0 {
+				adapter.observeHeaders(ctx, request.Model, options, headers)
+			}
+		}
+		if complete != nil {
+			defer func() {
+				if receivedHTTP && ctx.Err() == nil {
+					complete(ctx, request.Model, options)
+				}
+			}()
+		}
 	}
 	statusCode, responseBody, failure, err := adapter.exchange(ctx, body, key, observe)
 	if err != nil {

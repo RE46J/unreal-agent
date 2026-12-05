@@ -148,18 +148,14 @@ func TestHumanPermissionRealTerminalConfirmationOnceDenyDetach(t *testing.T) {
 		} else {
 			send("\x1b[B\r")
 		}
-		end := inspectInteractive(t, client, s.ID, func(v host.View) bool {
-			for _, op := range v.Operations {
-				if op.ID == operation.ID(id) {
-					return op.Status == operation.StatusCompleted || op.Status == operation.StatusFailed
-				}
-			}
-			return false
-		})
-		for _, op := range end.Operations {
-			if op.ID == operation.ID(id) && ((op.Denial == nil) != allow) {
-				t.Fatal("PTY decision not canonical", op)
-			}
+		decisionCtx, cancelDecision := context.WithTimeout(t.Context(), 5*time.Second)
+		_, op, err := waitSubscribedOperation(decisionCtx, client, s.ID, operation.ID(id), operation.StatusCompleted, operation.StatusFailed)
+		cancelDecision()
+		if err != nil {
+			t.Fatal("PTY decision not observed", err)
+		}
+		if (op.Denial == nil) != allow {
+			t.Fatal("PTY decision not canonical", op)
 		}
 		readUntil("Permission decision recorded")
 	}

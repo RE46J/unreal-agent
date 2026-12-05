@@ -12,16 +12,22 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/contextengine"
+	"github.com/unreallabsai/unreal-agent/harness/contextstate"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
+	"github.com/unreallabsai/unreal-agent/harness/permission"
+	"github.com/unreallabsai/unreal-agent/harness/record"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
+	"github.com/unreallabsai/unreal-agent/harness/tool"
+	"github.com/unreallabsai/unreal-agent/harness/tool/observed"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 	"github.com/unreallabsai/unreal-agent/internal/testclaude"
 )
@@ -73,6 +79,285 @@ func TestClaudeChildUsesParentApprovalAndReturnsReport(t *testing.T) {
 	inspectInteractive(t, h.client, "designer", func(v host.View) bool { return hasChildReport(v, handle, "Sonnet report") })
 	if h.codexCalls.Load() != 0 {
 		t.Fatal("the Claude child contacted Codex")
+	}
+}
+
+// A rebuilt window tells a child to read its earlier conversation with record
+// show and record find. A Claude child's shell reaches its own Session through
+// the child's socket and Session ID, here in Full Access as in the Session
+// where these commands failed with gateway: transport_failed, and reaches no
+// other Session.
+func TestClaudeChildShellReadsItsOwnRecordAndState(t *testing.T) {
+	t.Parallel()
+	h := startOpenCodeGoChildren(t, false, false)
+	var steps []testclaude.AgentStep
+	for _, step := range []struct{ name, command string }{
+		{"own-record", h.binary + ` record show "rec:$UNREAL_AGENT_SESSION/1"`},
+		{"own-find", h.binary + " record find 'Run role fixture.'"},
+		{"own-state", h.binary + " state show"},
+		{"parent-record", h.binary + " record show rec:designer/1"},
+		{"parent-state", "UNREAL_AGENT_SESSION=designer " + h.binary + " state show"},
+	} {
+		input, err := json.Marshal(map[string]string{"command": "echo " + step.name + "; " + step.command})
+		if err != nil {
+			t.Fatal(err)
+		}
+		steps = append(steps, testclaude.AgentStep{Tool: "Bash", Input: input})
+	}
+	h.claude.Set(t, testclaude.Config{Catalog: claudeChildCatalog, AgentOnce: true, AgentFinal: "record report", AgentSteps: steps})
+	view, err := h.client.Open(t.Context(), host.Create, "designer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	control, err := h.client.WatchPermissions(t.Context(), "designer", view.Generation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(control.Cancel)
+	setGatewayHumanMode(t, control, permission.FullAccess)
+	if _, err := h.chooseRole(t, "all", "claude", "claude-sonnet-5-5", "high"); err != nil {
+		t.Fatal(err)
+	}
+	id, handle := startClaudeTestChild(t, h, "collector")
+	h.waitReport(t, string(handle), "record report")
+	child, err := subagent.ReadChild(t.Context(), filepath.Join(h.directory, "sessions"), id, 0, 256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What each step printed: a completed call is a receipt, and a failed call
+	// only a failed status carrying its output.
+	type output struct {
+		text   string
+		failed bool
+	}
+	results := map[string]output{}
+	keep := func(content string, failed bool) {
+		name, text, _ := strings.Cut(content, "\n")
+		results[name] = output{text, failed}
+	}
+	for _, op := range child.View.Operations {
+		value, err := operation.DecodeValue(op)
+		var result observed.Result
+		if err == nil && op.ToolName == tool.ClaudeCodeName && json.Unmarshal(value, &result) == nil && result.Tool == "Bash" {
+			keep(result.Content, result.IsError)
+		}
+	}
+	for _, item := range child.View.History.Items {
+		if status, ok := item.Data.(sessionstore.ToolCallStatus); ok && status.Status.Error != "" {
+			keep(status.Status.Error, true)
+		}
+	}
+	for _, name := range []string{"own-record", "own-find", "own-state"} {
+		if r, ok := results[name]; !ok || r.failed || strings.TrimSpace(r.text) == "" {
+			t.Errorf("%s from the child's shell: %+v", name, r)
+		}
+	}
+	// The parent reads the same record through its own lineage.
+	selection, err := json.Marshal(contextstate.RecordSelection{Locator: record.Item(string(id), 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := h.client.ContextCommand(t.Context(), "designer", "", "read-child-record", contextstate.Command{Action: contextstate.ShowRecord, Args: selection})
+	if err != nil || first.Page == nil {
+		t.Fatal("the parent could not read the child's record", err)
+	}
+	if got := strings.TrimSpace(results["own-record"].text); got != strings.TrimSpace(string(first.Page.Bytes)) {
+		t.Errorf("record show from the child's shell returned %q, the parent read %q", got, first.Page.Bytes)
+	}
+	if r := results["own-find"].text; !strings.Contains(r, "rec:"+string(id)+"/") || !strings.Contains(r, "Run role fixture.") {
+		t.Errorf("record find did not return the child's task: %s", r)
+	}
+	var state contextstate.State
+	if err := json.Unmarshal([]byte(results["own-state"].text), &state); err != nil || state.Session.ID != string(id) {
+		t.Errorf("state show returned another Session: %q, %v", state.Session.ID, err)
+	}
+	for _, name := range []string{"parent-record", "parent-state"} {
+		if r := results[name]; !r.failed || !strings.Contains(r.text, "gateway: not_found") {
+			t.Errorf("%s from the child's shell: %+v", name, r)
+		}
+	}
+}
+
+// bashResult is what one of a Claude child's Bash calls printed.
+type bashResult struct {
+	text   string
+	failed bool
+}
+
+// claudeChildBashResults lists what every Bash call in a child's history
+// printed: a completed call is a receipt, and a failed call only a failed
+// status carrying its output.
+func claudeChildBashResults(child host.View) []bashResult {
+	var results []bashResult
+	for _, op := range child.Operations {
+		value, err := operation.DecodeValue(op)
+		var result observed.Result
+		if err == nil && op.ToolName == tool.ClaudeCodeName && json.Unmarshal(value, &result) == nil && result.Tool == "Bash" {
+			results = append(results, bashResult{result.Content, result.IsError})
+		}
+	}
+	for _, item := range child.History.Items {
+		if status, ok := item.Data.(sessionstore.ToolCallStatus); ok && status.Status.Error != "" {
+			results = append(results, bashResult{status.Status.Error, true})
+		}
+	}
+	return results
+}
+
+// A Claude child is told to run its own state and record commands in every
+// permission mode, like the native State and Record tools of the other
+// children, and its shell does so without a request to its parent. Any other
+// command still follows the mode: in Ask it waits for the parent, in Read Only
+// it is denied.
+func TestClaudeChildSessionCommandsNeedNoApprovalInAskAndReadOnly(t *testing.T) {
+	for _, mode := range []permission.Mode{permission.Ask, permission.ReadOnly} {
+		t.Run(string(mode), func(t *testing.T) {
+			t.Parallel()
+			h := startOpenCodeGoChildren(t, false, false)
+			// A literal command names the child's own record, so the test picks the
+			// start's input ID, which fixes the child's Session ID. The synthetic
+			// Claude Code runs these steps in the first turn only: the parent's own
+			// turns, which it also runs, must not repeat them.
+			input := inbox.ID("session-commands")
+			handle := subagent.StartOperationID("designer", input)
+			id := subagent.ChildID("designer", handle)
+			locator := string(record.Item(string(id), 1))
+			marker := filepath.Join(h.cfg.Runtime.Workspace, "child-wrote.txt")
+			var steps []testclaude.AgentStep
+			for _, command := range []string{
+				h.binary + " state show",
+				h.binary + " record find 'Run role fixture.'",
+				h.binary + " record show '" + locator + "'",
+				"printf written > '" + marker + "'",
+			} {
+				raw, err := json.Marshal(map[string]string{"command": command})
+				if err != nil {
+					t.Fatal(err)
+				}
+				steps = append(steps, testclaude.AgentStep{Tool: "Bash", Input: raw})
+			}
+			h.claude.Set(t, testclaude.Config{Catalog: claudeChildCatalog, AgentOnce: true, AgentFinal: "commands report", AgentSteps: steps})
+			view, err := h.client.Open(t.Context(), host.Create, "designer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			control, err := h.client.WatchPermissions(t.Context(), "designer", view.Generation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(control.Cancel)
+			setGatewayHumanMode(t, control, mode)
+			if _, err := h.chooseRole(t, "all", "claude", "claude-sonnet-5-5", "high"); err != nil {
+				t.Fatal(err)
+			}
+
+			version, err := h.client.Version(t.Context(), "designer")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := modelExchange(t.Context(), h.client.Extension, modelRequest{Action: "child.start", ID: "designer", Generation: version.Generation, InputID: input, Template: "collector", Task: "Run role fixture."}); err != nil {
+				t.Fatal(err)
+			}
+
+			// The child's calls reach its parent in order: a Session command that
+			// asked for approval would show up here before the write.
+			var seen strings.Builder
+			wait := func(done func(string) bool) {
+				t.Helper()
+				for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); {
+					out := h.mustCLI(t, "", "wait", string(handle), "--timeout", "10s")
+					seen.WriteString(out)
+					if done(out) {
+						return
+					}
+				}
+				t.Fatal("the child did not finish\n", seen.String())
+			}
+			approval := regexp.MustCompile(`approval needed: request (\S+): [^\n]*`)
+			if mode == permission.Ask {
+				wait(approval.MatchString)
+				request := approval.FindStringSubmatch(seen.String())
+				if !strings.Contains(request[0], "printf written") {
+					t.Fatalf("a command other than the write asked its parent: %s", request[0])
+				}
+				if _, err := os.Stat(marker); !os.IsNotExist(err) {
+					t.Fatal("the write ran before the parent answered", err)
+				}
+				h.mustCLI(t, "", "approve", string(handle), request[1], "deny")
+			}
+			wait(func(out string) bool {
+				if mode == permission.ReadOnly && approval.MatchString(out) {
+					t.Fatal("Read Only asked the parent for approval:", approval.FindString(out))
+				}
+				return strings.Contains(out, "summary: commands report")
+			})
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatal("the denied write ran", err)
+			}
+			if parent, err := h.client.Inspect(t.Context(), "designer", 0, 1); err != nil || len(parent.Permissions.Pending) != 0 {
+				t.Fatalf("the child's requests reached the human: %+v, %v", parent.Permissions.Pending, err)
+			}
+
+			child, err := subagent.ReadChild(t.Context(), filepath.Join(h.directory, "sessions"), id, 0, 256)
+			if err != nil {
+				t.Fatal(err)
+			}
+			selection, err := json.Marshal(contextstate.RecordSelection{Locator: record.Locator(locator)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			read, err := h.client.ContextCommand(t.Context(), "designer", "", "read-child-record", contextstate.Command{Action: contextstate.ShowRecord, Args: selection})
+			if err != nil || read.Page == nil {
+				t.Fatal("the parent could not read the child's record", err)
+			}
+			var state, found, shown, failures int
+			for _, r := range claudeChildBashResults(child.View) {
+				var s contextstate.State
+				switch {
+				case r.failed:
+					failures++
+					want := "denied this tool call"
+					if mode == permission.ReadOnly {
+						want = "Read Only"
+					}
+					if !strings.Contains(r.text, want) {
+						t.Errorf("the write in %s ended with %q, want a refusal naming %q", mode, r.text, want)
+					}
+				case json.Unmarshal([]byte(r.text), &s) == nil && s.Session.ID != "":
+					if s.Session.ID != string(id) {
+						t.Errorf("state show returned another Session: %q", s.Session.ID)
+					}
+					state++
+				case strings.Contains(r.text, "rec:"+string(id)+"/") && strings.Contains(r.text, "Run role fixture."):
+					found++
+				case strings.TrimSpace(r.text) == strings.TrimSpace(string(read.Page.Bytes)):
+					shown++
+				}
+			}
+			if state != 1 || found != 1 || shown != 1 || failures != 1 {
+				t.Errorf("results in %s: %d state show, %d record find, %d record show, %d failed; all %+v", mode, state, found, shown, failures, claudeChildBashResults(child.View))
+			}
+
+			// The prompt names both command families with the literal path, so
+			// the child knows it may use them in this mode.
+			var prompt string
+			for _, call := range h.claude.Calls(t) {
+				if slices.Contains(call.Environment, claudeagent.SubagentSessionEnv+"="+string(id)) {
+					prompt = claudeCallOption(call, "--append-system-prompt")
+				}
+			}
+			for _, want := range []string{
+				h.binary + " subagent send-parent --text 'MESSAGE'",
+				"Use these Session commands through literal Bash in every permission mode. Read current state with " + h.binary + " state show",
+				h.binary + " record find 'QUERY'",
+				h.binary + " record show 'LOCATOR'",
+				"(now: " + mode.Label() + ")",
+			} {
+				if !strings.Contains(prompt, want) {
+					t.Errorf("the child's prompt lacks %q:\n%s", want, prompt)
+				}
+			}
+		})
 	}
 }
 

@@ -2,6 +2,7 @@ package llm
 
 import (
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -22,15 +23,24 @@ func (o SubscriptionObservation) PercentTime() time.Time {
 	return o.ObservedAt
 }
 
+// ClaudeWeeklyModel returns the model name from a per-model weekly window.
+func ClaudeWeeklyModel(window string) string {
+	model, ok := strings.CutPrefix(window, "seven_day_")
+	if !ok {
+		return ""
+	}
+	return model
+}
+
 func (o SubscriptionObservation) PeriodMinutes() int64 {
 	if o.WindowMinutes != nil && *o.WindowMinutes > 0 {
 		return *o.WindowMinutes
 	}
 	if o.Provider == "claude" {
-		switch o.Window {
-		case "five_hour":
+		switch {
+		case o.Window == "five_hour":
 			return 5 * 60
-		case "seven_day", "seven_day_opus", "seven_day_sonnet":
+		case o.Window == "seven_day" || ClaudeWeeklyModel(o.Window) != "":
 			return 7 * 24 * 60
 		}
 	}
@@ -82,11 +92,16 @@ func (latest *SubscriptionObservations) Merge(observations SubscriptionObservati
 	}
 }
 
+func (o SubscriptionObservation) hasClaudeUsagePercent() bool {
+	return o.Provider == "claude" && o.PercentFromClaudeUsage && o.UsedPercent != nil
+}
+
 func (o *SubscriptionObservation) invalidatePercent(through time.Time) {
 	if through.After(o.PercentInvalidatedAt) {
 		o.PercentInvalidatedAt = through
 	}
-	if o.UsedPercent != nil && !o.PercentTime().After(o.PercentInvalidatedAt) {
+	// Claude's status events only invalidate percentages from the event stream.
+	if o.UsedPercent != nil && !o.hasClaudeUsagePercent() && !o.PercentTime().After(o.PercentInvalidatedAt) {
 		o.UsedPercent, o.PercentObservedAt = nil, time.Time{}
 	}
 }
@@ -95,6 +110,35 @@ func (o *SubscriptionObservation) recoverAfterSuccess(at time.Time) {
 	if o.Provider == "claude" && o.Status == "rejected" && at.After(o.ObservedAt) {
 		o.invalidatePercent(o.ObservedAt)
 	}
+}
+
+// carryClaudeUsagePercent keeps the independent /usage measurement through a
+// later status update. The CLI prints the reset minute, but the stream can
+// identify the exact second in that minute. Do not carry a sample into a new cycle.
+func (o *SubscriptionObservation) carryClaudeUsagePercent(prior SubscriptionObservation) {
+	period := o.PeriodMinutes()
+	if period <= 0 || period != prior.PeriodMinutes() ||
+		o.UsedPercent != nil && !o.PercentTime().Before(prior.PercentTime()) {
+		return
+	}
+	reset := o.ResetsAt
+	switch {
+	case reset.IsZero():
+		reset = prior.ResetsAt
+	case prior.ResetsAt.IsZero():
+		if prior.PercentTime().Before(reset.Add(-time.Duration(period) * time.Minute)) {
+			return
+		}
+	case !o.SameCycle(prior) && !reset.Truncate(time.Minute).Equal(prior.ResetsAt.Truncate(time.Minute)):
+		return
+	}
+	if !reset.IsZero() && !o.ObservedAt.Before(reset) ||
+		reset.IsZero() && o.ObservedAt.Sub(prior.PercentTime()) >= time.Duration(period)*time.Minute {
+		return
+	}
+	o.ResetsAt = reset
+	o.UsedPercent, o.PercentObservedAt = prior.UsedPercent, prior.PercentTime()
+	o.PercentFromClaudeUsage = true
 }
 
 func (latest *SubscriptionObservations) add(o SubscriptionObservation) {
@@ -129,7 +173,9 @@ func (latest *SubscriptionObservations) add(o SubscriptionObservation) {
 	if older.PercentInvalidatedAt.After(newer.PercentInvalidatedAt) {
 		newer.invalidatePercent(older.PercentInvalidatedAt)
 	}
-	if (newer.Status == "rejected" || newer.Status == "allowed_warning") && older.UsedPercent != nil &&
+	if older.hasClaudeUsagePercent() {
+		newer.carryClaudeUsagePercent(older)
+	} else if (newer.Status == "rejected" || newer.Status == "allowed_warning") && older.UsedPercent != nil &&
 		(newer.PercentInvalidatedAt.IsZero() || older.PercentTime().After(newer.PercentInvalidatedAt)) &&
 		(newer.UsedPercent == nil || newer.PercentTime().Before(older.PercentTime())) {
 		candidate := newer

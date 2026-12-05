@@ -37,5 +37,5 @@
 対話型 TUI では、既存のプライベート Unix ソケット上の拡張ハンドラを通じて以下のコマンドを提供します。
 - `/child <ID>` — 対象の子を選択（フォーカス）し、1秒ごとにスナップショットを更新します。
 - `/child-history [after] [limit]` / `/child-next` — 子の永続化履歴をページ単位で表示します。
-- `/child-send <TEXT>` / `/child-cancel` / `/child-resume` — 安定した `InputID` を付与して親 Host へ制御リクエストを委譲します。
+- `/child-cancel` / `/child-resume` — 安定した `InputID` を付与して親 Host へ制御リクエストを委譲します。子への指示は親エージェントだけが出します。人が子に直接指示を送るコマンドはありません。
 - `/child-retry` — 送信結果が不明な制御リクエストを元の `InputID` のまま安全に再送します。

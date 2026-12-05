@@ -1,7 +1,6 @@
 package subagent
 
 import (
-	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -55,11 +54,10 @@ type UsageWindows struct {
 }
 
 type usageWindowsBuilder struct {
-	all, recent, last10, last60 usage.WindowBuilder
+	recent, last10, last60 usage.WindowBuilder
 }
 
 func (w *usageWindowsBuilder) add(role string, sample usage.Sample, now time.Time, since time.Duration) {
-	w.all.Add(role, sample)
 	if sample.At.IsZero() || sample.At.After(now) {
 		return
 	}
@@ -75,8 +73,8 @@ func (w *usageWindowsBuilder) add(role string, sample usage.Sample, now time.Tim
 	}
 }
 
-func (w *usageWindowsBuilder) windows() UsageWindows {
-	return UsageWindows{All: w.all.Window(), Last10m: w.last10.Window(), Last60m: w.last60.Window(), Recent: w.recent.Window()}
+func (w *usageWindowsBuilder) windows(all usage.Window) UsageWindows {
+	return UsageWindows{All: all, Last10m: w.last10.Window(), Last60m: w.last60.Window(), Recent: w.recent.Window()}
 }
 
 type UsageReport struct {
@@ -95,9 +93,12 @@ type UsageReport struct {
 // UsageReader caches only the usage projection. Its byte cursors follow
 // immutable prefixes across archival and are independent of the Host's writer.
 type UsageReader struct {
-	mu    sync.Mutex
-	store *localfile.Store
-	nodes map[session.ID]*usageNode
+	mu        sync.Mutex
+	store     *localfile.Store
+	nodes     map[session.ID]*usageNode
+	memory    *usageRetention
+	all       map[session.ID]usageAll
+	allowance map[session.ID]usageAllowance
 }
 
 func OpenUsageReader(directory string) (*UsageReader, error) {
@@ -105,65 +106,112 @@ func OpenUsageReader(directory string) (*UsageReader, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &UsageReader{store: store, nodes: make(map[session.ID]*usageNode)}, nil
+	r := &UsageReader{store: store, nodes: make(map[session.ID]*usageNode), memory: new(usageRetention)}
+	trackUsageReader(r)
+	return r, nil
 }
 
 type usageNode struct {
-	usage.Session
-	cursor   localfile.UsageCursor
-	children map[operation.ID]usageChild
-	queued   map[operation.ID]uint64
-	started  map[operation.ID]bool
-	notices  map[inbox.ID]bool
+	usage.Projection
+	cursor            localfile.UsageCursor
+	Parent            session.ID
+	layer, template   string
+	children          usageChildStarts
+	queued            map[operation.ID]uint64
+	started           map[operation.ID]bool
+	notices           map[inbox.ID]bool
+	history           usage.AllowanceHistory
+	chargeRevision    uint64
+	allowanceRevision uint64
 }
 
-type usageChild struct {
-	plan   Plan
-	status operation.Status
+type usageStart struct {
+	ID                          session.ID
+	Handle                      operation.ID
+	Status                      operation.Status
+	Template, Layer, usageTitle string
+	budgetSteps                 int
+	usageReceipt                bool
+}
+
+type usageChildStarts struct{ starts map[operation.ID]usageStart }
+
+func (s usageChildStarts) Ordered() []usageStart {
+	out := make([]usageStart, 0, len(s.starts))
+	for _, id := range slices.Sorted(maps.Keys(s.starts)) {
+		out = append(out, s.starts[id])
+	}
+	return out
 }
 
 func (n *usageNode) update(id session.ID, op operation.Operation) {
 	if op.Type != operation.TypeRemoteJob || op.ToolName != "" && op.ToolName != "SubagentStart" {
 		return
 	}
-	if child, ok := n.children[op.ID]; ok {
-		child.status = op.Status
-		n.children[op.ID] = child
+	if child, ok := n.children.starts[op.ID]; ok {
+		// Usage has always reused the start metadata on a status update.
+		child.Status = op.Status
+		n.children.starts[op.ID] = child
 		return
 	}
-	p, err := DecodePlan(op)
-	if err == nil && p.Action == "start" && p.ParentID == id {
-		n.children[op.ID] = usageChild{p, op.Status}
+	p, _, _ := childStartPlan(id, op)
+	if p.ChildID == "" {
+		return
 	}
+	if n.children.starts == nil {
+		n.children.starts = make(map[operation.ID]usageStart)
+	}
+	n.children.starts[op.ID] = usageStart{ID: p.ChildID, Handle: op.ID, Status: op.Status, Template: p.Template, Layer: p.Configuration.Layer,
+		usageTitle: childUsageTitle(p), budgetSteps: p.Brief.BudgetSteps, usageReceipt: p.UsageReceipt}
 }
 
-func (n *usageNode) apply(id session.ID, r localfile.UsageRecord) {
+func (n *usageNode) reset(cutoff time.Time) {
+	*n = usageNode{cursor: n.cursor, chargeRevision: n.chargeRevision + 1, allowanceRevision: n.allowanceRevision + 1}
+	n.Prune(cutoff)
+}
+
+func (n *usageNode) apply(id session.ID, r localfile.UsageRecord, cutoff time.Time) {
 	switch r.Kind {
 	case sessionstore.ItemFork:
-		*n = usageNode{cursor: n.cursor, children: make(map[operation.ID]usageChild), queued: make(map[operation.ID]uint64),
-			started: make(map[operation.ID]bool), notices: make(map[inbox.ID]bool)}
+		n.reset(cutoff)
 	case sessionstore.ItemTurn:
 		n.Turn(r.Turn)
 	}
 	if r.Response != nil {
-		n.Response(r.At, *r.Response)
+		prior := n.ClaudeSuccessAt()
+		if sample, ok := n.ObserveResponse(r.At, *r.Response); ok && usage.HasChargeValue(sample.Charge) {
+			n.chargeRevision++
+		}
+		if n.ClaudeSuccessAt().After(prior) {
+			n.allowanceRevision++
+		}
 	}
 	if h := r.Host; h != nil {
-		n.Host(r.At, *h)
+		n.ObserveHost(r.At, *h)
 		if h.Kind == "configuration" {
 			var lineage struct {
 				ParentID        session.ID
 				Layer, Template string
 			}
 			if json.Unmarshal(h.Configuration, &lineage) == nil {
-				n.Parent, n.Layer, n.Template = lineage.ParentID, lineage.Layer, lineage.Template
+				n.Parent, n.layer, n.template = lineage.ParentID, lineage.Layer, lineage.Template
 			}
+		}
+		usage.AllowanceObservations(r.At, *h, n.history.Add)
+		if h.Activity != nil && h.Activity.Kind == llm.ActivitySubscriptionUsage {
+			n.allowanceRevision++
 		}
 		if a := h.Activity; a != nil {
 			switch a.Kind {
 			case childQueued:
+				if n.queued == nil {
+					n.queued = make(map[operation.ID]uint64)
+				}
 				n.queued[operation.ID(a.ID)] = a.QueueOrder
 			case childStarted:
+				if n.started == nil {
+					n.started = make(map[operation.ID]bool)
+				}
 				n.started[operation.ID(a.ID)] = true
 			}
 		}
@@ -171,6 +219,9 @@ func (n *usageNode) apply(id session.ID, r localfile.UsageRecord) {
 	if input := r.Input; input != nil {
 		switch input.Kind {
 		case inbox.InputPeer:
+			if n.notices == nil {
+				n.notices = make(map[inbox.ID]bool)
+			}
 			n.notices[input.ID] = true
 		case inbox.InputControl:
 			if op, err := sessionstore.DecodeOperationIntent(*input); err == nil {
@@ -183,17 +234,22 @@ func (n *usageNode) apply(id session.ID, r localfile.UsageRecord) {
 	}
 }
 
-func (r *UsageReader) readNode(ctx context.Context, id session.ID) (*usageNode, error) {
+func (r *UsageReader) readNode(ctx context.Context, id session.ID, purpose usagePurpose) (*usageNode, error) {
+	return r.readNodeAt(ctx, id, purpose, usage.SpendCutoff(time.Now()))
+}
+
+func (r *UsageReader) readNodeAt(ctx context.Context, id session.ID, purpose usagePurpose, cutoff time.Time) (*usageNode, error) {
 	n := r.nodes[id]
-	if n == nil {
-		n = &usageNode{}
+	newNode := n == nil
+	if newNode {
+		n = new(usageNode)
 		r.nodes[id] = n
 	}
-	next, err := r.store.ReadUsage(ctx, id, n.cursor, func() {
-		*n = usageNode{children: make(map[operation.ID]usageChild), queued: make(map[operation.ID]uint64),
-			started: make(map[operation.ID]bool), notices: make(map[inbox.ID]bool)}
-	}, func(row localfile.UsageRecord) { n.apply(id, row) })
+	before := n.SampleCount()
+	n.Prune(cutoff)
+	next, bytesRead, err := r.store.ReadUsage(ctx, id, n.cursor, func() { n.reset(cutoff) }, func(row localfile.UsageRecord) { n.apply(id, row, cutoff) })
 	n.cursor = next
+	r.observeUsageRead(purpose, newNode, n.SampleCount()-before, bytesRead)
 	return n, err
 }
 
@@ -203,12 +259,16 @@ type usageEntry struct {
 	started bool
 }
 
-func (r *UsageReader) readTree(ctx context.Context, root session.ID, activeOnly bool) ([]usageEntry, error) {
+func (r *UsageReader) readTree(ctx context.Context, root session.ID, activeOnly bool, purpose usagePurpose) ([]usageEntry, error) {
+	return r.readTreeAt(ctx, root, activeOnly, purpose, usage.SpendCutoff(time.Now()))
+}
+
+func (r *UsageReader) readTreeAt(ctx context.Context, root session.ID, activeOnly bool, purpose usagePurpose, cutoff time.Time) ([]usageEntry, error) {
 	entries := []usageEntry{{SessionUsage: SessionUsage{ID: root}}}
 	seen := map[session.ID]bool{root: true}
 	for i := 0; i < len(entries); i++ {
 		entry := &entries[i]
-		n, err := r.readNode(ctx, entry.ID)
+		n, err := r.readNodeAt(ctx, entry.ID, purpose, cutoff)
 		if err != nil {
 			if i == 0 || ctx.Err() != nil {
 				return nil, err
@@ -220,100 +280,41 @@ func (r *UsageReader) readTree(ctx context.Context, root session.ID, activeOnly 
 		if entry.Parent == "" {
 			entry.Parent = n.Parent
 		}
-		if n.Layer != "" {
-			entry.Role = n.Layer
+		if n.layer != "" {
+			entry.Role = n.layer
 		}
 		if entry.Role == "" {
 			entry.Role = "main"
 			if entry.Parent != "" {
-				entry.Role = RoleGroup(n.Template)
+				entry.Role = RoleGroup(n.template)
 			}
 		}
 		var next []usageEntry
-		for _, id := range slices.Sorted(maps.Keys(n.children)) {
-			c := n.children[id]
-			if activeOnly && terminalStatus(c.status) {
+		for _, c := range n.children.Ordered() {
+			id := c.Handle
+			if activeOnly && terminalStatus(c.Status) {
 				continue
 			}
-			if seen[c.plan.ChildID] {
+			if seen[c.ID] {
 				entry.Partial = true
 				continue
 			}
-			seen[c.plan.ChildID] = true
-			layer := c.plan.Configuration.Layer
+			seen[c.ID] = true
+			layer := c.Layer
 			if layer == "" {
-				layer = ResolveLayer(c.plan.Template, entry.Role)
+				layer = ResolveLayer(c.Template, entry.Role)
 			}
-			state := string(c.status)
-			started := n.started[id] || c.status == operation.StatusCompleted || c.status == operation.StatusAwaiting && n.queued[id] == 0
-			if n.queued[id] > 0 && !started && !terminalStatus(c.status) && c.status != operation.StatusCanceling {
+			state := string(c.Status)
+			started := n.started[id] || c.Status == operation.StatusCompleted || c.Status == operation.StatusAwaiting && n.queued[id] == 0
+			if n.queued[id] > 0 && !started && !terminalStatus(c.Status) && c.Status != operation.StatusCanceling {
 				state = "queued"
 			}
-			next = append(next, usageEntry{SessionUsage: SessionUsage{ID: c.plan.ChildID, Parent: entry.ID, Handle: id,
-				Title: childUsageTitle(c.plan), Role: layer, Template: c.plan.Template, State: state, BudgetSteps: c.plan.Brief.BudgetSteps}, started: started})
+			next = append(next, usageEntry{SessionUsage: SessionUsage{ID: c.ID, Parent: entry.ID, Handle: id,
+				Title: c.usageTitle, Role: layer, Template: c.Template, State: state, BudgetSteps: c.budgetSteps}, started: started})
 		}
 		entries = append(entries, next...)
 	}
 	return entries, nil
-}
-
-// Read projects the caller's Session and its whole subtree, including archived
-// children. All windows end at now, in the caller's local zone for Today.
-func (r *UsageReader) Read(ctx context.Context, root session.ID, now time.Time, since time.Duration) (UsageReport, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	entries, err := r.readTree(ctx, root, false)
-	if err != nil {
-		return UsageReport{}, err
-	}
-	report := UsageReport{Root: root, At: now, Since: since.String(), Sessions: make([]SessionUsage, len(entries))}
-	var wholeTree, own usageWindowsBuilder
-	spend := usage.NewSpendBuilder(now)
-	var latest llm.SubscriptionObservations
-	var history []llm.SubscriptionObservation
-	tree := make([]usage.TotalsBuilder, len(entries))
-	index := make(map[session.ID]int, len(entries))
-	for i, entry := range entries {
-		index[entry.ID] = i
-		report.Sessions[i] = entry.SessionUsage
-		if entry.node == nil {
-			continue
-		}
-		latest.Merge(entry.node.Latest)
-		history = append(history, entry.node.Allowance...)
-		for sample := range entry.node.Samples {
-			tree[i].Add(sample)
-			wholeTree.add(entry.Role, sample, now, since)
-			if i == 0 {
-				own.add(entry.Role, sample, now, since)
-			}
-			spend.Add(sample)
-		}
-		report.Sessions[i].Own = tree[i].Totals()
-	}
-	for i := len(entries) - 1; i >= 0; i-- {
-		row := &report.Sessions[i]
-		row.Subtree = tree[i].Totals()
-		if i > 0 {
-			parent := index[row.Parent]
-			tree[parent].Merge(row.Subtree)
-			report.Sessions[parent].Partial = report.Sessions[parent].Partial || row.Partial
-			if parent == 0 {
-				report.TopChildren = append(report.TopChildren, *row)
-			}
-		}
-	}
-	slices.SortFunc(report.TopChildren, func(a, b SessionUsage) int {
-		return cmp.Or(cmp.Compare(b.Subtree.Calls, a.Subtree.Calls), cmp.Compare(a.ID, b.ID))
-	})
-	windows := wholeTree.windows()
-	report.All, report.Last10m, report.Last60m, report.Recent = windows.All, windows.Last10m, windows.Last60m, windows.Recent
-	report.Own = own.windows()
-	report.CallsPerHour = float64(report.Recent.Totals.Calls) / since.Hours()
-	report.Partial = report.Sessions[0].Partial
-	report.Allowances = usage.Allowances(now, latest, history)
-	report.Spend = spend.Spend(report.Partial)
-	return report, nil
 }
 
 func (p Plan) BudgetText() string {

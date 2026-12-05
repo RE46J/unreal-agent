@@ -12,13 +12,13 @@ import (
 	ledgerusage "github.com/unreallabsai/unreal-agent/harness/usage"
 )
 
-func watchSpend(ctx context.Context, load func(context.Context, time.Duration) (subagent.UsageReport, error), updates chan<- []ledgerusage.Spend) {
+func watchSpend(ctx context.Context, load func(context.Context) ([]ledgerusage.Spend, error), updates chan<- []ledgerusage.Spend) {
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()
 	for {
-		if report, err := load(ctx, time.Hour); err == nil {
+		if spend, err := load(ctx); err == nil {
 			select {
-			case updates <- report.Spend:
+			case updates <- spend:
 			case <-ctx.Done():
 				return
 			}

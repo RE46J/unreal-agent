@@ -43,10 +43,11 @@ type RequestUsage struct {
 // SubscriptionUsage is an account allowance snapshot. Percent and reset are
 // provider fields; they do not describe token usage or billed cost.
 type SubscriptionUsage struct {
-	Window, Status string    `json:",omitzero"`
-	UsedPercent    *float64  `json:",omitzero"`
-	WindowMinutes  *int64    `json:",omitzero"`
-	ResetsAt       time.Time `json:",omitzero"`
+	Window, Status         string    `json:",omitzero"`
+	UsedPercent            *float64  `json:",omitzero"`
+	WindowMinutes          *int64    `json:",omitzero"`
+	ResetsAt               time.Time `json:",omitzero"`
+	PercentFromClaudeUsage bool      `json:",omitzero"` // /usage, independent of rate_limit_event status
 }
 
 // ContextRedaction measures public payload bytes, excluding provider replay

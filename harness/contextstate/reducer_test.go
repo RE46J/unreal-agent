@@ -90,7 +90,7 @@ func TestReducerIndependentOrderAndIdempotence(t *testing.T) {
 	}
 }
 
-func TestReducerKeepsOnlyProcessedCountsAndLocators(t *testing.T) {
+func TestReducerKeepsProcessedCountsLocatorsAndChildReports(t *testing.T) {
 	const old = record.Locator("rec:events/90")
 	const other = record.Locator("rec:events/91")
 	at := time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC)
@@ -149,10 +149,48 @@ func TestReducerKeepsOnlyProcessedCountsAndLocators(t *testing.T) {
 		len(s.Children.Current) != 1 || s.Children.Current["review"].Accept != AcceptPending {
 		t.Fatalf("current entries changed: %s", stateBytes(t, s))
 	}
-	for _, forbidden := range []string{"processed request", "processed plan", "processed child", "processed approval",
-		"processed question", "processed issue", "processed earlier artifact", "explicit review reason", "mixed peer body"} {
+	if got, want := s.Children.Settled["reader"], (ChildSummary{
+		Title: "processed child", State: ChildFinished, Accept: AcceptRejected, ReviewReason: "explicit review reason", Report: old, LastEvent: record.Item("events", 15),
+	}); got != want {
+		t.Fatalf("the review lost the terminal report or its evidence: %+v", got)
+	}
+	for _, forbidden := range []string{"processed request", "processed plan", "processed approval",
+		"processed question", "processed issue", "processed earlier artifact", "mixed peer body"} {
 		if bytes.Contains(stateBytes(t, s), []byte(forbidden)) {
-			t.Fatalf("L2 still contains %q", forbidden)
+			t.Fatalf("replay state still contains %q", forbidden)
+		}
+	}
+	shown := stateBytes(t, s.Render(0))
+	for _, forbidden := range []string{`"settled"`, "processed child", "explicit review reason"} {
+		if bytes.Contains(shown, []byte(forbidden)) {
+			t.Fatalf("StateShow still contains %q", forbidden)
+		}
+	}
+}
+
+func TestChildReportKeepsTheLatestExplicitReview(t *testing.T) {
+	const handle = "worker"
+	report := record.Address{Session: "child", Kind: record.ChildReport, Sequence: 3, Handle: handle}.Locator()
+	early := fixtureEvent(t, 1, ChildChanged, ChildUpdate{Child: Child{Handle: handle, Title: "Review fixture", State: ChildRunning, Accept: AcceptRejected}, Why: "early review"})
+	finish := fixtureEvent(t, 2, ChildChanged, ChildUpdate{Child: Child{Handle: handle, State: ChildFinished, EndedBy: EndedByFinish, Report: report}})
+	later := fixtureEvent(t, 3, ChildChanged, ChildUpdate{Child: Child{Handle: handle, Accept: AcceptAccepted}, Why: "revised review"})
+	latest := fixtureEvent(t, 4, ChildChanged, ChildUpdate{Child: Child{Handle: handle, Accept: AcceptAccepted}})
+	p := reduceEvents(t, []Event{early})
+	if rows := p.State.RenderWindow(0).Children.Current; len(rows) != 0 {
+		t.Fatalf("review alone should not create a terminal row: %+v", rows)
+	}
+	for _, check := range []struct {
+		event  Event
+		accept Acceptance
+		why    string
+	}{{finish, AcceptRejected, "early review"}, {later, AcceptAccepted, "revised review"}, {latest, AcceptAccepted, ""}} {
+		if err := p.Apply(check.event); err != nil {
+			t.Fatal(err)
+		}
+		s := p.State.RenderWindow(0)
+		want := ChildSummary{Title: "Review fixture", State: ChildFinished, Accept: check.accept, ReviewReason: check.why, Report: report, LastEvent: check.event.Record}
+		if got := s.Children.Current[handle].summary(); got != want || s.Children.Processed.Count != 1 {
+			t.Fatalf("event %s lost the result or review: got %+v, want %+v", check.event.ID, got, want)
 		}
 	}
 }

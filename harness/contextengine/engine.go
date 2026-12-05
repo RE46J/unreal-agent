@@ -170,6 +170,14 @@ func (e *Engine) ObserveOperation(op operation.Operation) {
 	e.observeOperation(op)
 }
 func (e *Engine) observeOperation(op operation.Operation) {
+	// Only active operations are part of the Engine's public state. A
+	// terminal observation replaces, rather than retaining, an active one.
+	switch op.Status {
+	case operation.StatusReady, operation.StatusAwaiting, operation.StatusCanceling:
+	default:
+		delete(e.ops, string(op.ID))
+		return
+	}
 	v := OperationState{ID: string(op.ID), Type: string(op.Type), Tool: op.ToolName, Status: string(op.Status)}
 	if op.Type == operation.TypeRemoteJob {
 		key := sha256.Sum256(op.State)

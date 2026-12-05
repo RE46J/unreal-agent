@@ -13,7 +13,15 @@ import (
 )
 
 func progressSession() *Session {
-	return &Session{running: true, Generation: "g", subscribers: map[uint64]chan Event{}, items: []sessionstore.Item{{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "turn1"}}}}
+	s := &Session{running: true, Generation: "g", subscribers: map[uint64]chan Event{}}
+	rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "turn1"}})
+	return s
+}
+
+// These in-memory fixtures can omit fields required by the wire format.
+func rememberProgressItem(s *Session, item sessionstore.Item) {
+	item.Sequence = s.lastItem + 1
+	s.rememberOwnedItem(item, false)
 }
 
 func TestModelProgressNotifiesOnFirstDeltaAndCompletion(t *testing.T) {
@@ -70,7 +78,7 @@ func TestProgressBoundResetLateAndFallback(t *testing.T) {
 		t.Fatalf("late progress: %+v", v.Progress)
 	}
 	s.mu.Lock()
-	s.items = append(s.items, sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "turn2"}})
+	rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "turn2"}})
 	s.mu.Unlock()
 	fallback := s.withProgress(modelFunc(func(context.Context, llm.Request, llm.RequestOptions) (llm.Response, error) {
 		late(llm.Progress{Attempt: 99, Delta: "old turn"})
@@ -82,7 +90,7 @@ func TestProgressBoundResetLateAndFallback(t *testing.T) {
 		t.Fatalf("fallback: %+v", v.Progress)
 	}
 	s.mu.Lock()
-	s.rememberItem(sessionstore.Item{Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{TurnID: "turn2"}}, false)
+	rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{TurnID: "turn2"}})
 	s.mu.Unlock()
 	v, _ = s.Inspect(0, 1)
 	if v.Progress != nil {
@@ -152,8 +160,8 @@ func TestProgressToolContinuationGetsItsOwnEphemeralEpoch(t *testing.T) {
 	}))
 	_, err := a.Respond(t.Context(), llm.Request{}, llm.RequestOptions{Tools: func(context.Context, llm.Response) ([]llm.ToolOutcome, error) {
 		s.mu.Lock()
-		s.rememberItem(sessionstore.Item{Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{TurnID: "turn1"}}, false)
-		s.rememberItem(sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "turn2", PreviousTurnID: "turn1", ToolContinuation: "turn1"}}, false)
+		rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{TurnID: "turn1"}})
+		rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "turn2", PreviousTurnID: "turn1", ToolContinuation: "turn1"}})
 		s.mu.Unlock()
 		return nil, nil
 	}})
@@ -179,7 +187,7 @@ func TestProgressSteeringContinuationKeepsStreaming(t *testing.T) {
 	}))
 	_, err := a.Respond(t.Context(), llm.Request{}, llm.RequestOptions{Steering: func(context.Context) ([]llm.BatchInput, error) {
 		s.mu.Lock()
-		s.rememberItem(sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "steered", PreviousTurnID: "turn1", ToolContinuation: "turn1"}}, false)
+		rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "steered", PreviousTurnID: "turn1", ToolContinuation: "turn1"}})
 		s.mu.Unlock()
 		return []llm.BatchInput{{Text: "answer me"}}, nil
 	}})

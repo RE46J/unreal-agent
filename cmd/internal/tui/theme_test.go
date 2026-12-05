@@ -42,27 +42,28 @@ func TestEnvironmentColorDepth(t *testing.T) {
 func TestRoleColorSGR(t *testing.T) {
 	for _, tc := range []struct {
 		role                     colorRole
+		name                     string
 		truecolor, indexed, ansi string
 	}{
-		{bandSession, "38;2;238;237;254;48;2;60;52;137", "38;5;255;48;5;55", "97;45"},
-		{bandOK, "38;2;225;245;238;48;2;8;80;65", "38;5;194;48;5;23", "30;42"},
-		{bandWarn, "38;2;250;238;218;48;2;99;56;6", "38;5;230;48;5;94", "30;43"},
-		{bandBad, "38;2;252;235;235;48;2;121;31;31", "38;5;224;48;5;88", "97;41"},
-		{bandNeutral, "38;2;211;209;199;48;2;44;44;42", "38;5;252;48;5;236", "97;100"},
-		{chipColor, "38;2;211;209;199;48;2;36;36;42", "38;5;252;48;5;235", "97;100"},
-		{chipBad, "38;2;252;235;235;48;2;80;19;19", "38;5;224;48;5;52", "97;41"},
-		{cardColor, "39;48;2;31;31;37", "39;48;5;235", "39"},
-		{youBlock, "39;48;2;34;34;42", "39;48;5;235", "39"},
-		{badgeColor, "38;2;241;239;232;48;2;68;68;65", "38;5;255;48;5;238", "97;100"},
-		{stateRun, "38;2;93;202;165", "38;5;79", "36"},
-		{stateStall, "38;2;250;199;117", "38;5;222", "33"},
-		{stateBad, "38;2;240;149;149", "38;5;210", "31"},
-		{stateDone, "38;2;151;196;89", "38;5;149", "32"},
-		{stateMain, "38;2;175;169;236", "38;5;147", "35"},
-		{stateYou, "38;2;133;183;235", "38;5;111", "36"},
-		{dimColor, "38;2;134;132;124", "38;5;244", "2"},
+		{bandSession, "band.session", "38;2;238;237;254;48;2;60;52;137", "38;5;255;48;5;55", "97;45"},
+		{bandOK, "band.ok", "38;2;225;245;238;48;2;8;80;65", "38;5;194;48;5;23", "30;42"},
+		{bandWarn, "band.warn", "38;2;250;238;218;48;2;99;56;6", "38;5;230;48;5;94", "30;43"},
+		{bandBad, "band.bad", "38;2;252;235;235;48;2;121;31;31", "38;5;224;48;5;88", "97;41"},
+		{bandNeutral, "band.neutral", "38;2;211;209;199;48;2;44;44;42", "38;5;252;48;5;236", "97;100"},
+		{chipColor, "chip", "38;2;211;209;199;48;2;36;36;42", "38;5;252;48;5;235", "97;100"},
+		{chipBad, "chip.bad", "38;2;252;235;235;48;2;80;19;19", "38;5;224;48;5;52", "97;41"},
+		{cardColor, "card", "39;48;2;31;31;37", "39;48;5;235", "39"},
+		{youBlock, "youBlock", "39;48;2;34;34;42", "39;48;5;235", "39"},
+		{badgeColor, "badge", "38;2;241;239;232;48;2;68;68;65", "38;5;255;48;5;238", "97;100"},
+		{stateRun, "s.run", "38;2;93;202;165", "38;5;79", "36"},
+		{stateStall, "s.stall", "38;2;250;199;117", "38;5;222", "33"},
+		{stateBad, "s.bad", "38;2;240;149;149", "38;5;210", "31"},
+		{stateDone, "s.done", "38;2;151;196;89", "38;5;149", "32"},
+		{stateMain, "s.main", "38;2;175;169;236", "38;5;147", "35"},
+		{stateYou, "s.you", "38;2;133;183;235", "38;5;111", "36"},
+		{dimColor, "dim", "38;2;134;132;124", "38;5;244", "2"},
 	} {
-		t.Run(string(tc.role), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			for _, mode := range []struct {
 				theme Theme
 				want  string
@@ -110,7 +111,7 @@ func TestThemeFallbackSymbolsAndSections(t *testing.T) {
 				want = "[value]"
 			}
 			if got := theme.roleLine("value", role).plain(); got != want {
-				t.Fatalf("theme %+v role %s = %q, want %q", theme, role, got, want)
+				t.Fatalf("theme %+v role %d = %q, want %q", theme, role, got, want)
 			}
 		}
 		if got := theme.roleLine("▌", cardColor).plain(); got != theme.symbol("▌", "|") {
@@ -140,5 +141,70 @@ func TestColorModesKeepFrameAndSectionWidths(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestMarkdownStyleSGR(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		s    style
+		want string
+	}{
+		{"italic", style{italic: true}, "\x1b[3m"},
+		{"underline", style{underline: true}, "\x1b[4m"},
+		{"strike", style{strike: true}, "\x1b[9m"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (Theme{}).sgr(tc.s); got != tc.want {
+				t.Fatalf("SGR = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		theme      Theme
+		attributes string
+		code       string
+	}{
+		{"16", Theme{Depth: Color16}, "\x1b[1;2;3;4;7;9;36m", "\x1b[36m"},
+		{"256", Theme{Depth: Color256}, "\x1b[1;2;3;4;7;9;36m", "\x1b[36m"},
+		{"truecolor", Theme{Depth: ColorTrue}, "\x1b[1;2;3;4;7;9;36m", "\x1b[36m"},
+		{"NO_COLOR", Theme{NoColor: true}, "\x1b[1;2;3;4;7;9m", ""},
+		{"Plain", Theme{Plain: true}, "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.theme.sgr(visualStyle(codeColor)); got != tc.code {
+				t.Errorf("code fg SGR = %q, want %q", got, tc.code)
+			}
+			if got := tc.theme.sgr(style{bg: codeColor}); got != "" {
+				t.Errorf("code bg SGR = %q, want none", got)
+			}
+			s := style{bold: true, faint: true, italic: true, underline: true, reverse: true, strike: true, fg: codeColor}
+			if got := tc.theme.sgr(s); got != tc.attributes {
+				t.Errorf("combined SGR = %q, want %q", got, tc.attributes)
+			}
+		})
+	}
+}
+
+func TestLegacyStyleSGROrder(t *testing.T) {
+	s := style{bold: true, faint: true, reverse: true, fg: bandSession, bg: bandSession}
+	for _, tc := range []struct {
+		name  string
+		theme Theme
+		want  string
+	}{
+		{"16", Theme{Depth: Color16}, "\x1b[1;2;7;97;45m"},
+		{"256", Theme{Depth: Color256}, "\x1b[1;2;7;38;5;255;48;5;55m"},
+		{"truecolor", Theme{Depth: ColorTrue}, "\x1b[1;2;7;38;2;238;237;254;48;2;60;52;137m"},
+		{"NO_COLOR", Theme{NoColor: true}, "\x1b[1;2;7m"},
+		{"Plain", Theme{Plain: true}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.theme.sgr(s); got != tc.want {
+				t.Fatalf("SGR = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

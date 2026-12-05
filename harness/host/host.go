@@ -128,15 +128,21 @@ func (o Options) creationRecords() ([]sessionstore.HostRecord, error) {
 }
 
 type Host struct {
-	ctx         context.Context
-	cancel      context.CancelFunc
-	config      Config
-	mu          sync.Mutex
-	sessions    map[session.ID]*Session
-	closed      bool
-	reconciled  bool
-	startedAt   time.Time
-	maintenance *backgroundWork
+	ctx               context.Context
+	cancel            context.CancelFunc
+	config            Config
+	mu                sync.Mutex
+	sessions          map[session.ID]*Session
+	stopped           map[session.ID]*Session
+	observers         map[session.ID]int
+	closed            bool
+	reconciled        bool
+	startedAt         time.Time
+	maintenance       *backgroundWork
+	viewSubscriptions subscriptionMemory
+	sessionMemory     sessionMemory
+	childReadMemory   ChildReadCacheMetrics
+	analysisMemory    AnalysisMemoryMetrics
 }
 type Receipt struct {
 	ID       inbox.ID
@@ -150,6 +156,14 @@ type submission struct {
 	err       error
 	committed bool
 }
+
+// Only an uncommitted submission needs its payload and a waiter. After
+// commit the index points to the original canonical input and receipt.
+type submissionEntry struct {
+	sequence sessionstore.Sequence
+	pending  *submission
+}
+
 type Event struct {
 	Progress   *Progress `json:",omitzero"`
 	Generation string
@@ -164,8 +178,6 @@ type View struct {
 	HistoryState    *HistoryState    `json:",omitzero"`
 	Permissions     permission.ModeSnapshot
 	Context         *contextengine.Diagnostics `json:",omitzero"`
-	ContextFacts    *sessionstore.ContextFacts `json:",omitzero"` // populated by the explicit analysis reader
-	ArchivedEndedAt time.Time                  `json:",omitzero"` // fallback for analysis of archived descendants
 	Progress        *Progress                  `json:",omitzero"`
 	ModelPhase      ModelPhase                 `json:",omitzero"` // scoped child observation
 	Session         sessionstore.Snapshot
@@ -199,61 +211,92 @@ func (s *Session) ObservationVersion() ObservationVersion {
 }
 
 type Session struct {
-	permissions           *permission.Controller
-	ID                    session.ID
-	Generation            string
-	StartAfter            sessionstore.Sequence
-	ctx                   context.Context
-	cancel                context.CancelFunc
-	lock                  *os.File
-	store                 *localfile.Store
-	inbox                 *inbox.Inbox
-	runtime               Runtime
-	background            *backgroundWork
-	lifecycle             string
-	finish                *sessionstore.FinishRecord
-	mu                    sync.Mutex
-	snapshot              sessionstore.Snapshot
-	items                 []sessionstore.Item
-	historyState          HistoryState
-	historyBackground     []bool
-	historyCopy           historyCopyIndex
-	historyReceipts       map[string]HistoryReceipt
-	historyWorkBefore     []*HistoryWork
-	historyWorkCurrent    *HistoryWork
-	historyWorkTurns      map[session.TurnID]bool
-	historyWorkReports    map[session.ID]bool
-	historyToolScopes     llm.ToolScopes
-	operations            map[operation.ID]operation.Operation
-	childReports          reporting.Index
-	archiveWake           chan struct{}
-	archivedChildren      map[operation.ID]bool
-	operationRevision     uint64
-	observationOperations map[operation.ID]observationOperation
-	submissions           map[inbox.ID]*submission
-	pendingSubmissions    int
-	coordinatorIdle       bool
-	subscribers           map[uint64]chan Event
-	nextSubscriber        uint64
-	progress              *Progress
-	usageWait             *Progress
-	resumeUsageWait       chan struct{}
-	modelProgress         ModelProgress
-	modelProgressChanged  chan struct{}
-	contextReport         *contextengine.Diagnostics
-	instructions          *projectinstructions.Metadata
-	boundInstructions     *projectinstructions.Snapshot
-	progressEpoch         uint64
-	responding            int           // model calls in flight
-	respondingChanged     chan struct{} // closed when responding changes
-	revision              uint64
-	done                  chan struct{}
-	running               bool
-	err                   error
-	selection             *sessionstore.RuntimeSelection
-	pendingSelection      *sessionstore.RuntimeSelection
-	selectionChanged      chan struct{}
-	workspace             string
+	owner                *Host
+	permissions          *permission.Controller
+	ID                   session.ID
+	Generation           string
+	StartAfter           sessionstore.Sequence
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	lock                 *os.File
+	store                *localfile.Store
+	inbox                *inbox.Inbox
+	runtime              Runtime
+	validateSelection    func(sessionstore.RuntimeSelection) error
+	canSelect            bool
+	background           *backgroundWork
+	lifecycle            string
+	finish               *sessionstore.FinishRecord
+	mu                   sync.Mutex
+	snapshot             sessionstore.Snapshot
+	items                []sessionstore.Item // circular recent transcript
+	lastItem             sessionstore.Sequence
+	historyLoaded        bool
+	stoppedHistory       *stoppedHistory
+	turnContinuation     session.TurnID
+	firstConfiguration   sessionstore.Sequence
+	selectionRequests    map[string]sessionstore.Sequence
+	responsePositions    map[session.TurnID]sessionstore.Sequence
+	latestOwnedResponse  session.TurnID
+	conversation         conversationProjection
+	previousRecordTail   previousTail
+	stopInputs           map[inbox.ID]inbox.ControlMessage
+	childReviews         map[inbox.ID]sessionstore.Sequence
+	historyState         HistoryState
+	historyBackground    []bool
+	historyCopy          historyCopyIndex
+	historyReceipts      map[string]historyReceiptPosition
+	historyWorkBefore    []*HistoryWork
+	historyWorkCurrent   *HistoryWork
+	historyWorkTurns     map[session.TurnID]bool
+	historyWorkReports   map[session.ID]bool
+	historyToolScopes    llm.ToolScopes
+	operations           map[operation.ID]operation.Operation   // unfinished only
+	terminalOperations   map[operation.ID]sessionstore.Sequence // 0: store's latest checkpoint; otherwise a receipt
+	remoteOperations     map[operation.ID]struct{}
+	childReports         reporting.AnalysisIndex
+	childArchive         childArchiveProjection
+	parentReply          parentReplyProjection
+	archiveWake          chan struct{}
+	archivedChildren     map[operation.ID]bool
+	operationRevision    uint64
+	descendantUsage      *subscriptionProjection
+	descendantChanges    remoteOperationChanges
+	descendantEnded      bool
+	descendantRevision   uint64
+	submissions          map[inbox.ID]submissionEntry
+	pendingSubmissions   int
+	coordinatorIdle      bool
+	subscribers          map[uint64]chan Event
+	subscriptionMemory   *subscriptionMemory
+	nextSubscriber       uint64
+	eventObservers       int
+	progress             *Progress
+	usageWait            *Progress
+	resumeUsageWait      chan struct{}
+	modelProgress        ModelProgress
+	modelProgressChanged chan struct{}
+	contextReport        *contextengine.Diagnostics
+	instructions         *projectinstructions.Metadata
+	boundInstructions    *projectinstructions.Snapshot
+	progressEpoch        uint64
+	responding           int           // model calls in flight
+	respondingChanged    chan struct{} // closed when responding changes
+	revision             uint64
+	done                 chan struct{}
+	running              bool
+	stoppedSize          int64
+	evicted              bool
+	stoppedWork          Workload
+	err                  error
+	selection            *sessionstore.RuntimeSelection
+	pendingSelection     *sessionstore.RuntimeSelection
+	selectionChanged     chan struct{}
+	workspace            string
+	memoryOwner          *sessionMemory
+	memoryPublished      SessionMemorySnapshot
+	memoryStates         int64
+	memoryStateBytes     int64
 }
 
 func New(ctx context.Context, c Config) (*Host, error) {
@@ -268,7 +311,7 @@ func New(ctx context.Context, c Config) (*Host, error) {
 		return nil, err
 	}
 	child, cancel := context.WithCancel(ctx)
-	return &Host{ctx: child, cancel: cancel, config: c, sessions: map[session.ID]*Session{}, startedAt: time.Now().UTC(), maintenance: newBackgroundWork(child)}, nil
+	return &Host{ctx: child, cancel: cancel, config: c, sessions: map[session.ID]*Session{}, stopped: map[session.ID]*Session{}, observers: map[session.ID]int{}, startedAt: time.Now().UTC(), maintenance: newBackgroundWork(child)}, nil
 }
 func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error) {
 	defer startupPhase(ctx, o.ID, "host.open")()
@@ -292,7 +335,8 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 	if h.closed {
 		return nil, ErrStopped
 	}
-	if old := h.sessions[o.ID]; old != nil {
+	old := h.attached(o.ID)
+	if old != nil {
 		select {
 		case <-old.done:
 		default:
@@ -397,9 +441,9 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 		stop := cancel
 		cancel = func() { stop(); controller.Close() }
 	}
-	s := &Session{ID: o.ID, Generation: uuid.New().String(), ctx: cctx, cancel: cancel, lock: lock, store: raw,
-		snapshot: restored.Snapshot, operations: map[operation.ID]operation.Operation{}, submissions: map[inbox.ID]*submission{},
-		subscribers: map[uint64]chan Event{}, done: make(chan struct{}), running: true, archiveWake: make(chan struct{}, 1),
+	s := &Session{owner: h, ID: o.ID, Generation: uuid.New().String(), ctx: cctx, cancel: cancel, lock: lock, store: raw,
+		snapshot: restored.Snapshot, lifecycle: o.Lifecycle,
+		subscribers: map[uint64]chan Event{}, subscriptionMemory: &h.viewSubscriptions, done: make(chan struct{}), running: true, archiveWake: make(chan struct{}, 1),
 		selectionChanged: make(chan struct{}, 1), resumeUsageWait: make(chan struct{}, 1), workspace: o.Workspace}
 	s.permissions = controller
 	if controller != nil {
@@ -427,32 +471,30 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 	if e != nil {
 		return nil, e
 	}
-	// Reuse the slice handed over by Take while rebuilding the Host indexes.
-	s.items = items[:0]
-	s.historyBackground = make([]bool, 0, len(items))
-	s.historyCopy.before = make([]bool, 0, len(items))
-	s.historyWorkBefore = make([]*HistoryWork, 0, len(items))
-	for _, item := range items {
-		s.rememberOwnedItem(item, false)
-	}
+	s.restoreItems(items)
 	if o.Mode == Resume && s.usageWait != nil {
 		s.resumeUsageWait <- struct{}{}
 	}
-	if err = s.verifyRuntimeSelections(); err != nil {
+	if err = verifyRuntimeSelections(items); err != nil {
 		return nil, err
 	}
 	for _, op := range ops {
 		s.setOperation(op)
 	}
+	items, ops = nil, nil
 	restoreDone()
 	restoreDone = nil
 	if err = closeReadView(); err != nil {
 		return nil, err
 	}
-	raw.AddObserver(func(_ session.ID, item sessionstore.Item) { s.rememberItem(item, true) })
+	raw.AddObserver(func(id session.ID, item sessionstore.Item) {
+		if id == s.ID {
+			s.rememberItem(item, true)
+		}
+	})
 	// A new session's creation bindings are part of this run's output.
 	if !created {
-		s.StartAfter = sessionstore.Sequence(len(s.items))
+		s.StartAfter = s.lastItem
 	}
 	if err = s.configure(ctx, o.Configuration); err != nil {
 		return nil, err
@@ -465,7 +507,6 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 	if err != nil {
 		return nil, err
 	}
-	s.lifecycle = o.Lifecycle
 	if s.lifecycle == "" {
 		s.lifecycle = "interactive"
 	}
@@ -477,6 +518,7 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 	if err != nil {
 		return nil, err
 	}
+	s.validateSelection, s.canSelect = s.runtime.ValidateSelection, s.runtime.ApplySelection != nil
 	if s.runtime.Builder == nil || s.runtime.LLM == nil || s.runtime.Tools == nil || s.runtime.Operations == nil {
 		return nil, fmt.Errorf("incomplete session runtime")
 	}
@@ -575,19 +617,24 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 		dependencies.AfterResponse = s.commitTextFinish
 		// Recover a crash between durable response and completion, without
 		// replaying inference or fabricating a Finish tool operation.
-		for i := len(s.items) - 1; i >= 0; i-- {
-			if s.items[i].Kind == sessionstore.ItemFork {
-				break
-			}
-			if r, ok := s.items[i].Data.(sessionstore.ModelResponse); ok {
-				if err = s.commitTextFinish(ctx, r.TurnID); err != nil {
-					return nil, err
-				}
-				break
+		if s.latestOwnedResponse != "" {
+			if err = s.commitTextFinish(ctx, s.latestOwnedResponse); err != nil {
+				return nil, err
 			}
 		}
 	}
+	if old != nil {
+		h.trackSessionMemory(old, false)
+		old.mu.Lock()
+		old.endDescendantUsage()
+		if old.eventObservers == 0 && old.stoppedSize != 0 && !old.evicted {
+			old.evictStopped()
+		}
+		old.mu.Unlock()
+		delete(h.stopped, o.ID)
+	}
 	h.sessions[o.ID] = s
+	h.trackSessionMemory(s, true)
 	go func() {
 		runErr := coordinator.New(dependencies).Run(cctx)
 		interrupted := cctx.Err() != nil
@@ -611,21 +658,33 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 		if checkpointErr := raw.SaveRestoreCheckpoint(o.ID); checkpointErr != nil {
 			slog.Debug("save restore checkpoint", "session", o.ID, "error", checkpointErr)
 		}
+		if s.lifecycle == "interactive" {
+			var sizeErr error
+			s.stoppedSize, sizeErr = raw.CommittedRecordSize(context.WithoutCancel(cctx), o.ID)
+			if sizeErr != nil {
+				slog.Debug("read stopped restore boundary", "session", o.ID, "error", sizeErr)
+			} else {
+				s.captureStoppedHistory(context.WithoutCancel(cctx))
+			}
+		}
 		runErr = errors.Join(runErr, lock.Close())
 		s.running = false
 		s.progress = nil
 		s.usageWait = nil
 		s.err = runErr
+		s.publishMemory()
 		s.broadcast(Event{Kind: "stopped"})
 		for id, ch := range s.subscribers {
-			close(ch)
-			delete(s.subscribers, id)
+			s.closeSubscription(id, ch)
 		}
 		s.mu.Unlock()
 		if runErr != nil && h.config.OnFailure != nil {
 			h.config.OnFailure(s.ID, runErr)
 		}
+		h.mu.Lock()
 		close(s.done)
+		h.releaseLocked(s)
+		h.mu.Unlock()
 	}()
 	return s, nil
 }
@@ -640,12 +699,21 @@ func (h *Host) Resume(ctx context.Context, o Options) (*Session, error) {
 func (h *Host) Attach(id session.ID) (*Session, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	s := h.sessions[id]
-	if s == nil {
-		return nil, fs.ErrNotExist
+	if s := h.attached(id); s != nil {
+		return s, nil
 	}
-	return s, nil
+	return nil, fs.ErrNotExist
 }
+
+// Caller holds h.mu. A stopped handle retains identity and access to history,
+// but does not own an executor or a resident history projection.
+func (h *Host) attached(id session.ID) *Session {
+	if s := h.sessions[id]; s != nil {
+		return s
+	}
+	return h.stopped[id]
+}
+
 func (h *Host) Close() error {
 	h.mu.Lock()
 	h.closed = true
@@ -697,20 +765,45 @@ func (s *Session) register(input inbox.Input) (*submission, bool, error) {
 		return nil, false, err
 	}
 	s.mu.Lock()
-	if old := s.submissions[input.ID]; old != nil {
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
 		s.mu.Unlock()
-		if !same(old.input, input) {
+		return nil, false, err
+	}
+	if old, exists := s.submissions[input.ID]; exists {
+		if old.sequence != 0 {
+			stored, err := s.committedInput(context.Background(), old.sequence)
+			unload()
+			s.mu.Unlock()
+			if err != nil {
+				return nil, false, err
+			}
+			if !same(stored, input) {
+				return nil, false, ErrConflict
+			}
+			p := &submission{receipt: s.inputReceipt(stored, old.sequence), done: make(chan struct{}), committed: true}
+			close(p.done)
+			return p, false, nil
+		}
+		unload()
+		s.mu.Unlock()
+		if !same(old.pending.input, input) {
 			return nil, false, ErrConflict
 		}
-		return old, false, nil
+		return old.pending, false, nil
 	}
+	unload()
 	if !s.running || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return nil, false, ErrStopped
 	}
 	p := &submission{input: input, done: make(chan struct{})}
-	s.submissions[input.ID] = p
+	if s.submissions == nil {
+		s.submissions = make(map[inbox.ID]submissionEntry)
+	}
+	s.submissions[input.ID] = submissionEntry{pending: p}
 	s.pendingSubmissions++
+	s.publishMemory()
 	s.mu.Unlock()
 	return p, true, nil
 }
@@ -773,13 +866,51 @@ func (s *Session) Stop(ctx context.Context, generation string, mode inbox.Contro
 	return s.Submit(ctx, generation, inbox.Input{ID: inbox.ID(uuid.New().String()), Kind: inbox.InputControl, Payload: payload})
 }
 
-type observationOperation struct{ public operation.Operation }
-
 func (s *Session) setOperation(op operation.Operation) {
-	s.operations[op.ID] = op
+	s.recordOperation(op, 0)
+}
+
+func (s *Session) recordOperation(op operation.Operation, receipt sessionstore.Sequence) {
+	previous := s.operations[op.ID]
+	if old := len(previous.State); old > 0 {
+		s.memoryStates--
+		s.memoryStateBytes -= int64(old)
+	}
+	if terminal(op.Status) {
+		delete(s.operations, op.ID)
+		if s.terminalOperations == nil {
+			s.terminalOperations = make(map[operation.ID]sessionstore.Sequence)
+		}
+		s.terminalOperations[op.ID] = receipt
+	} else {
+		delete(s.terminalOperations, op.ID)
+		if s.operations == nil {
+			s.operations = make(map[operation.ID]operation.Operation)
+		}
+		s.operations[op.ID] = op
+		if size := len(op.State); size > 0 {
+			s.memoryStates++
+			s.memoryStateBytes += int64(size)
+		}
+	}
+	_, wasRemote := s.remoteOperations[op.ID]
+	isRemote := op.Type == operation.TypeRemoteJob
+	if isRemote {
+		if s.remoteOperations == nil {
+			s.remoteOperations = make(map[operation.ID]struct{})
+		}
+		s.remoteOperations[op.ID] = struct{}{}
+	} else {
+		delete(s.remoteOperations, op.ID)
+	}
+	s.descendantChanges.mark(op.ID, wasRemote || isRemote)
+	s.publishMemory()
 	s.childReports.ObserveOperation(op)
+	s.childArchive.observeOperation(op)
+	if s.lifecycle == "child" {
+		s.parentReply.observeOperation(op)
+	}
 	s.operationRevision++
-	delete(s.observationOperations, op.ID)
 	s.wakeChildArchive()
 }
 
@@ -794,60 +925,81 @@ func (s *Session) OperationRevision() uint64 {
 func (s *Session) Inspect(after sessionstore.Sequence, limit int) (View, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
+		return View{}, err
+	}
+	defer unload()
 	return s.view(after, limit)
 }
+
+// Operation returns the latest owned checkpoint, detached from canonical state.
+func (s *Session) Operation(id operation.ID) (operation.Operation, bool) {
+	s.mu.Lock()
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
+		s.mu.Unlock()
+		return operation.Operation{}, false
+	}
+	history := sessionHistory{Session: s}
+	op, ok, err := history.operationAt(context.Background(), id)
+	history.close()
+	unload()
+	s.mu.Unlock()
+	if !ok || err != nil {
+		return operation.Operation{}, false
+	}
+	return clone(op), true
+}
+
 func (s *Session) view(after sessionstore.Sequence, limit int) (View, error) {
 	if limit <= 0 {
 		return View{}, fmt.Errorf("page limit must be positive")
 	}
-	if after > sessionstore.Sequence(len(s.items)) {
+	if after > s.lastItem {
 		return View{}, fmt.Errorf("history cursor beyond session")
 	}
-	end := min(int(after)+limit, len(s.items))
+	ctx := context.Background()
+	history := sessionHistory{Session: s}
+	defer history.close()
+	page, err := history.itemsPage(ctx, after, limit)
+	if err != nil {
+		return View{}, err
+	}
+	v := s.viewPage(ProjectHistoryPage(page))
+	if err := history.addViewOperations(ctx, &v); err != nil {
+		return View{}, err
+	}
+	return v, nil
+}
+
+// viewPage projects the actual window independently of Operation selection.
+func (s *Session) viewPage(page HistoryPage) View {
 	v := View{Context: s.contextReport, Progress: s.visibleProgress(), ProjectInstructions: s.instructions, Session: s.snapshot, Generation: s.Generation, Revision: s.revision, Running: s.running,
-		History: ProjectHistoryPage(sessionstore.Page{Items: s.items[int(after):end], NextAfter: sessionstore.Sequence(end), More: end < len(s.items)})}
+		History: page}
 	if s.permissions != nil {
 		v.Permissions = s.permissions.Snapshot()
 	}
 	if s.err != nil {
 		v.Failure = s.err.Error()
 	}
-	v = clone(v)
-	if s.observationOperations == nil {
-		s.observationOperations = make(map[operation.ID]observationOperation)
-	}
-	if len(s.operations) != 0 {
-		v.Operations = make([]operation.Operation, 0, len(s.operations))
-	}
-	for id, op := range s.operations {
-		cached, ok := s.observationOperations[id]
-		if !ok {
-			cached = observationOperation{public: clone(op)}
-			if len(op.State) != 0 && bytes.Equal(cached.public.State, op.State) {
-				cached.public.State = op.State // Both values are immutable inside the Session.
-			}
-			s.observationOperations[id] = cached
-		}
-		// Raw JSON was normalized once when this Operation changed. Public
-		// callers still receive their own bytes and all metadata pointers.
-		metadata := cached.public
-		metadata.State = nil
-		value := clone(metadata)
-		value.State = cached.public.State.Clone()
-		v.Operations = append(v.Operations, value)
-	}
-	sort.Slice(v.Operations, func(i, j int) bool { return v.Operations[i].ID < v.Operations[j].ID })
-	return v, nil
+	return clone(v)
 }
 
 // Subscribe atomically installs a subscriber and captures a snapshot. A gap
-// closes that subscription: fetch a new snapshot and subscribe again.
+// closes that subscription: cancel it, fetch a new snapshot and subscribe again.
+// Cancel releases the observation even when its event channel already closed.
 func (s *Session) Subscribe(after sessionstore.Sequence, limit, capacity int) (Subscription, error) {
 	if capacity < 1 {
 		return Subscription{}, fmt.Errorf("event capacity must be positive")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
+		return Subscription{}, err
+	}
+	defer unload()
 	v, err := s.view(after, limit)
 	if err != nil {
 		return Subscription{}, err
@@ -855,19 +1007,31 @@ func (s *Session) Subscribe(after sessionstore.Sequence, limit, capacity int) (S
 	ch := make(chan Event, capacity)
 	s.nextSubscriber++
 	id := s.nextSubscriber
+	observing := !s.evicted
+	if observing {
+		s.eventObservers++
+	}
 	if s.running {
 		s.subscribers[id] = ch
+		if m := s.subscriptionMemory; m != nil {
+			m.active.Add(1)
+		}
 	} else {
 		close(ch)
 	}
-	return Subscription{Initial: v, Events: ch, Cancel: func() {
+	return Subscription{Initial: v, Events: ch, Cancel: sync.OnceFunc(func() {
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		if c, ok := s.subscribers[id]; ok {
-			delete(s.subscribers, id)
-			close(c)
+			s.closeSubscription(id, c)
 		}
-	}}, nil
+		if observing {
+			s.eventObservers--
+		}
+		s.mu.Unlock()
+		if observing && s.owner != nil {
+			s.owner.release(s)
+		}
+	})}, nil
 }
 func (s *Session) broadcast(event Event) {
 	progress := s.visibleProgress()
@@ -886,7 +1050,14 @@ func (s *Session) broadcast(event Event) {
 	for id, ch := range s.subscribers {
 		select {
 		case ch <- clone(event):
+			if m := s.subscriptionMemory; m != nil {
+				m.sampleQueue(len(ch))
+			}
 		default:
+			if m := s.subscriptionMemory; m != nil {
+				m.sampleQueue(cap(ch))
+				m.gaps.Add(1)
+			}
 			// The subscriber drains concurrently. A len check followed by a
 			// receive can block forever while holding the Session mutex.
 		drain:
@@ -898,8 +1069,7 @@ func (s *Session) broadcast(event Event) {
 				}
 			}
 			ch <- Event{Generation: s.Generation, Revision: s.revision, Kind: "gap"}
-			close(ch)
-			delete(s.subscribers, id)
+			s.closeSubscription(id, ch)
 		}
 	}
 }
@@ -914,6 +1084,18 @@ func clone[T any](v T) T {
 	}
 	return result
 }
+
+// Rebuild Host indexes without retaining the restored slice or its old bodies.
+func (s *Session) restoreItems(items []sessionstore.Item) {
+	s.items = make([]sessionstore.Item, 0, min(len(items), recentHistoryItems))
+	s.historyLoaded = true
+	s.historyBackground = make([]bool, 0, len(items))
+	s.historyWorkBefore = make([]*HistoryWork, 0, len(items))
+	for _, item := range items {
+		s.rememberOwnedItem(item, false)
+	}
+}
+
 func (s *Session) rememberItem(item sessionstore.Item, notify bool) {
 	s.rememberOwnedItem(clone(item), notify)
 }
@@ -921,22 +1103,41 @@ func (s *Session) rememberItem(item sessionstore.Item, notify bool) {
 // RestoreView.Take hands over canonical values exclusively; live observers
 // still detach caller-owned data in rememberItem before entering this method.
 func (s *Session) rememberOwnedItem(item sessionstore.Item, notify bool) {
-	s.items = append(s.items, item)
+	s.cacheItem(item)
 	s.childReports.ObserveItem(item)
-	s.indexHistory()
+	s.indexHistoryItem(item)
+	s.childArchive.observeItem(item)
+	if s.lifecycle == "child" {
+		s.parentReply.observeItem(item)
+	}
+	s.conversation.observe(item)
+	s.observeRecordTail(item)
 	if item.Kind == sessionstore.ItemTurn || item.Kind == sessionstore.ItemModelResponse {
 		s.progress = nil
 	}
 	if item.Kind == sessionstore.ItemFork {
 		clear(s.operations)
+		clear(s.terminalOperations)
+		clear(s.remoteOperations)
+		clear(s.selectionRequests)
+		clear(s.stopInputs)
+		s.latestOwnedResponse = ""
+		s.firstConfiguration = 0
+		s.descendantChanges.reset()
+		s.memoryStates, s.memoryStateBytes = 0, 0
 		s.operationRevision++
-		clear(s.observationOperations)
 		s.finish = nil
 		s.selection = nil
 		s.pendingSelection = nil
 	}
-	if item.Kind == sessionstore.ItemHostRecord {
-		r := item.Data.(sessionstore.HostRecord)
+	if response, ok := item.Data.(sessionstore.ModelResponse); ok && s.lifecycle == "child" {
+		if s.responsePositions == nil {
+			s.responsePositions = make(map[session.TurnID]sessionstore.Sequence)
+		}
+		s.responsePositions[response.TurnID] = item.Sequence
+		s.latestOwnedResponse = response.TurnID
+	}
+	if r, ok := item.Data.(sessionstore.HostRecord); ok {
 		if a := r.Activity; a != nil {
 			switch a.Kind {
 			case llm.ActivityModelFailure:
@@ -953,14 +1154,23 @@ func (s *Session) rememberOwnedItem(item sessionstore.Item, notify bool) {
 				}
 			}
 		}
-		if r.Kind == "configuration" && s.selection == nil {
-			s.selection = sessionstore.SelectionFromConfiguration(r.Configuration)
+		if r.Kind == "configuration" {
+			if s.firstConfiguration == 0 {
+				s.firstConfiguration = item.Sequence
+			}
+			if s.selection == nil {
+				s.selection = sessionstore.SelectionFromConfiguration(r.Configuration)
+			}
 		}
 		if r.Kind == "finish" {
 			s.finish = r.Finish
 		}
 		if r.Kind == sessionstore.HostRuntimeSelection {
 			s.pendingSelection = r.Selection
+			if s.selectionRequests == nil {
+				s.selectionRequests = make(map[string]sessionstore.Sequence)
+			}
+			s.selectionRequests[r.Selection.RequestID] = item.Sequence
 		}
 		if r.Kind == sessionstore.HostRuntimeApplied {
 			s.selection = r.Selection
@@ -968,52 +1178,74 @@ func (s *Session) rememberOwnedItem(item sessionstore.Item, notify bool) {
 				s.pendingSelection = nil
 			}
 		}
-	}
-	if item.Kind == sessionstore.ItemInput {
-		input, err := canonical(item.Data.(inbox.Input))
-		// Existing durable settings controls remain authoritative. Their order
-		// relative to a runtime activation determines the effective effort, on
-		// replay as well as during a live run.
-		if control, e := input.DecodeControlMessage(); e == nil && control.Mode == inbox.UpdateSettings && s.selection != nil {
-			choice := *s.selection
-			choice.Effort = control.Parameters.(inbox.Settings).ReasoningEffort
-			s.selection = &choice
+		if r.ChildReview != nil {
+			if s.childReviews == nil {
+				s.childReviews = make(map[inbox.ID]sessionstore.Sequence)
+			}
+			if _, exists := s.childReviews[r.ChildReview.InputID]; !exists {
+				s.childReviews[r.ChildReview.InputID] = item.Sequence
+			}
 		}
-		if control, e := input.DecodeControlMessage(); e == nil && (control.Mode == inbox.InterruptAgent || control.Mode == inbox.StopHard) {
-			s.progress = nil
+		if r.Kind == "stop_complete" {
+			for _, id := range r.Inputs {
+				delete(s.stopInputs, id)
+			}
 		}
-		if op, e := sessionstore.DecodeOperationIntent(input); e == nil {
-			s.setOperation(op)
-		}
-		if err != nil {
-			panic(err)
-		}
-		p := s.submissions[input.ID]
-		if p == nil {
-			p = &submission{input: input, done: make(chan struct{})}
-			s.submissions[input.ID] = p
-		} else if !p.committed && p.err == nil {
-			s.pendingSubmissions--
-		}
-		if !p.committed {
-			p.receipt = Receipt{ID: input.ID, Sequence: item.Sequence, Locator: inputLocator(s.ID, item.Sequence, input.Kind)}
-			p.committed = true
-			close(p.done)
-		}
-	}
-	if item.Kind == sessionstore.ItemHostRecord {
-		if r := item.Data.(sessionstore.HostRecord); r.Kind == sessionstore.HostProjectInstructions && s.instructions == nil {
+		if r.Kind == sessionstore.HostProjectInstructions && s.instructions == nil {
 			metadata := r.ProjectInstructions.Metadata()
 			s.instructions = &metadata
 			snapshot := *r.ProjectInstructions
 			s.boundInstructions = &snapshot
 		}
 	}
-	if item.Kind == sessionstore.ItemToolCallStatus {
-		for _, op := range item.Data.(sessionstore.ToolCallStatus).Operations {
-			s.setOperation(op)
+	if item.Kind == sessionstore.ItemInput {
+		input, err := canonical(item.Data.(inbox.Input))
+		if err != nil {
+			panic(err)
+		}
+		// Existing durable settings controls remain authoritative. Their order
+		// relative to a runtime activation determines the effective effort, on
+		// replay as well as during a live run.
+		if control, e := input.DecodeControlMessage(); e == nil {
+			if control.Mode == inbox.UpdateSettings && s.selection != nil {
+				choice := *s.selection
+				choice.Effort = control.Parameters.(inbox.Settings).ReasoningEffort
+				s.selection = &choice
+			}
+			if control.Mode == inbox.InterruptAgent || control.Mode == inbox.StopHard {
+				s.progress = nil
+			}
+			if control.Mode == inbox.StopHard || control.Mode == inbox.StopWhenIdle {
+				if s.stopInputs == nil {
+					s.stopInputs = make(map[inbox.ID]inbox.ControlMessage)
+				}
+				s.stopInputs[input.ID] = control
+			}
+			if control.Mode == inbox.DispatchOperation {
+				if op, e := sessionstore.DecodeOperationIntent(input); e == nil {
+					s.setOperation(op)
+				}
+			}
+		}
+		if s.submissions == nil {
+			s.submissions = make(map[inbox.ID]submissionEntry)
+		}
+		if entry := s.submissions[input.ID]; entry.sequence == 0 {
+			s.submissions[input.ID] = submissionEntry{sequence: item.Sequence}
+			if p := entry.pending; p != nil && p.err == nil {
+				s.pendingSubmissions--
+				p.receipt = s.inputReceipt(input, item.Sequence)
+				p.committed = true
+				close(p.done)
+			}
 		}
 	}
+	if item.Kind == sessionstore.ItemToolCallStatus {
+		for _, op := range item.Data.(sessionstore.ToolCallStatus).Operations {
+			s.recordOperation(op, item.Sequence)
+		}
+	}
+	s.publishMemory()
 	if notify {
 		s.wakeChildArchive()
 		projected := ProjectHistoryItem(item)
@@ -1028,77 +1260,54 @@ func (s *Session) configure(ctx context.Context, config jsontext.Value) error {
 	if err := config.Canonicalize(); err != nil {
 		return err
 	}
-	start := 0
-	for i, item := range s.items {
-		if item.Kind == sessionstore.ItemFork {
-			start = i + 1
+	if s.firstConfiguration != 0 {
+		history := sessionHistory{Session: s}
+		defer history.close()
+		item, err := history.itemAt(ctx, s.firstConfiguration)
+		if err != nil {
+			return err
 		}
-	}
-	for _, item := range s.items[start:] {
-		if item.Kind == sessionstore.ItemHostRecord {
-			r := item.Data.(sessionstore.HostRecord)
-			if r.Kind == "configuration" {
-				prior := r.Configuration.Clone()
-				if err := prior.Canonicalize(); err != nil {
-					return err
-				}
-				if !bytes.Equal(prior, config) {
-					return fmt.Errorf("session runtime configuration mismatch")
-				}
-				return nil
-			}
+		prior := item.Data.(sessionstore.HostRecord).Configuration.Clone()
+		if err := prior.Canonicalize(); err != nil {
+			return err
 		}
+		if !bytes.Equal(prior, config) {
+			return fmt.Errorf("session runtime configuration mismatch")
+		}
+		return nil
 	}
 	return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "configuration", Configuration: config})
 }
-func (s *Session) pendingStops() []inbox.Input {
-	pending := map[inbox.ID]inbox.Input{}
-	for _, item := range s.items {
-		if item.Kind == sessionstore.ItemFork {
-			clear(pending)
-		}
-		if item.Kind == sessionstore.ItemHostRecord {
-			r := item.Data.(sessionstore.HostRecord)
-			if r.Kind == "stop_complete" {
-				for _, id := range r.Inputs {
-					delete(pending, id)
-				}
-			}
-		}
-		if item.Kind == sessionstore.ItemInput {
-			input := item.Data.(inbox.Input)
-			if input.Kind == inbox.InputControl {
-				c, err := input.DecodeControlMessage()
-				if err == nil && (c.Mode == inbox.StopHard || c.Mode == inbox.StopWhenIdle) {
-					pending[input.ID] = input
-				}
-			}
-		}
-	}
-	result := make([]inbox.Input, 0, len(pending))
-	for _, v := range pending {
-		result = append(result, v)
-	}
-	return result
+func (s *Session) inputReceipt(input inbox.Input, seq sessionstore.Sequence) Receipt {
+	return Receipt{ID: input.ID, Sequence: seq, Locator: inputLocator(s.ID, seq, input.Kind)}
 }
+
+func (s *Session) committedInput(ctx context.Context, seq sessionstore.Sequence) (inbox.Input, error) {
+	history := sessionHistory{Session: s}
+	defer history.close()
+	item, err := history.itemAt(ctx, seq)
+	if err != nil {
+		return inbox.Input{}, err
+	}
+	return canonical(item.Data.(inbox.Input))
+}
+
 func (s *Session) pendingStop() *inbox.ControlMessage {
 	var result *inbox.ControlMessage
-	for _, input := range s.pendingStops() {
-		c, _ := input.DecodeControlMessage()
-		if result == nil || c.Mode == inbox.StopHard {
-			result = &c
+	for _, input := range s.stopInputs {
+		if result == nil || input.Mode == inbox.StopHard {
+			result = &input
 		}
 	}
 	return result
 }
 func (s *Session) completeStops(ctx context.Context) error {
-	pending := s.pendingStops()
-	if len(pending) == 0 {
+	if len(s.stopInputs) == 0 {
 		return nil
 	}
-	ids := make([]inbox.ID, 0, len(pending))
-	for _, input := range pending {
-		ids = append(ids, input.ID)
+	ids := make([]inbox.ID, 0, len(s.stopInputs))
+	for id := range s.stopInputs {
+		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
 	return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "stop_complete", Inputs: ids})
@@ -1109,6 +1318,11 @@ func (s *Session) completeStops(ctx context.Context) error {
 func (s *Session) BoundProjectInstructions() *projectinstructions.Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unload()
 	if s.boundInstructions == nil {
 		return nil
 	}

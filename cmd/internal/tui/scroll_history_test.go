@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/rivo/uniseg"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
@@ -181,11 +182,13 @@ func TestScrollResizeAndModalSeparation(t *testing.T) {
 	waitFor(t, func() bool { return strings.Contains(out.text(), "LATEST") })
 	keys <- Key{Name: "pageup"}
 	waitFor(t, func() bool { return strings.Contains(out.text(), "scrollback:") })
-	hint := regexp.MustCompile(`scrollback: (\d+) lines`).FindStringSubmatch(out.text())
 	width.Store(60)
 	waitFor(t, func() bool {
-		return strings.Contains(out.text(), "scrollback: "+hint[1]+" lines") && out.cursorX() < 60
+		rule := strings.Split(out.text(), "\n")[21] // third row from the bottom of the 24-row terminal
+		return strings.Contains(rule, "scrollback:") && uniseg.StringWidth(rule) == 59
 	})
+	// Modal navigation must preserve the transcript position after relayout.
+	hint := regexp.MustCompile(`scrollback: (\d+) lines`).FindStringSubmatch(out.text())
 	keys <- Key{Text: "/analyze"}
 	keys <- Key{Name: "enter"}
 	waitFor(t, func() bool { return strings.Contains(out.text(), "Analyze") })
@@ -199,6 +202,66 @@ func TestScrollResizeAndModalSeparation(t *testing.T) {
 	keys <- Key{Text: "new user prompt"}
 	keys <- Key{Name: "enter"}
 	waitFor(t, func() bool { return !strings.Contains(out.text(), "scrollback:") })
+}
+
+func TestResizeKeepsTopVisibleEntry(t *testing.T) {
+	// Each 99-column source line occupies one visual row at width 100
+	// and two at 78 and 97. All three entries share a canonical Sequence.
+	var target, tail []string
+	for i := range 24 {
+		target = append(target, fmt.Sprintf("target-%02d %sx", i, strings.Repeat("payload ", 11)))
+		tail = append(tail, fmt.Sprintf("suffix-%02d %sx", i, strings.Repeat("payload ", 11)))
+	}
+	f := newFake()
+	f.view.History.Items = []host.HistoryItem{{Sequence: 1, Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{Response: llm.Response{Output: []llm.Item{
+		{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleAssistant, Text: "FIRST"}},
+		{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleAssistant, Text: strings.Join(target, "\n")}},
+		{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleAssistant, Text: strings.Join(append(tail, "LATEST"), "\n")}},
+	}}}}}
+	keys := make(chan Key, 16)
+	out := &screenObserver{}
+	done := make(chan error, 1)
+	theme := Theme{Plain: true}
+	const height = 24
+	var width atomic.Int64
+	width.Store(120)
+	go func() {
+		done <- Run(t.Context(), Config{Client: f, ID: "s", Keys: keys, Output: out, Theme: &theme, Size: func() (int, int) { return int(width.Load()), height }})
+	}()
+	defer func() {
+		keys <- Key{Name: "detach"}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}()
+	waitFor(t, func() bool { return strings.Contains(out.text(), "LATEST") })
+	keys <- Key{Name: "historyhome"}
+	const top = 2 // header and the Split title (or an empty row in Chat)
+	topRow := func() string { return strings.Split(out.text(), "\n")[top] }
+	waitFor(t, func() bool { return strings.Contains(topRow(), "FIRST") })
+	for range 14 { // FIRST + blank gap, then 12 visual rows into the target
+		keys <- Key{Name: "down"}
+	}
+	waitFor(t, func() bool { return strings.HasPrefix(strings.TrimSpace(topRow()), "target-06 ") })
+	for _, w := range []int64{160, 100, 120} {
+		width.Store(w)
+		waitFor(t, func() bool {
+			return uniseg.StringWidth(strings.Split(out.text(), "\n")[height-3]) == int(w)-1
+		})
+		// The row within the entry goes 12 -> 6 -> 12 -> 12 as its
+		// visual height goes 48 -> 24 -> 48 -> 48.
+		if row := topRow(); !strings.HasPrefix(strings.TrimSpace(row), "target-06 ") {
+			t.Fatalf("terminal width %d: top row = %q, want target-06", w, row)
+		}
+		if split := strings.HasPrefix(strings.Split(out.text(), "\n")[1], "Chat"); split != (w >= 120) {
+			t.Fatalf("terminal width %d: Split = %t", w, split)
+		}
+	}
+	keys <- Key{Name: "historyend"}
+	waitFor(t, func() bool {
+		text := out.text()
+		return strings.Contains(text, "LATEST") && !strings.Contains(text, "scrollback:")
+	})
 }
 
 func TestScrollDoesNotJumpOnStreamingAndCanonicalReplacement(t *testing.T) {

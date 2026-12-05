@@ -280,6 +280,7 @@ func (p *Projection) updateChild(e Event, update ChildUpdate) {
 	}
 	group := ChildCount{Template: v.Template, Model: v.Model, EndedBy: v.EndedBy}
 	if settled, ok := p.SettledChildren[v.Handle]; ok {
+		s.Children.rememberChild(s.Children.Settled[v.Handle], v, update.Why, e.Record)
 		s.Children.Processed.addSources(v.Evidence)
 		if group.EndedBy != "" && group != settled {
 			s.Children.count(settled, -1)
@@ -290,6 +291,7 @@ func (p *Projection) updateChild(e Event, update ChildUpdate) {
 	}
 	updateCurrent(&s.Children.Entries, v.Handle, v, done, v.Evidence, earlier.Evidence)
 	if done {
+		s.Children.rememberChild(earlier.summary(), v, update.Why, e.Record)
 		if group.Template == "" {
 			group.Template = earlier.Template
 		}
@@ -303,6 +305,31 @@ func (p *Projection) updateChild(e Event, update ChildUpdate) {
 		s.Children.count(group, 1)
 		p.settleArtifacts()
 	}
+}
+
+func (c *Children) rememberChild(row ChildSummary, v Child, why string, source record.Locator) {
+	// A later review can carry only the decision; a later completion can
+	// carry only the result. Neither replaces the other or the earlier title.
+	if v.ended() || row.State == "" {
+		row.State = v.State
+	}
+	if v.Title != "" && (v.ended() || row.Title == "") {
+		row.Title = v.Title
+	}
+	if v.Report != "" {
+		row.Report = v.Report
+	}
+	if v.Accept == AcceptAccepted || v.Accept == AcceptRejected {
+		row.Accept, row.ReviewReason = v.Accept, why
+	} else if row.Accept == "" {
+		row.Accept = AcceptPending
+	}
+	if v.LastEvent != "" {
+		row.LastEvent = v.LastEvent
+	} else if source != "" {
+		row.LastEvent = source
+	}
+	put(&c.Settled, v.Handle, row)
 }
 
 func (p *Projection) endedChild(handle string) bool {

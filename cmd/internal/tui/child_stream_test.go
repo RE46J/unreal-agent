@@ -19,12 +19,14 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/contextbuilder"
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/profile"
 	"github.com/unreallabsai/unreal-agent/harness/provider"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 	"github.com/unreallabsai/unreal-agent/harness/tool"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
@@ -32,10 +34,11 @@ import (
 )
 
 const workerStreamHelper = "UNREAL_TUI_WORKER_STREAM_HELPER"
+const workerStreamToken = "test-token"
 
 func workerStreamCredentials() credential.Resolver {
 	return credential.ResolverFunc(func(context.Context, credential.Reference) (credential.Material, error) {
-		return credential.Material{Token: credential.NewSecret("test-token"), AccountID: "test-account"}, nil
+		return credential.Material{Token: credential.NewSecret(workerStreamToken), AccountID: "test-account"}, nil
 	})
 }
 
@@ -58,11 +61,20 @@ func TestOrchestrationDeepSeekWorkerStream(t *testing.T) {
 	const briefTitle = "Inspect the streamed worker"
 	const briefLookup = `{"text":"brief title"}`
 	const openCodePath = "/inference/go/openai/v1"
+	const meterReset = "2026-11-21T15:00:00Z"
 	const leadUsage = `{"input_tokens":1000,"output_tokens":100,"input_tokens_details":{"cached_tokens":900}}`
 	const workerUsage = `{"input_tokens":83417,"output_tokens":430,"input_tokens_details":{"cached_tokens":82816},"output_tokens_details":{"reasoning_tokens":294},"opencode":{"billing_source":"go"}}`
 	delta, complete := make(chan struct{}), make(chan struct{})
 	var workerRequests, leadRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/inference/go/v1/usage" {
+			if r.Header.Get("Authorization") != "Bearer "+workerStreamToken {
+				t.Error("the usage request did not carry the worker's key")
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"usage":{"rolling":{"status":"ok","percent":30,"resetsAt":"`+meterReset+`"}}}`)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		send := func(id, name, args, usage string) {
 			field := ""
@@ -230,6 +242,31 @@ func TestOrchestrationDeepSeekWorkerStream(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// While the second response is held open, verify that the first response's
+	// independent usage observation reaches the worker's own canonical log.
+	store, err := localfile.New(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		_, items, _, err := store.ReadSnapshot(ctx, row.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range items {
+			r, ok := item.Data.(sessionstore.HostRecord)
+			if !ok || r.Activity == nil || r.Activity.Kind != llm.ActivitySubscriptionUsage || r.Activity.Provider != "opencode-go" {
+				continue
+			}
+			windows := r.Activity.Subscription
+			if r.Activity.Model != workerModel || len(windows) != 1 || windows[0].Window != "five_hour" || windows[0].Status != "ok" ||
+				windows[0].UsedPercent == nil || *windows[0].UsedPercent != 30 || windows[0].ResetsAt.Format(time.RFC3339) != meterReset {
+				t.Fatalf("unexpected worker allowance: %+v", r.Activity)
+			}
+			return true
+		}
+		return false
+	})
 	var recordedTPS float64
 	for _, item := range v.History.Items {
 		if r, ok := item.Data.(sessionstore.ModelResponse); ok && r.Response.Generation != nil &&

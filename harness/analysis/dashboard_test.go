@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	"math"
 	"strings"
@@ -319,5 +320,26 @@ func TestQuestionHeadingIsPresentInTimelineAndOmittedFromExport(t *testing.T) {
 	raw, err := json.Marshal(r)
 	if err != nil || strings.Contains(string(raw), r.Timeline[0].Question) {
 		t.Fatal("question heading entered metadata export", err, string(raw))
+	}
+}
+
+// The raw prefilter must not miss a command whose letters are JSON escapes.
+func TestOperationWaitsForChildrenDecodesEscapedCommand(t *testing.T) {
+	spec, err := operation.NewShellSpec(operation.ShellInput{Command: "unreal-agent subagent wait", Shell: "/bin/bash", Directory: t.TempDir()}, t.TempDir(), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := operation.Operation{ID: "wait", Type: spec.Type, Version: spec.Version, State: spec.State, MaxOutputLength: spec.MaxOutputLength, Status: operation.StatusReady}
+	if !operationWaitsForChildren(op) {
+		t.Fatal("plain wait command not detected")
+	}
+	plain := op.State
+	op.State = bytes.ReplaceAll(plain, []byte("subagent wait"), []byte(`\u0073ubagent \u0077ait`))
+	if bytes.Contains(op.State, []byte("subagent")) || !operationWaitsForChildren(op) {
+		t.Fatalf("escaped wait command not detected: %s", op.State)
+	}
+	op.State = bytes.ReplaceAll(plain, []byte("subagent wait"), []byte("subagent list"))
+	if operationWaitsForChildren(op) {
+		t.Fatal("a command without wait was detected")
 	}
 }

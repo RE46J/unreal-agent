@@ -34,13 +34,9 @@ func TestLegacyAgentProgressAndNestedTranscript(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantProgress := "\n› Claude Code Agent"
-			if tc.in != "" {
-				wantProgress += " · " + tc.in
-			}
-			wantProgress += ": Review the parser\n"
-			if got := h.progress.String(); got != wantProgress {
-				t.Fatalf("progress = %q, want %q", got, wantProgress)
+			// Tool calls are not echoed into the progress text (2026-12-01).
+			if got := h.progress.String(); strings.Contains(got, "Claude Code Agent") || strings.Contains(got, "Review the parser") {
+				t.Fatalf("progress echoed the tool call: %q", got)
 			}
 			if len(h.responses) != 1 {
 				t.Fatalf("rounds = %d, want 1", len(h.responses))

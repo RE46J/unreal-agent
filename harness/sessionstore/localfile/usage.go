@@ -1,7 +1,6 @@
 package localfile
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json/jsontext"
@@ -9,8 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"iter"
+	"io/fs"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
@@ -24,8 +24,10 @@ import (
 // UsageCursor identifies a committed prefix, including across archival moves.
 // A zero cursor reads the entire Session.
 type UsageCursor struct {
-	file   os.FileInfo
-	offset int64
+	appendCursor
+	checked    os.FileInfo // includes an inspected, incomplete tail
+	checkedErr error
+	afterFork  int64
 }
 
 // UsageRecord is the metadata needed for a ledger. Response output, tool
@@ -42,100 +44,142 @@ type UsageRecord struct {
 
 // ReadUsage streams a snapshot of the committed log and never acquires a
 // writer lease. reset runs before the first record when the prefix changed.
-func (s *Store) ReadUsage(ctx context.Context, id session.ID, cursor UsageCursor, reset func(), visit func(UsageRecord)) (UsageCursor, error) {
+// The byte count includes log read-ahead and uncommitted bytes, even on error.
+func (s *Store) ReadUsage(ctx context.Context, id session.ID, cursor UsageCursor, reset func(), visit func(UsageRecord)) (UsageCursor, int64, error) {
+	if err := context.Cause(ctx); err != nil {
+		return cursor, 0, err
+	}
+	if cursor.checked != nil {
+		info, err := s.statUsage(id)
+		if err != nil {
+			return cursor, 0, err
+		}
+		if sameUsageFile(cursor.checked, info) {
+			return cursor, 0, cursor.checkedErr
+		}
+	}
 	f, err := s.OpenRecord(id)
 	if err != nil {
-		return cursor, err
+		return cursor, 0, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return cursor, err
+		return cursor, 0, err
 	}
-	if cursor.file == nil || !os.SameFile(cursor.file, info) || cursor.file.Size() > info.Size() ||
-		cursor.file.Size() == info.Size() && !cursor.file.ModTime().Equal(info.ModTime()) {
-		cursor = UsageCursor{}
-		reset()
+	if cursor.checked != nil && sameUsageFile(cursor.checked, info) {
+		return cursor, 0, cursor.checkedErr
 	}
-	first := cursor.offset == 0
-	input := bufio.NewReaderSize(io.NewSectionReader(f, cursor.offset, info.Size()-cursor.offset), 128<<10)
+	// Growth can include a previous torn tail; keep the committed prefix as
+	// long as it was not truncated or replaced (even if only the tail shrank).
+	prefix := cursor.appendCursor
+	if cursor.checked != nil && !((appendCursor{file: cursor.checked}).matches(info)) {
+		prefix = appendCursor{}
+	}
+	var bytesRead int64
+	afterFork := cursor.afterFork
+	next, err := readCommittedFile(ctx, id, f, info, prefix, func() {
+		afterFork = 0
+		if reset != nil {
+			reset()
+		}
+	}, nil, func(line []byte, offset int64) error {
+		return usageVisitor(id, line, offset, true, func(row UsageRecord) {
+			if row.Kind == sessionstore.ItemFork {
+				afterFork = offset + int64(len(line))
+			}
+			visit(row)
+		})
+	}, &bytesRead)
+	result := UsageCursor{appendCursor: next, afterFork: afterFork}
+	var malformed committedContentError
+	if err == nil || errors.As(err, &malformed) {
+		result.checked, result.checkedErr = info, err
+	}
+	return result, bytesRead, err
+}
+
+func sameUsageFile(old, current os.FileInfo) bool {
+	return old.Size() == current.Size() && (appendCursor{file: old}).matches(current)
+}
+
+// Stat the record without opening it. Like OpenRecord, follow a live record
+// that moved to the archive while we were resolving its path.
+func (s *Store) statUsage(id session.ID) (os.FileInfo, error) {
+	if err := validateSessionID(id); err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(s.sessionPath(id))
+	if !errors.Is(err, fs.ErrNotExist) {
+		return info, err
+	}
+	e, err := s.ArchiveIndex(id)
+	if err != nil {
+		return nil, err
+	}
+	return os.Stat(filepath.Join(s.archiveChildDirectory(e), sessionFilename(id)))
+}
+
+// ReplayUsage reads only the already projected, committed prefix. A later
+// append is not part of this snapshot; an archival rename is harmless.
+func (s *Store) ReplayUsage(ctx context.Context, id session.ID, cursor UsageCursor, visit func(UsageRecord)) (int64, error) {
+	f, err := s.OpenRecord(id)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	if !cursor.matches(info) {
+		return 0, fmt.Errorf("Session %q usage prefix changed", id)
+	}
+	offset, bytesRead := cursor.afterFork, int64(0)
+	input := countedLogReader{Reader: io.NewSectionReader(f, offset, cursor.offset-offset), bytesRead: &bytesRead}
 	for line, err := range committedLines(input) {
 		if err != nil {
-			return cursor, err
+			return bytesRead, err
 		}
 		if err := context.Cause(ctx); err != nil {
-			return cursor, err
+			return bytesRead, err
 		}
-		if first {
-			kind, value, err := decodeRecord(line)
-			if err != nil || kind != recordSession {
-				return cursor, fmt.Errorf("Session %q has no header", id)
-			}
-			header, err := decodeSessionHeader(value)
-			if err != nil {
-				return cursor, err
-			}
-			if header.ID != id {
-				return cursor, fmt.Errorf("Session header identity mismatch for %q", id)
-			}
-			first = false
-		} else {
-			if err := projectUsageRecord(line, visit); err != nil {
-				return cursor, fmt.Errorf("Session %q usage record at byte %d: %w", id, cursor.offset, err)
+		if offset != 0 { // ReadUsage has verified the header of this inode.
+			if err := usageVisitor(id, line, offset, false, visit); err != nil {
+				return bytesRead, err
 			}
 		}
-		cursor.offset += int64(len(line))
-		cursor.file = info
+		offset += int64(len(line))
 	}
-	if first {
-		return cursor, fmt.Errorf("Session %q has no committed records", id)
+	if offset != cursor.offset {
+		return bytesRead, io.ErrUnexpectedEOF
 	}
-	return cursor, nil
+	return bytesRead, nil
 }
 
-func committedLines(input *bufio.Reader) iter.Seq2[[]byte, error] {
-	return func(yield func([]byte, error) bool) {
-		var long []byte
-		for {
-			part, err := input.ReadSlice('\n')
-			switch {
-			case errors.Is(err, bufio.ErrBufferFull):
-				long = append(long, part...)
-				continue
-			case errors.Is(err, io.EOF):
-				return // the writer may still be appending the last record
-			case err != nil:
-				yield(nil, err)
-				return
-			}
-			if len(long) != 0 {
-				long = append(long, part...)
-				part = long
-			}
-			if !yield(part, nil) {
-				return
-			}
-			long = long[:0]
-		}
+func usageVisitor(id session.ID, line []byte, offset int64, topology bool, visit func(UsageRecord)) error {
+	if err := projectUsageRecord(line, visit, topology); err != nil {
+		return committedContentError{fmt.Errorf("Session %q usage record at byte %d: %w", id, offset, err)}
 	}
+	return nil
 }
 
-func projectUsageRecord(line []byte, visit func(UsageRecord)) error {
+func projectUsageRecord(line []byte, visit func(UsageRecord), topology bool) error {
 	// The writer puts Kind before Data and writes canonical records with no
 	// whitespace. Avoid parsing large prompt/output records without evidence
 	// for this projection. Other layouts use the typed decoder below.
 	const itemPrefix = `{"type":"item","data":{"Item":{"Sequence":`
 	const opPrefix = `{"type":"operation","data":{"Operation":`
 	const startTool = `"SubagentStart"`
-	if bytes.HasPrefix(line, []byte(opPrefix)) && !bytes.Contains(line, []byte(startTool)) &&
-		!bytes.Contains(line, []byte(`"subagent"`)) {
+	if bytes.HasPrefix(line, []byte(opPrefix)) && (!topology || !bytes.Contains(line, []byte(startTool)) &&
+		!bytes.Contains(line, []byte(`"subagent"`))) {
 		return nil
 	}
 	if bytes.HasPrefix(line, []byte(itemPrefix)) {
 		prefix := line[:min(len(line), 180)]
 		switch {
 		case bytes.Contains(prefix, []byte(`,"Kind":"tool_call_status","Data":`)):
-			if !bytes.Contains(line, []byte(startTool)) && !bytes.Contains(line, []byte(`"subagent"`)) {
+			if !topology || !bytes.Contains(line, []byte(startTool)) && !bytes.Contains(line, []byte(`"subagent"`)) {
 				return nil
 			}
 		case bytes.Contains(prefix, []byte(`,"Kind":"context_state_event","Data":`)):
@@ -167,9 +211,11 @@ func projectUsageRecord(line []byte, visit func(UsageRecord)) error {
 		data := i.Data.Value(line)
 		switch i.Kind {
 		case sessionstore.ItemTurn:
-			if err := json.Unmarshal(data, &out.Turn); err != nil {
+			var turn struct{ ID, ToolContinuation session.TurnID }
+			if err := json.Unmarshal(data, &turn); err != nil {
 				return err
 			}
+			out.Turn.ID, out.Turn.ToolContinuation = turn.ID, turn.ToolContinuation
 		case sessionstore.ItemModelResponse:
 			var rr struct {
 				TurnID       session.TurnID
@@ -203,7 +249,7 @@ func projectUsageRecord(line []byte, visit func(UsageRecord)) error {
 				out.Host = &sessionstore.HostRecord{Kind: h.Kind, Activity: h.Activity, Configuration: h.Configuration, Selection: h.Selection}
 			}
 		case sessionstore.ItemInput:
-			if !bytes.Contains(data, []byte(`"budget-notice:`)) && !bytes.Contains(data, []byte(`"dispatch_operation"`)) {
+			if !topology || !bytes.Contains(data, []byte(`"budget-notice:`)) && !bytes.Contains(data, []byte(`"dispatch_operation"`)) {
 				return nil
 			}
 			var input inbox.Input
@@ -217,6 +263,10 @@ func projectUsageRecord(line []byte, visit func(UsageRecord)) error {
 		}
 	default:
 		return fmt.Errorf("unexpected record type %q", row.Type)
+	}
+	if !topology {
+		visit(out)
+		return nil
 	}
 	for _, location := range row.Data.Operations {
 		data := location.Value(line)

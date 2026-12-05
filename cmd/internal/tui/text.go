@@ -1,13 +1,14 @@
 package tui
 
 import (
-	"github.com/unreallabsai/unreal-agent/internal/usertext"
-	"regexp"
+	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/rivo/uniseg"
 	"github.com/unreallabsai/unreal-agent/cmd/internal/tui/terminaltext"
+	"github.com/unreallabsai/unreal-agent/internal/usertext"
 )
 
 type glyph struct {
@@ -19,13 +20,36 @@ type glyph struct {
 type line []glyph
 
 func textLine(text string, s style) line {
-	var result line
-	g := uniseg.NewGraphemes(strings.ReplaceAll(terminaltext.Clean(text), "\t", "    "))
-	for g.Next() {
-		result = append(result, glyph{text: g.Str(), width: g.Width(), style: s})
+	return appendCleanGlyphs(nil, terminaltext.Clean(text), s, terminaltext.URL{})
+}
+
+// appendCleanGlyphs accepts already cleaned text or renderer-owned symbols.
+func appendCleanGlyphs(result line, text string, s style, link terminaltext.URL) line {
+	text = strings.ReplaceAll(text, "\t", "    ")
+	// ASCII bytes bound the glyph count tightly. Non-ASCII may have many
+	// code points per cluster, so let append grow as clusters are found.
+	if len(text) > cap(result)-len(result) && isASCII(text) {
+		result = slices.Grow(result, len(text))
+	}
+	// Glyphs need only grapheme boundaries and cell widths, not word, sentence, or line boundaries.
+	state := -1
+	for len(text) > 0 {
+		cluster, rest, width, nextState := uniseg.FirstGraphemeClusterInString(text, state)
+		result = append(result, glyph{text: cluster, width: width, style: s, link: link})
+		text, state = rest, nextState
 	}
 	return result
 }
+
+func isASCII(text string) bool {
+	for i := range len(text) {
+		if text[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
 func (l line) width() int {
 	n := 0
 	for _, g := range l {
@@ -83,7 +107,14 @@ func (l line) paint(t Theme) string {
 	return b.String()
 }
 func joined(parts ...line) line {
-	var l line
+	n := 0
+	for _, p := range parts {
+		n += len(p)
+	}
+	if n == 0 {
+		return nil
+	}
+	l := make(line, 0, n)
 	for _, p := range parts {
 		l = append(l, p...)
 	}
@@ -123,19 +154,20 @@ func tail(text string, width int, t Theme) string {
 	return l.clip(width-textLine(mark, normal).width()).plain() + mark
 }
 
-const noStart = "、。，．）」』】〉》！？ー"
-const noEnd = "（「『【〈《"
+const noStart = "、。，．）」』】〉》！？ー］〕｝・：；"
+const noEnd = "（「『【〈《［〔｛"
 
 func forbidden(g glyph, chars string) bool { return strings.ContainsAny(g.text, chars) }
 func latin(g glyph) bool {
 	for _, r := range g.text {
-		return r < 0x2e80 && (unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("/_-.:", r))
+		return r < 0x2e80 && (unicode.IsLetter(r) || unicode.IsDigit(r) || strings.ContainsRune("/_-.:,", r))
 	}
 	return false
 }
 
 // wrapLine works in grapheme cells, with Latin word boundaries and CJK kinsoku.
 // Code uses hard wrapping, preserving indentation on every continuation.
+// Rows may share glyphs with l; copy before modifying either.
 func wrapLine(l line, width int, hard bool, indent int) []line {
 	width = max(1, width)
 	if len(l) == 0 {
@@ -146,7 +178,7 @@ func wrapLine(l line, width int, hard bool, indent int) []line {
 	for len(l) > 0 {
 		padding := 0
 		if !first && indent > 0 {
-			padding = min(indent, width-1)
+			padding = min(indent, max(0, width-max(1, l[0].width)))
 		}
 		room := width - padding
 		n, cells := 0, 0
@@ -161,24 +193,29 @@ func wrapLine(l line, width int, hard bool, indent int) []line {
 			continue
 		}
 		if !hard && n < len(l) {
-			if latin(l[n-1]) && latin(l[n]) {
-				for i := n - 1; i > 0; i-- {
-					if l[i].text == " " {
-						n = i
-						break
-					}
+			cut := n
+			for cut > 0 && ((latin(l[cut-1]) && latin(l[cut])) ||
+				forbidden(l[cut], noStart) || forbidden(l[cut-1], noEnd)) {
+				cut--
+			}
+			if cut < n {
+				// Keep the width cut if the rules would leave an empty row.
+				end := cut
+				for end > 0 && l[end-1].text == " " {
+					end--
+				}
+				if end > 0 {
+					n = cut
 				}
 			}
-			for n > 1 && (forbidden(l[n], noStart) || forbidden(l[n-1], noEnd)) {
-				n--
-			}
 		}
-		part := append(line(nil), l[:n]...)
+		end := n
 		if !hard && n < len(l) {
-			for len(part) > 0 && part[len(part)-1].text == " " {
-				part = part[:len(part)-1]
+			for end > 0 && l[end-1].text == " " {
+				end--
 			}
 		}
+		part := l[:end:end]
 		if padding > 0 {
 			part = joined(textLine(strings.Repeat(" ", padding), normal), part)
 		}
@@ -194,75 +231,13 @@ func wrapLine(l line, width int, hard bool, indent int) []line {
 	return out
 }
 
-var bulletRE = regexp.MustCompile(`^(?:[-*] |[0-9]+\. )`)
-
-func markdown(s string) line {
-	// Inline code is left verbatim; unsupported Markdown (including tables) is data.
-	clean := terminaltext.Clean(s)
-	unsafeLinks := clean != s
-	s = clean
-	var out line
-	for len(s) > 0 {
-		if s[0] == '`' {
-			if end := strings.Index(s[1:], "`"); end >= 0 {
-				end += 2
-				out = append(out, textLine(s[:end], normal)...)
-				s = s[end:]
-				continue
-			}
-		}
-		if strings.HasPrefix(s, "**") {
-			if end := strings.Index(s[2:], "**"); end >= 0 {
-				out = append(out, textLine(s[2:2+end], strong)...)
-				s = s[4+end:]
-				continue
-			}
-		}
-		if s[0] == '[' {
-			if end := strings.Index(s, "]("); end > 0 {
-				if close := linkEnd(s[end+2:]); close >= 0 {
-					target, _ := terminaltext.ParseURL(s[end+2 : end+2+close])
-					out = append(out, linkedText(s[1:end], normal, target)...)
-					out = append(out, textLine(" (", normal)...)
-					out = append(out, linkedText(s[end+2:end+2+close], meta, target)...)
-					out = append(out, textLine(")", normal)...)
-					s = s[end+3+close:]
-					continue
-				}
-			}
-		}
-		if len(s) >= 7 && strings.EqualFold(s[:7], "http://") || len(s) >= 8 && strings.EqualFold(s[:8], "https://") {
-			if match := webURLPattern.FindStringIndex(s); match != nil && match[0] == 0 {
-				part := webTextLine(s[:match[1]], normal)
-				if len(out) > 0 && !webBoundary(out[len(out)-1].text) {
-					clearLinks(part)
-				}
-				out = append(out, part...)
-				s = s[match[1]:]
-				continue
-			}
-		}
-		g := uniseg.NewGraphemes(s)
-		g.Next()
-		out = append(out, textLine(g.Str(), normal)...)
-		_, n := g.Positions()
-		s = s[n:]
-	}
-	if unsafeLinks {
-		clearLinks(out)
-	}
-	return out
-}
-
 type bodyLine struct {
 	text line
 	seam string
 	role string
 }
 
-func entryBody(e Entry, width int, t Theme) []bodyLine {
-	var result []bodyLine
-	code := false
+func cleanEntryText(e Entry) (string, bool) {
 	text := e.Text
 	if e.Role == "error" && e.Code != "user_message" {
 		text = usertext.Failure(e.Code, e.Text, "")
@@ -273,40 +248,22 @@ func entryBody(e Entry, width int, t Theme) []bodyLine {
 	if e.Role == "host" {
 		text = strings.Join(strings.Fields(text), " ")
 	}
-	unsafeLinks := e.UnsafeLinks || terminaltext.Clean(text) != text
-	text = terminaltext.Clean(text)
-	for _, raw := range strings.Split(text, "\n") {
+	clean := terminaltext.Clean(text)
+	return clean, e.UnsafeLinks || clean != text
+}
+
+func entryBody(e Entry, width int, t Theme) []bodyLine {
+	if e.Role == "agent" || e.Role == "draft" {
+		return parseMarkdownEntry(e).layout(width, t, e.Clipped)
+	}
+	clean, unsafeLinks := cleanEntryText(e)
+	var result []bodyLine
+	for raw := range strings.SplitSeq(clean, "\n") {
 		l := webTextLine(raw, normal)
-		hard, indent := false, 0
 		if e.Role == "host" {
 			l = textLine(raw, meta)
 		}
-		if e.Role == "agent" {
-			if strings.HasPrefix(strings.TrimSpace(raw), "```") || strings.HasPrefix(strings.TrimSpace(raw), "~~~") {
-				l = textLine(raw, meta)
-				code = !code
-			} else if code {
-				hard = true
-				leading := raw[:len(raw)-len(strings.TrimLeft(raw, " \t"))]
-				indent = len(strings.ReplaceAll(leading, "\t", "    "))
-			} else {
-				l = markdown(raw)
-				if strings.HasPrefix(strings.TrimSpace(raw), "|") {
-					l = textLine(raw, normal)
-				}
-				for _, prefix := range []string{"### ", "## ", "# "} {
-					if strings.HasPrefix(raw, prefix) {
-						l = textLine(strings.TrimPrefix(raw, prefix), strong)
-						break
-					}
-				}
-				if strings.HasPrefix(raw, ">") && len(l) > 0 {
-					l[0].style = meta
-				}
-				indent = len(bulletRE.FindString(raw))
-			}
-		}
-		if unsafeLinks || code || hard {
+		if unsafeLinks {
 			clearLinks(l)
 		}
 		if e.PeerID != "" && len(result) == 0 {
@@ -318,19 +275,19 @@ func entryBody(e Entry, width int, t Theme) []bodyLine {
 				}
 			}
 		}
-		wrapped := wrapLine(l, width, hard, indent)
-		for i, p := range wrapped {
-			seam := ""
-			if i > 0 && hard {
-				seam = t.symbol("↪", ">")
-			}
-			result = append(result, bodyLine{text: p, seam: seam})
+		for _, wrapped := range wrapLine(l, width, false, 0) {
+			result = append(result, bodyLine{text: wrapped})
 		}
 	}
 	if e.Clipped {
-		for _, p := range wrapLine(textLine(clippedMessage, meta), width, false, 0) {
-			result = append(result, bodyLine{text: p})
-		}
+		result = clippedBody(result, width)
+	}
+	return result
+}
+
+func clippedBody(result []bodyLine, width int) []bodyLine {
+	for _, row := range wrapLine(textLine(clippedMessage, meta), width, false, 0) {
+		result = append(result, bodyLine{text: row})
 	}
 	return result
 }

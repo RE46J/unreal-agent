@@ -34,13 +34,8 @@ func (m *Manager) closedChildStatus(ctx context.Context, id operation.ID) operat
 		default:
 		}
 	}
-	view, err := m.config.Owner.Inspect(0, 1)
-	if err == nil {
-		for _, op := range view.Operations {
-			if op.ID == id && terminalStatus(op.Status) {
-				return op.Status
-			}
-		}
+	if op, ok := m.config.Owner.Operation(id); ok && terminalStatus(op.Status) {
+		return op.Status
 	}
 	// The channel can close just before its parent's terminal update commits.
 	child, err := ReadChildSnapshot(ctx, m.config.Directory, ChildID(m.config.Owner.ID, id))

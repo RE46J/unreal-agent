@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -16,7 +17,6 @@ import (
 	"unicode/utf8"
 	"uuid"
 
-	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
@@ -166,7 +166,7 @@ func runSubagentCLI(ctx context.Context, args []string, stdin io.Reader, out io.
 		if rest, err := parseAll(flags, args[1:]); err != nil || len(rest) != 0 {
 			return errors.New(subagentUsage)
 		}
-		children, _, err := c.children(ctx)
+		children, err := c.children(ctx)
 		if err != nil {
 			return err
 		}
@@ -179,7 +179,7 @@ func runSubagentCLI(ctx context.Context, args []string, stdin io.Reader, out io.
 			if *all || child.running() {
 				child.summary(out)
 			} else {
-				ended[child.status]++
+				ended[child.Status]++
 			}
 		}
 		if len(ended) > 0 {
@@ -192,7 +192,7 @@ func runSubagentCLI(ctx context.Context, args []string, stdin io.Reader, out io.
 		if err != nil || len(handles) != 1 {
 			return errors.New(subagentUsage)
 		}
-		child, _, err := c.child(ctx, handles[0])
+		child, err := c.child(ctx, handles[0])
 		if err != nil {
 			return err
 		}
@@ -283,7 +283,7 @@ func (c subagentCLI) model(ctx context.Context, args []string) error {
 	if args[0] == "set" && !fastOnly && (selection.Provider == "" || selection.Model == "") {
 		return errors.New("subagent model set requires --provider and --model; " + subagentUsage)
 	}
-	view, err := c.client.Inspect(ctx, c.parent, 0, 1)
+	version, err := c.client.Version(ctx, c.parent)
 	if err != nil {
 		return fmt.Errorf("cannot reach this Session's Host: %w", err)
 	}
@@ -291,7 +291,7 @@ func (c subagentCLI) model(ctx context.Context, args []string) error {
 	if args[0] == "set" {
 		action = "subagent.select"
 	}
-	reply, err := modelExchange(ctx, c.client.Extension, modelRequest{Action: action, ID: c.parent, Generation: view.Generation, Role: *role, Selection: selection, FastOnly: fastOnly, AllSessions: allSessions})
+	reply, err := modelExchange(ctx, c.client.Extension, modelRequest{Action: action, ID: c.parent, Generation: version.Generation, Role: *role, Selection: selection, FastOnly: fastOnly, AllSessions: allSessions})
 	if err != nil {
 		return err
 	}
@@ -327,82 +327,93 @@ func (c subagentCLI) model(ctx context.Context, args []string) error {
 
 // childState is one child as its parent's start Operation records it.
 type childState struct {
-	handle            operation.ID
-	child             session.ID
-	template          string
-	task              string
-	brief             *subagent.DelegationBrief
-	status            operation.Status
-	runtime           *sessionstore.RuntimeSelection
-	finish            *sessionstore.FinishRecord
-	approvals         []subagent.Approval
-	message           string
-	queue             *int
-	started           bool
-	startUsage        []string
-	selection, budget string
-	ledger            *subagent.SessionUsage
+	Handle     operation.ID
+	Child      session.ID `json:"-"`
+	Template   string
+	Task       string                    `json:"-"`
+	Brief      *subagent.DelegationBrief `json:"-"`
+	Status     operation.Status
+	Runtime    *sessionstore.RuntimeSelection `json:",omitzero"`
+	Finish     *sessionstore.FinishRecord     `json:",omitzero"`
+	Approvals  []subagent.Approval            `json:",omitzero"`
+	Message    string                         `json:",omitzero"`
+	Queue      *int                           `json:",omitzero"`
+	Started    bool                           `json:",omitzero"`
+	StartUsage []string                       `json:"-"`
+	Selection  string                         `json:"-"`
+	Budget     string
+	ledger     *subagent.SessionUsage
 }
 
 func (s childState) running() bool {
-	return s.status != operation.StatusCompleted && s.status != operation.StatusFailed && s.status != operation.StatusCanceled
+	return s.Status != operation.StatusCompleted && s.Status != operation.StatusFailed && s.Status != operation.StatusCanceled
 }
 
-func (c subagentCLI) children(ctx context.Context) ([]childState, host.View, error) {
-	view, err := c.client.Inspect(ctx, c.parent, 0, 1)
-	if err != nil {
-		return nil, view, fmt.Errorf("cannot reach this Session's Host: %w", err)
+// decodeChildState accepts only a canonical start owned by parent.
+func decodeChildState(parent session.ID, op operation.Operation) (childState, bool) {
+	plan, err := subagent.DecodePlan(op)
+	if err != nil || plan.Action != "start" || plan.ParentID != parent {
+		return childState{}, false
 	}
-	var children []childState
-	for _, op := range view.Operations {
-		plan, err := subagent.DecodePlan(op)
-		if err != nil || plan.Action != "start" {
-			continue
-		}
-		state := childState{handle: op.ID, child: plan.ChildID, template: plan.Template, task: plan.Text, status: op.Status,
-			selection: plan.SelectionText(), budget: plan.BudgetText()}
-		if plan.Configuration != nil {
-			state.runtime = sessionstore.SelectionFromConfiguration(plan.Configuration.Runtime)
-		}
-		if handle, err := subagent.DecodeHandle(op); err == nil {
-			state.finish, state.approvals = handle.Finish, handle.Approvals
-			state.brief = handle.Brief
-			state.queue, state.started, state.startUsage = handle.QueuedAhead, handle.Started, handle.UsageAtStart
-		}
-		if remote, err := operation.DecodeRemoteJobState(op); err == nil {
-			state.message = remote.TerminalError
-			if state.message == "" && state.finish == nil {
-				state.message = remote.TerminalResult
-			}
-		}
-		if op.Denial != nil {
-			state.message = op.Denial.Error()
-		}
-		children = append(children, state)
+	state := childState{Handle: op.ID, Child: plan.ChildID, Template: plan.Template, Task: plan.Text, Status: op.Status,
+		Selection: plan.SelectionText(), Budget: plan.BudgetText()}
+	if plan.Configuration != nil {
+		state.Runtime = sessionstore.SelectionFromConfiguration(plan.Configuration.Runtime)
 	}
-	return children, view, nil
+	if handle, err := subagent.DecodeHandle(op); err == nil && handle.ParentID == parent {
+		state.Finish, state.Approvals = handle.Finish, handle.Approvals
+		state.Brief = handle.Brief
+		state.Queue, state.Started, state.StartUsage = handle.QueuedAhead, handle.Started, handle.UsageAtStart
+	}
+	if remote, err := operation.DecodeRemoteJobState(op); err == nil {
+		state.Message = remote.TerminalError
+		if state.Message == "" && state.Finish == nil {
+			state.Message = remote.TerminalResult
+		}
+	}
+	if op.Denial != nil {
+		state.Message = op.Denial.Error()
+	}
+	return state, true
 }
 
-func (c subagentCLI) child(ctx context.Context, handle string) (childState, host.View, error) {
-	children, view, err := c.children(ctx)
+func (c subagentCLI) children(ctx context.Context) ([]childState, error) {
+	out, err := modelExchange(ctx, c.client.Extension, modelRequest{Action: "child.list", ID: c.parent})
 	if err != nil {
-		return childState{}, view, err
+		if out.Error == "session_unavailable" {
+			err = &gateway.Error{Code: "not_found", Reason: fs.ErrNotExist.Error()}
+		}
+		return nil, fmt.Errorf("cannot reach this Session's Host: %w", err)
 	}
-	for _, child := range children {
-		if string(child.handle) == handle {
-			return child, view, nil
+	return out.Children, nil
+}
+
+func (c subagentCLI) child(ctx context.Context, handle string) (childState, error) {
+	op, err := c.client.Operation(ctx, c.parent, operation.ID(handle))
+	if err == nil {
+		if state, ok := decodeChildState(c.parent, op); ok {
+			return state, nil
+		}
+	} else {
+		// A missing Session and a missing handle both use not_found on the
+		// wire. Keep the CLI's distinct diagnostics without reading history.
+		if errors.Is(err, fs.ErrNotExist) {
+			_, err = c.client.Version(ctx, c.parent)
+		}
+		if err != nil {
+			return childState{}, fmt.Errorf("cannot reach this Session's Host: %w", err)
 		}
 	}
-	return childState{}, view, fmt.Errorf("this Session has no child %q; see %s subagent list --all", handle, c.name)
+	return childState{}, fmt.Errorf("this Session has no child %q; see %s subagent list --all", handle, c.name)
 }
 
 func (c subagentCLI) start(ctx context.Context, template, task string, brief subagent.BriefFields, runtime *subagent.RuntimeRequest) error {
-	view, err := c.client.Inspect(ctx, c.parent, 0, 1)
+	version, err := c.client.Version(ctx, c.parent)
 	if err != nil {
 		return fmt.Errorf("cannot reach this Session's Host: %w", err)
 	}
 	input := inbox.ID("cli-start-" + uuid.New().String())
-	if _, err = modelExchange(ctx, c.client.Extension, modelRequest{Action: "child.start", ID: c.parent, Generation: view.Generation, InputID: input, Template: template, Task: task, Brief: brief, ChildRuntime: runtime}); err != nil {
+	if _, err = modelExchange(ctx, c.client.Extension, modelRequest{Action: "child.start", ID: c.parent, Generation: version.Generation, InputID: input, Template: template, Task: task, Brief: brief, ChildRuntime: runtime}); err != nil {
 		return fmt.Errorf("could not start %q: %w", template, err)
 	}
 	handle := subagent.StartOperationID(c.parent, input)
@@ -410,7 +421,7 @@ func (c subagentCLI) start(ctx context.Context, template, task string, brief sub
 	// launch checkpoint provides the same brief the child will receive.
 	var child childState
 	for deadline := time.Now().Add(15 * time.Second); ; {
-		if child, _, err = c.child(ctx, string(handle)); err == nil && (child.brief != nil || !child.running()) {
+		if child, err = c.child(ctx, string(handle)); err == nil && (child.Brief != nil || !child.running()) {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -423,66 +434,64 @@ func (c subagentCLI) start(ctx context.Context, template, task string, brief sub
 		}
 	}
 	switch {
-	case child.queue != nil:
-		fmt.Fprintf(c.out, "Queued %s as %s (%d ahead).\n", template, handle, *child.queue)
-	case child.status == operation.StatusFailed || child.status == operation.StatusCanceled:
-		fmt.Fprintf(c.out, "%s %s as %s.\n", child.status, template, handle)
+	case child.Queue != nil:
+		fmt.Fprintf(c.out, "Queued %s as %s (%d ahead).\n", template, handle, *child.Queue)
+	case child.Status == operation.StatusFailed || child.Status == operation.StatusCanceled:
+		fmt.Fprintf(c.out, "%s %s as %s.\n", child.Status, template, handle)
 	default:
 		fmt.Fprintf(c.out, "Started %s as %s.\n", template, handle)
 	}
-	fmt.Fprintf(c.out, "Provider / model / effort: %s\nBudget: %s\n", child.selection, child.budget)
-	if len(child.startUsage) == 0 {
+	fmt.Fprintf(c.out, "Provider / model / effort: %s\nBudget: %s\n", child.Selection, child.Budget)
+	if len(child.StartUsage) == 0 {
 		fmt.Fprintln(c.out, "Session tree usage unknown")
 	}
-	for _, line := range child.startUsage {
+	for _, line := range child.StartUsage {
 		fmt.Fprintln(c.out, line)
 	}
 	if child.running() {
 		fmt.Fprintln(c.out, "End your turn to receive the completion report.")
 	}
-	if child.brief != nil {
-		fmt.Fprintln(c.out, child.brief.Render(child.task))
+	if child.Brief != nil {
+		fmt.Fprintln(c.out, child.Brief.Render(child.Task))
 	}
 	return nil
 }
 
 func (c subagentCLI) sendParent(ctx context.Context, message string, progress bool) error {
-	view, err := c.client.Inspect(ctx, c.parent, 0, 1)
+	version, err := c.client.Version(ctx, c.parent)
 	if err != nil {
 		return err
 	}
 	id := inbox.ID("cli-parent-" + uuid.New().String())
-	if _, err = modelExchange(ctx, c.client.Extension, modelRequest{Action: "child.send-parent", ID: c.parent, Generation: view.Generation, InputID: id, Task: message, Progress: progress}); err != nil {
+	if _, err = modelExchange(ctx, c.client.Extension, modelRequest{Action: "child.send-parent", ID: c.parent, Generation: version.Generation, InputID: id, Task: message, Progress: progress}); err != nil {
 		return err
 	}
 	tick := time.NewTicker(100 * time.Millisecond)
 	defer tick.Stop()
 	for {
-		view, err = c.client.Inspect(ctx, c.parent, 0, 1)
+		op, err := c.client.Operation(ctx, c.parent, operation.ID(id))
+		if errors.Is(err, fs.ErrNotExist) {
+			_, err = c.client.Version(ctx, c.parent)
+		}
 		if err != nil {
 			return err
 		}
-		for _, op := range view.Operations {
-			if op.ID != operation.ID(id) {
-				continue
+		switch op.Status {
+		case operation.StatusCompleted:
+			state, err := operation.DecodeRemoteJobState(op)
+			if err != nil {
+				return err
 			}
-			switch op.Status {
-			case operation.StatusCompleted:
-				state, err := operation.DecodeRemoteJobState(op)
-				if err != nil {
-					return err
-				}
-				var receipt subagent.ParentMessageReceipt
-				if json.Unmarshal(state.Handle, &receipt) == nil && receipt.Answer != "" {
-					fmt.Fprintln(c.out, receipt.Answer)
-				} else {
-					fmt.Fprintln(c.out, "Message sent to parent.")
-				}
-				return nil
-			case operation.StatusFailed, operation.StatusCanceled:
-				state, _ := operation.DecodeRemoteJobState(op)
-				return fmt.Errorf("SendParent %s: %s", op.Status, state.TerminalError)
+			var receipt subagent.ParentMessageReceipt
+			if json.Unmarshal(state.Handle, &receipt) == nil && receipt.Answer != "" {
+				fmt.Fprintln(c.out, receipt.Answer)
+			} else {
+				fmt.Fprintln(c.out, "Message sent to parent.")
 			}
+			return nil
+		case operation.StatusFailed, operation.StatusCanceled:
+			state, _ := operation.DecodeRemoteJobState(op)
+			return fmt.Errorf("SendParent %s: %s", op.Status, state.TerminalError)
 		}
 		select {
 		case <-ctx.Done():
@@ -503,16 +512,16 @@ func (c subagentCLI) wait(ctx context.Context, handles []string, timeout time.Du
 	seen := map[string]bool{}
 	first := true
 	for {
-		children, _, err := c.children(ctx)
+		children, err := c.children(ctx)
 		if err != nil {
 			return err
 		}
 		var selected []childState
 		for _, child := range children {
 			if len(handles) == 0 && first && child.running() {
-				watched[child.handle] = true
+				watched[child.Handle] = true
 			}
-			if watched[child.handle] {
+			if watched[child.Handle] {
 				selected = append(selected, child)
 			}
 		}
@@ -539,9 +548,9 @@ func (c subagentCLI) wait(ctx context.Context, handles []string, timeout time.Du
 			if !child.running() {
 				ready = true
 			}
-			for _, a := range child.approvals {
-				if !seen[string(child.handle)+"\x00"+a.ID] {
-					seen[string(child.handle)+"\x00"+a.ID] = true
+			for _, a := range child.Approvals {
+				if !seen[string(child.Handle)+"\x00"+a.ID] {
+					seen[string(child.Handle)+"\x00"+a.ID] = true
 					ready = true
 				}
 			}
@@ -570,16 +579,20 @@ func (c subagentCLI) wait(ctx context.Context, handles []string, timeout time.Du
 }
 
 func (c subagentCLI) control(ctx context.Context, action, handle string, request viewer.ControlRequest) error {
-	child, view, err := c.child(ctx, handle)
+	version, err := c.client.Version(ctx, c.parent)
+	if err != nil {
+		return fmt.Errorf("cannot reach this Session's Host: %w", err)
+	}
+	child, err := c.child(ctx, handle)
 	if err != nil {
 		return err
 	}
 	if action == "send" && !child.running() {
-		fmt.Fprintln(c.out, subagent.EndedMessage(child.handle, child.status))
+		fmt.Fprintln(c.out, subagent.EndedMessage(child.Handle, child.Status))
 		return nil
 	}
-	request.ParentID, request.ParentGeneration = c.parent, view.Generation
-	request.OperationID, request.ChildID = child.handle, child.child
+	request.ParentID, request.ParentGeneration = c.parent, version.Generation
+	request.OperationID, request.ChildID = child.Handle, child.Child
 	request.InputID = inbox.ID("cli-" + action + "-" + uuid.New().String())
 	remote := viewer.Remote{ParentID: c.parent, Call: c.client.Extension}
 	switch action {
@@ -590,7 +603,7 @@ func (c subagentCLI) control(ctx context.Context, action, handle string, request
 	case "cancel":
 		_, err = remote.CancelChild(ctx, request)
 	case "approve":
-		if !slices.ContainsFunc(child.approvals, func(a subagent.Approval) bool { return a.ID == request.Request }) {
+		if !slices.ContainsFunc(child.Approvals, func(a subagent.Approval) bool { return a.ID == request.Request }) {
 			return fmt.Errorf("%s is not waiting for request %q", handle, request.Request)
 		}
 		_, err = remote.ApproveChild(ctx, request)
@@ -614,11 +627,11 @@ func (c subagentCLI) control(ctx context.Context, action, handle string, request
 }
 
 func (s childState) label() string {
-	label := s.template
-	if s.runtime != nil {
-		label += " (" + s.runtime.Model
-		if s.runtime.Effort != "" {
-			label += " " + string(s.runtime.Effort)
+	label := s.Template
+	if s.Runtime != nil {
+		label += " (" + s.Runtime.Model
+		if s.Runtime.Effort != "" {
+			label += " " + string(s.Runtime.Effort)
 		}
 		label += ")"
 	}
@@ -639,54 +652,54 @@ func (c subagentCLI) loadUsage(ctx context.Context, children []childState) {
 		byHandle[row.Handle] = row
 	}
 	for i := range children {
-		children[i].ledger = byHandle[children[i].handle]
+		children[i].ledger = byHandle[children[i].Handle]
 	}
 }
 
 func (s childState) displayStatus() string {
-	if s.running() && s.status != operation.StatusCanceling {
-		if s.queue != nil && !s.started || s.ledger != nil && s.ledger.State == "queued" {
+	if s.running() && s.Status != operation.StatusCanceling {
+		if s.Queue != nil && !s.Started || s.ledger != nil && s.ledger.State == "queued" {
 			return "queued"
 		}
 	}
-	return string(s.status)
+	return string(s.Status)
 }
 
 func (s childState) usageText() string {
 	if s.ledger == nil {
-		return fmt.Sprintf("calls unknown / budget %s · charge unknown", s.budget)
+		return fmt.Sprintf("calls unknown / budget %s · charge unknown", s.Budget)
 	}
 	return s.ledger.UsageText()
 }
 
 func (s childState) summary(out io.Writer) {
-	line := fmt.Sprintf("%s  %s  %s", s.handle, s.label(), s.displayStatus())
+	line := fmt.Sprintf("%s  %s  %s", s.Handle, s.label(), s.displayStatus())
 	switch {
-	case len(s.approvals) > 0:
-		line += fmt.Sprintf("  waiting for %d approval(s)", len(s.approvals))
-	case s.finish != nil:
-		line += "  " + firstLine(s.finish.Result.Summary)
-	case s.message != "":
-		line += "  " + firstLine(s.message)
+	case len(s.Approvals) > 0:
+		line += fmt.Sprintf("  waiting for %d approval(s)", len(s.Approvals))
+	case s.Finish != nil:
+		line += "  " + firstLine(s.Finish.Result.Summary)
+	case s.Message != "":
+		line += "  " + firstLine(s.Message)
 	}
 	fmt.Fprintln(out, line+"  "+s.usageText())
 }
 
 func (s childState) report(out io.Writer, name string, includeTask bool) {
-	fmt.Fprintf(out, "== %s  %s  %s\n", s.handle, s.label(), s.displayStatus())
+	fmt.Fprintf(out, "== %s  %s  %s\n", s.Handle, s.label(), s.displayStatus())
 	fmt.Fprintln(out, s.usageText())
 	if includeTask {
-		if s.brief != nil {
-			fmt.Fprintln(out, s.brief.Render(s.task))
+		if s.Brief != nil {
+			fmt.Fprintln(out, s.Brief.Render(s.Task))
 		} else {
-			fmt.Fprintf(out, "task: %s\n", s.task)
+			fmt.Fprintf(out, "task: %s\n", s.Task)
 		}
 	}
-	for _, a := range s.approvals {
-		fmt.Fprintf(out, "approval needed: request %s: %s %s\n  answer: %s subagent approve %s %s allow|deny\n", a.ID, a.Tool, a.Scope, name, s.handle, a.ID)
+	for _, a := range s.Approvals {
+		fmt.Fprintf(out, "approval needed: request %s: %s %s\n  answer: %s subagent approve %s %s allow|deny\n", a.ID, a.Tool, a.Scope, name, s.Handle, a.ID)
 	}
-	if s.finish != nil {
-		r := s.finish.Result
+	if s.Finish != nil {
+		r := s.Finish.Result
 		fmt.Fprintf(out, "result: %s\nsummary: %s\n", r.Status, r.Summary)
 		list := func(name string, items []string) {
 			if len(items) == 0 {
@@ -701,8 +714,8 @@ func (s childState) report(out io.Writer, name string, includeTask bool) {
 		list("changed files", r.ChangedFiles)
 		list("tests", r.Tests)
 		list("blockers", r.Blockers)
-	} else if s.message != "" && !s.running() {
-		fmt.Fprintf(out, "%s\n", s.message)
+	} else if s.Message != "" && !s.running() {
+		fmt.Fprintf(out, "%s\n", s.Message)
 	}
 }
 

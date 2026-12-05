@@ -143,16 +143,18 @@ func currentReceipt(r Receipt, s Snapshot, u UIState) (Receipt, viewer.Duration)
 	if len(latest) > 0 {
 		r.Status = receiptStatus(latest)
 		for _, op := range latest {
-			reason := ""
-			if u.index != nil {
-				var ok bool
-				reason, ok = u.index.reasons[op.ID]
-				if !ok {
+			reason := s.operationReasons[op.ID]
+			if reason == "" {
+				if u.index != nil {
+					var ok bool
+					reason, ok = u.index.reasons[op.ID]
+					if !ok {
+						reason = operationReason(op)
+						u.index.reasons[op.ID] = reason
+					}
+				} else {
 					reason = operationReason(op)
-					u.index.reasons[op.ID] = reason
 				}
-			} else {
-				reason = operationReason(op)
 			}
 			if reason != "" {
 				r.Reason = reason
@@ -191,10 +193,10 @@ func chipSurface(content line, role colorRole, t Theme) line {
 	base := visualStyle(role)
 	content = append(line(nil), content...)
 	for i := range content {
-		if content[i].style.fg == "" {
+		if content[i].style.fg == colorNone {
 			content[i].style.fg = base.fg
 		}
-		if content[i].style.bg == "" {
+		if content[i].style.bg == colorNone {
 			content[i].style.bg = base.bg
 		}
 	}

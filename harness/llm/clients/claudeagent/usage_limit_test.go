@@ -55,6 +55,7 @@ func TestClaudeRecordsSeparateSubscriptionWindows(t *testing.T) {
 		jsontext.Value(`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1800000000,"rateLimitType":"five_hour","utilization":0.71}}`),
 		jsontext.Value(`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","resetsAt":1800600000,"rateLimitType":"seven_day","utilization":0.31}}`),
 		jsontext.Value(`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day_opus"}}`),
+		jsontext.Value(`{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","rateLimitType":"seven_day_fable"}}`),
 		jsontext.Value(`{"type":"result","subtype":"success","is_error":false,"result":"done"}`),
 	}})
 	client, err := NewClient(Config{Binary: fake.Binary, Directory: t.TempDir(), Results: observed.NewResults()})
@@ -74,7 +75,7 @@ func TestClaudeRecordsSeparateSubscriptionWindows(t *testing.T) {
 			return nil
 		},
 	})
-	if err != nil || len(windows) != 3 {
+	if err != nil || len(windows) != 4 {
 		t.Fatal("missed an independent Claude window", err, windows)
 	}
 	for i, want := range []struct {
@@ -90,8 +91,10 @@ func TestClaudeRecordsSeparateSubscriptionWindows(t *testing.T) {
 			t.Fatalf("wrong Claude window %d: %+v", i, w)
 		}
 	}
-	if w := windows[2]; w.Window != "seven_day_opus" || w.Status != "allowed" || w.UsedPercent != nil || !w.ResetsAt.IsZero() {
-		t.Fatalf("unreported fields gained a value: %+v", w)
+	for i, name := range []string{"seven_day_opus", "seven_day_fable"} {
+		if w := windows[i+2]; w.Window != name || w.Status != "allowed" || w.UsedPercent != nil || !w.ResetsAt.IsZero() {
+			t.Fatalf("unreported fields gained a value or wrong model window: %+v", w)
+		}
 	}
 }
 

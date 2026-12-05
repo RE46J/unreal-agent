@@ -91,27 +91,36 @@ func (a *Accumulator) routing() routingCounts {
 		counts.add("F1", false)
 	}
 	for _, op := range a.operations {
-		if op.ToolName == "SendParent" {
-			state, err := operation.DecodeRemoteJobState(op)
-			var receipt subagent.ParentMessageReceipt
-			if err != nil || state.Plan.Type != subagent.PlanType || json.Unmarshal(state.Handle, &receipt) != nil {
-				continue
+		switch op.rule {
+		case "":
+		case "A1", "A2":
+			if a.metrics.parent != "" {
+				counts.add(op.rule, true)
 			}
-			switch receipt.RuleID {
-			case "Q1", "Q2", "Q3", "Q4", "Q5", "Q6":
-				if op.Status == operation.StatusCompleted && receipt.Answer != "" {
-					counts.add(receipt.RuleID, true)
-				}
-			}
-			continue
-		}
-		if a.metrics.parent != "" {
-			if rule := sessionstore.AutomaticPermissionRule(op); rule != "" {
-				counts.add(rule, true)
-			}
+		default:
+			counts.add(op.rule, true)
 		}
 	}
 	return counts
+}
+
+func operationRoutingRule(op operation.Operation) string {
+	if op.ToolName != "SendParent" {
+		return sessionstore.AutomaticPermissionRule(op)
+	}
+	if op.Status != operation.StatusCompleted {
+		return ""
+	}
+	state, err := operation.DecodeRemoteJobState(op)
+	var receipt subagent.ParentMessageReceipt
+	if err != nil || state.Plan.Type != subagent.PlanType || json.Unmarshal(state.Handle, &receipt) != nil || receipt.Answer == "" {
+		return ""
+	}
+	switch receipt.RuleID {
+	case "Q1", "Q2", "Q3", "Q4", "Q5", "Q6":
+		return receipt.RuleID
+	}
+	return ""
 }
 
 func routingLines(r Report) []string {

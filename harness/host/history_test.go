@@ -3,6 +3,7 @@ package host
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -13,10 +14,19 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 )
 
+// These display-only fixtures include incomplete and malformed records which
+// a real writer would reject. Keep their source in-memory for this test only.
+func appendHistoryFixture(s *Session, item sessionstore.Item) {
+	s.lastItem++
+	item.Sequence = s.lastItem
+	s.items = append(s.items, item)
+	s.indexHistoryItem(item)
+}
+
 func TestHistoryCopyContextAcrossPageBoundary(t *testing.T) {
 	s := &Session{}
 	add := func(kind sessionstore.ItemKind, data any) {
-		s.items = append(s.items, sessionstore.Item{Sequence: sessionstore.Sequence(len(s.items) + 1), Kind: kind, Data: data})
+		appendHistoryFixture(s, sessionstore.Item{Kind: kind, Data: data})
 	}
 	peer := func(kind string) inbox.Input {
 		return inbox.Input{Kind: inbox.InputPeer, Payload: []byte(fmt.Sprintf(`{"Version":1,"Sender":"child","Target":"s","Handle":"h","Kind":%q,"Text":"note"}`, kind))}
@@ -34,17 +44,18 @@ func TestHistoryCopyContextAcrossPageBoundary(t *testing.T) {
 	add(sessionstore.ItemModelResponse, sessionstore.ModelResponse{TurnID: "regular"})
 	add(sessionstore.ItemInput, inbox.Input{Kind: inbox.InputPeer, Payload: []byte(`{`)})
 	add(sessionstore.ItemModelResponse, sessionstore.ModelResponse{TurnID: "regular"})
+	// Copy keeps the main agent's text after children's messages too, so only
+	// the compaction turn needs context.
 	for _, test := range []struct {
-		sequence   sessionstore.Sequence
-		background bool
-		internal   []session.TurnID
-	}{{3, false, []session.TurnID{"compact"}}, {7, false, nil}, {9, true, nil}, {11, false, nil}, {13, true, nil}} {
+		sequence sessionstore.Sequence
+		internal []session.TurnID
+	}{{3, []session.TurnID{"compact"}}, {7, nil}, {9, nil}, {11, nil}, {13, nil}} {
 		v, err := s.InspectBefore(test.sequence+1, 1)
 		if err != nil {
 			t.Fatal(err)
 		}
 		c := v.History.CopyContext
-		if c == nil || c.Background != test.background || !reflect.DeepEqual(c.InternalTurns, test.internal) {
+		if c == nil || c.Background || !reflect.DeepEqual(c.InternalTurns, test.internal) {
 			t.Fatalf("copy context at %d: %+v", test.sequence, c)
 		}
 	}
@@ -62,7 +73,7 @@ func TestHistoryCopyContextAcrossPageBoundary(t *testing.T) {
 func TestInspectBeforeTailAndPredecessors(t *testing.T) {
 	s := &Session{Generation: "g"}
 	for i := range 3000 {
-		s.items = append(s.items, sessionstore.Item{Sequence: sessionstore.Sequence(i + 1), Kind: sessionstore.ItemTurn, Data: session.Turn{ID: session.TurnID(fmt.Sprintf("turn-%d", i)), Type: session.TurnRegular}})
+		appendHistoryFixture(s, sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: session.TurnID(fmt.Sprintf("turn-%d", i)), Type: session.TurnRegular}})
 	}
 	page, err := s.InspectBefore(0, 128)
 	if err != nil {
@@ -114,7 +125,7 @@ func TestHistoryTailStateSurvivesOmittedPrefix(t *testing.T) {
 			input.ID = inbox.ID(fmt.Sprintf("input-%d", len(s.items)+1))
 			data = input
 		}
-		s.items = append(s.items, sessionstore.Item{Sequence: sessionstore.Sequence(len(s.items) + 1), Kind: kind, Data: data})
+		appendHistoryFixture(s, sessionstore.Item{Kind: kind, Data: data})
 	}
 	add(sessionstore.ItemHostRecord, sessionstore.HostRecord{Version: 1, Kind: "configuration", Configuration: []byte(`{"Workspace":"/synthetic","Provider":{"provider":"claude-code","model":{"id":"m"}}}`)})
 	add(sessionstore.ItemInput, inbox.Input{Kind: inbox.InputPeer, Payload: []byte(`{"Version":1,"Sender":"child","Target":"s","Handle":"worker","Kind":"ended","Text":"background"}`)})
@@ -143,10 +154,13 @@ func TestHistoryTailStateSurvivesOmittedPrefix(t *testing.T) {
 func TestHistoryReceiptsAcrossPageBoundary(t *testing.T) {
 	s := &Session{}
 	at := time.Unix(100, 0)
-	s.items = []sessionstore.Item{
+	items := []sessionstore.Item{
 		{Sequence: 1, Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{Response: llm.Response{Output: []llm.Item{{Type: llm.ItemToolCall, Data: llm.ToolCall{CallID: "call", Name: "Read", Arguments: `{"path":"file.go"}`}}}}}},
 		{Sequence: 2, Kind: sessionstore.ItemToolCallStatus, RecordedAt: at, Data: sessionstore.ToolCallStatus{CallID: "call", Operations: []operation.Operation{{ID: "op", ToolName: "Read", Status: operation.StatusReady}}}},
 		{Sequence: 3, Kind: sessionstore.ItemToolCallStatus, RecordedAt: at.Add(time.Second), Data: sessionstore.ToolCallStatus{CallID: "call", Operations: []operation.Operation{{ID: "op", ToolName: "Read", Status: operation.StatusCompleted}}}},
+	}
+	for _, item := range items {
+		appendHistoryFixture(s, item)
 	}
 	v, err := s.InspectBefore(2, 128)
 	if err != nil {
@@ -169,12 +183,13 @@ func TestHistoryReceiptsAcrossPageBoundary(t *testing.T) {
 func TestHistoryProgressCountsAsReport(t *testing.T) {
 	for _, kind := range []string{"message", "progress"} {
 		t.Run(kind, func(t *testing.T) {
-			s := &Session{items: []sessionstore.Item{{Sequence: 1, Kind: sessionstore.ItemInput, Data: inbox.Input{
+			s := &Session{}
+			appendHistoryFixture(s, sessionstore.Item{Kind: sessionstore.ItemInput, Data: inbox.Input{
 				ID: "report", Kind: inbox.InputPeer,
 				Payload: []byte(fmt.Sprintf(`{"Version":1,"Sender":"child","Target":"s","Handle":"child-op","Kind":%q,"Text":"working"}`, kind)),
-			}}}}
+			}})
 			// WorkPrefix describes the folded run crossing a page boundary.
-			s.items = append(s.items, sessionstore.Item{Sequence: 2, Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "t", Type: session.TurnRegular}})
+			appendHistoryFixture(s, sessionstore.Item{Kind: sessionstore.ItemTurn, Data: session.Turn{ID: "t", Type: session.TurnRegular}})
 			view, err := s.InspectBefore(0, 1)
 			if err != nil {
 				t.Fatal(err)
@@ -187,6 +202,49 @@ func TestHistoryProgressCountsAsReport(t *testing.T) {
 	}
 }
 
+// The folded run that a page starts in follows the chat: children's messages
+// and the main agent's own tool runs join it; the main agent's text and a
+// child dispatch end it, also in a turn that a child's message started. A
+// page carries the whole run, through its last entry.
+func TestHistoryPrefixEndsAtMainAgentText(t *testing.T) {
+	s := &Session{}
+	add := func(kind sessionstore.ItemKind, data any) {
+		appendHistoryFixture(s, sessionstore.Item{Kind: kind, Data: data})
+	}
+	call := func(name string) llm.Item {
+		return llm.Item{Type: llm.ItemToolCall, Data: llm.ToolCall{CallID: name, Name: name, Arguments: `{}`}}
+	}
+	text := func(body string) llm.Item { return llm.Item{Type: llm.ItemMessage, Data: llm.Message{Text: body}} }
+	respond := func(output ...llm.Item) {
+		add(sessionstore.ItemModelResponse, sessionstore.ModelResponse{TurnID: "t", Response: llm.Response{Output: output}})
+	}
+	add(sessionstore.ItemInput, inbox.Input{ID: "report", Kind: inbox.InputPeer, Payload: []byte(`{"Version":1,"Sender":"child","Target":"s","Handle":"h","Kind":"ended","Text":"done"}`)})
+	respond(call("Bash"))
+	respond(text("plain reply"), call("Read"))
+	respond(call("Bash"))
+	respond(call("SubagentStart"))
+	respond(text("【報告】done"))
+	// The report, the Bash run and the Read run of the reply form one run.
+	first := &HistoryWork{Entries: 3, Tools: 2, Turns: []session.TurnID{"t"}, Reports: []session.ID{"child"}, Through: 3}
+	for _, test := range []struct {
+		first sessionstore.Sequence
+		want  *HistoryWork
+	}{
+		{2, first}, {3, first}, {4, nil},
+		{5, &HistoryWork{Entries: 1, Tools: 1, Turns: []session.TurnID{"t"}, Through: 4}},
+		{6, nil},
+	} {
+		v, err := s.InspectBefore(test.first+1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, want := v.History.WorkPrefix, test.want
+		if (got == nil) != (want == nil) || got != nil && (got.Entries != want.Entries || got.Tools != want.Tools || got.Through != want.Through || !slices.Equal(got.Turns, want.Turns) || !slices.Equal(got.Reports, want.Reports)) {
+			t.Fatalf("page from %d: prefix %+v, want %+v", test.first, got, want)
+		}
+	}
+}
+
 func TestHistoryPrefixWorkAndAttentionBeyondTail(t *testing.T) {
 	s := &Session{}
 	add := func(kind sessionstore.ItemKind, data any) {
@@ -194,13 +252,13 @@ func TestHistoryPrefixWorkAndAttentionBeyondTail(t *testing.T) {
 			input.ID = inbox.ID(fmt.Sprintf("input-%d", len(s.items)+1))
 			data = input
 		}
-		s.items = append(s.items, sessionstore.Item{Sequence: sessionstore.Sequence(len(s.items) + 1), Kind: kind, Data: data})
+		appendHistoryFixture(s, sessionstore.Item{Kind: kind, Data: data})
 	}
 	add(sessionstore.ItemInput, inbox.Input{Kind: inbox.InputExternal, Payload: []byte(`"question"`)})
 	add(sessionstore.ItemModelResponse, sessionstore.ModelResponse{Response: llm.Response{Output: []llm.Item{{Type: llm.ItemMessage, Data: llm.Message{Text: "\x1b[31m【要確認】\x1b[0mApprove this\nsecond line"}}}}})
 	add(sessionstore.ItemInput, inbox.Input{Kind: inbox.InputPeer, Payload: []byte(`{"Version":1,"Sender":"child","Target":"s","Handle":"worker","Kind":"ended","Text":"background"}`)})
 	for i := range 300 {
-		add(sessionstore.ItemModelResponse, sessionstore.ModelResponse{TurnID: session.TurnID(fmt.Sprintf("t-%d", i)), Response: llm.Response{Output: []llm.Item{{Type: llm.ItemMessage, Data: llm.Message{Text: "background body"}}, {Type: llm.ItemToolCall, Data: llm.ToolCall{CallID: fmt.Sprintf("c-%d", i), Name: "Read", Arguments: `{}`}}}}})
+		add(sessionstore.ItemModelResponse, sessionstore.ModelResponse{TurnID: session.TurnID(fmt.Sprintf("t-%d", i)), Response: llm.Response{Output: []llm.Item{{Type: llm.ItemToolCall, Data: llm.ToolCall{CallID: fmt.Sprintf("c-%d", i), Name: "Read", Arguments: `{}`}}}}})
 	}
 	v, err := s.InspectBefore(0, 128)
 	if err != nil {

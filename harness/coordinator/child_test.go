@@ -34,15 +34,26 @@ func TestAcceptedCancelBeatsLateCompletionAndTerminalIsImmutable(t *testing.T) {
 	if err = c.handleOperationUpdate(t.Context(), *step.Operation); err != nil {
 		t.Fatal(err)
 	}
-	if c.state.operations[op.ID].Status != operation.StatusCanceled {
+	if c.state.settled[op.ID].status != operation.StatusCanceled {
 		t.Fatal("late completion won")
 	}
+	if _, retained := c.state.operations[op.ID]; retained {
+		t.Fatal("settled terminal body remains resident")
+	}
 	count := len(store.savedOperations)
-	if err = c.handleOperationUpdate(t.Context(), *step.Operation); err != nil {
+	for _, late := range []operation.Operation{op, *step.Operation} {
+		if err := c.handleOperationUpdate(t.Context(), late); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.handleInboxInput(t.Context(), inbox.Input{ID: "late-cancel", Kind: inbox.InputControl, Payload: data}); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.savedOperations) != count {
-		t.Fatal("terminal checkpoint overwritten")
+	if err := c.dispatchOperationToManager(t.Context(), op); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.savedOperations) != count || len(store.appendedInputs) != 2 || len(manager.cancels) != 1 || len(manager.adds) != 0 {
+		t.Fatal("late update, cancellation or dispatch changed the terminal outcome")
 	}
 }
 func TestCancelStorageFailurePreventsEffect(t *testing.T) {
@@ -70,7 +81,7 @@ func TestCancelIntentBeforeRegistrationPreventsLocalEffect(t *testing.T) {
 	if err := c.dispatchOperationToManager(t.Context(), value); err != nil {
 		t.Fatal(err)
 	}
-	if len(manager.adds) != 0 || c.state.operations[value.ID].Status != operation.StatusCanceled {
+	if len(manager.adds) != 0 || c.state.settled[value.ID].status != operation.StatusCanceled {
 		t.Fatal("cancellation before registration was lost")
 	}
 }

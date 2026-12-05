@@ -1,6 +1,7 @@
 package host
 
 import (
+	"context"
 	"encoding/json/v2"
 
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
@@ -36,10 +37,21 @@ func (s *Session) operationEvent(op operation.Operation, checkpoint record.Locat
 func (s *Session) RecordReferences(item HistoryItem) []record.Reference {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if item.Sequence == 0 || item.Sequence > sessionstore.Sequence(len(s.items)) {
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
 		return nil
 	}
-	return s.itemReferences(s.items[item.Sequence-1])
+	defer unload()
+	if item.Sequence == 0 || item.Sequence > s.lastItem {
+		return nil
+	}
+	history := sessionHistory{Session: s}
+	defer history.close()
+	canonical, err := history.itemAt(context.Background(), item.Sequence)
+	if err != nil {
+		return nil
+	}
+	return s.itemReferences(canonical)
 }
 
 func (s *Session) itemReferences(item sessionstore.Item) []record.Reference {

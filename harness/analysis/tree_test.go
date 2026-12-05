@@ -1,10 +1,9 @@
 package analysis
 
 import (
-	"context"
 	"encoding/json/v2"
-	"io/fs"
 	"math"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -16,7 +15,6 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
-	"github.com/unreallabsai/unreal-agent/harness/subagent"
 	"github.com/unreallabsai/unreal-agent/internal/testsession"
 )
 
@@ -24,16 +22,16 @@ func TestRecordedLayerOverridesWorkerTemplate(t *testing.T) {
 	for _, source := range []string{"plan", "configuration", "activity", "legacy"} {
 		t.Run(source, func(t *testing.T) {
 			main, child := New("main"), New("child")
-			node := &treeNode{acc: child, parent: "main", handle: "start", template: "worker-max", observed: true}
+			node := &TreeNode{acc: child, parent: "main", handle: "start", template: "worker-max", observed: true}
 			switch source {
 			case "plan":
 				node.layer = "lead"
 			case "configuration":
 				child.Apply(host.HistoryItem{Data: sessionstore.HostRecord{Kind: "configuration", Configuration: []byte(`{"ParentID":"main","Template":"worker-max","Layer":"lead"}`)}})
 			case "activity":
-				main.metrics.starts["start"] = childStart{activity: llm.ActivityRecord{Layer: "lead"}}
+				main.metrics.starts["start"] = childStart{layer: "lead"}
 			}
-			r := (&Tree{nodes: []*treeNode{{acc: main, observed: true}, node}}).Snapshot(nil)
+			r := (&Tree{nodes: []*TreeNode{{acc: main, observed: true}, node}}).Snapshot(nil)
 			wantLayer, wantSource := "lead", "measured"
 			if source == "legacy" {
 				wantLayer, wantSource = "worker", "derived"
@@ -47,7 +45,7 @@ func TestRecordedLayerOverridesWorkerTemplate(t *testing.T) {
 			}
 			// A child opened as the analysis root uses its own recorded layer.
 			if source == "configuration" {
-				standalone := (&Tree{nodes: []*treeNode{{acc: child, observed: true}}}).Snapshot(nil)
+				standalone := (&Tree{nodes: []*TreeNode{{acc: child, observed: true}}}).Snapshot(nil)
 				if standalone.Sessions[0].Layer != "lead" || standalone.Sessions[0].LayerSource != "measured" {
 					t.Fatal("child-only analysis lost its layer", standalone.Sessions[0])
 				}
@@ -56,57 +54,35 @@ func TestRecordedLayerOverridesWorkerTemplate(t *testing.T) {
 	}
 }
 
-func TestReadTreeUsesLayerFromStartPlan(t *testing.T) {
-	spec, err := subagent.NewSpec(subagent.Plan{Version: 1, Action: "start", ParentID: "main", Template: "collector", Text: "collect", Configuration: &subagent.Template{Layer: "lead", Workspace: t.TempDir(), Runtime: []byte(`{}`)}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tree, err := ReadTree(t.Context(), "main", func(_ context.Context, id session.ID, _ sessionstore.Sequence, _ int) (host.View, error) {
-		v := host.View{}
-		if id == "main" {
-			v.Operations = []operation.Operation{{ID: "start", Type: spec.Type, Version: spec.Version, State: spec.State, MaxOutputLength: spec.MaxOutputLength, Status: operation.StatusCompleted}}
-		}
-		return v, nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := tree.Snapshot(nil)
+func TestTreeReaderUsesLayerFromStartPlan(t *testing.T) {
+	dir := t.TempDir()
+	store, err := localfile.New(dir)
+	checkTreeReaderFixture(t, err)
+	root, err := store.Create(t.Context(), "main")
+	checkTreeReaderFixture(t, err)
+	cfg := treeReaderConfig(t, dir, "main", "start")
+	cfg.Layer, cfg.Template = "lead", "collector"
+	treeReaderStart(t, store, cfg)
+	// Prove the edge without a layer in the child's own configuration or
+	// child_start telemetry. Only the recorded plan can supply "lead".
+	cfg.Layer = ""
+	treeReaderCreateChild(t, store, cfg.ChildID, cfg)
+	report, err := NewTreeReader(dir).Read(t.Context(), "main", root.Session.CreatedAt.Add(time.Hour), nil, nil)
+	checkTreeReaderFixture(t, err)
+	r := report.Report.Tree
 	if r.Partial || len(r.Sessions) != 2 || r.Sessions[1].Layer != "lead" || r.Sessions[1].LayerSource != "measured" || len(r.Workers) != 0 {
 		t.Fatal("plan's resolved layer lost without activity telemetry", r)
-	}
-}
-
-func storeInspect(t *testing.T, dir string) InspectFunc {
-	t.Helper()
-	store, err := localfile.New(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return func(ctx context.Context, id session.ID, after sessionstore.Sequence, limit int) (host.View, error) {
-		snapshot, items, ops, err := store.ReadSnapshot(ctx, id)
-		if err != nil {
-			return host.View{}, err
-		}
-		start := min(int(after), len(items))
-		end := min(start+limit, len(items))
-		next := after
-		if end > start {
-			next = items[end-1].Sequence
-		}
-		return host.View{Session: snapshot, Operations: ops, History: host.ProjectHistoryPage(sessionstore.Page{Items: items[start:end], NextAfter: next, More: end < len(items)})}, nil
 	}
 }
 
 func TestWorkerTierTreeReworkArchiveAndExports(t *testing.T) {
 	dir := t.TempDir()
 	fixture := testsession.WriteWorkerTierTree(t, dir)
-	inspect := storeInspect(t, dir)
-	tree, err := ReadTree(t.Context(), "main", inspect)
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := tree.Snapshot(nil)
+	reader := NewTreeReader(dir)
+	now := fixture.At.Add(time.Hour)
+	before, err := reader.Read(t.Context(), "main", now, nil, nil)
+	checkTreeReaderFixture(t, err)
+	r := before.Report.Tree
 	if r.Partial || len(r.Sessions) != 8 || len(r.Layers) != 4 || len(r.Workers) != 2 || len(r.Tasks) != 5 {
 		t.Fatalf("incomplete tree: %+v", r)
 	}
@@ -156,13 +132,9 @@ func TestWorkerTierTreeReworkArchiveAndExports(t *testing.T) {
 			t.Fatal("archive failed", moved, err)
 		}
 	}
-	after, err := ReadTree(t.Context(), "main", inspect)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ar := after.Snapshot(nil)
-	ar.ObservedAt = r.ObservedAt
-	if !reflect.DeepEqual(r, ar) {
+	after, err := reader.Read(t.Context(), "main", now, nil, nil)
+	checkTreeReaderFixture(t, err)
+	if !reflect.DeepEqual(r, after.Report.Tree) {
 		t.Fatal("archive changed layer/rework statistics")
 	}
 	report := Report{Version: 1, Session: "main", Tree: r}
@@ -178,17 +150,14 @@ func TestWorkerTierTreeReworkArchiveAndExports(t *testing.T) {
 func TestWorkerTierMissingDescendantKeepsPartialCosts(t *testing.T) {
 	dir := t.TempDir()
 	f := testsession.WriteWorkerTierTree(t, dir)
-	inspect := storeInspect(t, dir)
-	tree, err := ReadTree(t.Context(), "main", func(ctx context.Context, id session.ID, after sessionstore.Sequence, limit int) (host.View, error) {
-		if id == f.Workers["qwen-no-timing"] {
-			return host.View{}, fs.ErrNotExist
-		}
-		return inspect(ctx, id, after, limit)
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	r := tree.Snapshot(nil)
+	store, err := localfile.New(dir)
+	checkTreeReaderFixture(t, err)
+	path, err := store.ResolveSessionPath(f.Workers["qwen-no-timing"])
+	checkTreeReaderFixture(t, err)
+	checkTreeReaderFixture(t, os.Remove(path))
+	data, err := NewTreeReader(dir).Read(t.Context(), "main", f.At.Add(time.Hour), nil, nil)
+	checkTreeReaderFixture(t, err)
+	r := data.Report.Tree
 	if !r.Partial || len(r.Sessions) != 8 {
 		t.Fatal("missing descendant silently omitted", r)
 	}
@@ -202,20 +171,25 @@ func TestWorkerTierMissingDescendantKeepsPartialCosts(t *testing.T) {
 func TestWorkerTierLegacyRuntimeDerivedFromRecordedResponses(t *testing.T) {
 	dir := t.TempDir()
 	f := testsession.WriteLegacyWorkerTierTree(t, dir)
-	tree, err := ReadTree(t.Context(), "main", storeInspect(t, dir))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, n := range tree.nodes {
-		if n.acc.id == f.Lead {
-			for _, start := range n.acc.metrics.starts {
-				if start.activity.Provider != "" || start.activity.Model != "" {
-					t.Fatal("fixture unexpectedly recorded the resolved start runtime", start)
-				}
+	reader := NewTreeReader(dir)
+	now := f.At.Add(time.Hour)
+	lead, err := reader.Read(t.Context(), f.Lead, now, nil, nil)
+	checkTreeReaderFixture(t, err)
+	starts := 0
+	for _, activity := range lead.Report.Activities {
+		if activity.Kind == "child_start" {
+			starts++
+			if activity.Provider != "" || activity.Model != "" {
+				t.Fatal("fixture unexpectedly recorded the resolved start runtime", activity)
 			}
 		}
 	}
-	r := tree.Snapshot(nil)
+	if starts != len(f.Workers) {
+		t.Fatal("fixture lost start activities", starts)
+	}
+	data, err := reader.Read(t.Context(), "main", now, nil, nil)
+	checkTreeReaderFixture(t, err)
+	r := data.Report.Tree
 	var found bool
 	for _, g := range r.Layers {
 		if g.Layer == "worker" && g.Provider == "opencode-go" && g.Model == "deepseek-v4.1-flash" {
@@ -270,7 +244,7 @@ func TestWorkerTierResponseIdentityAndModelSwitch(t *testing.T) {
 			response.Usage.InputTokens, response.Usage.OutputTokens = 10, 20
 			a.Apply(host.HistoryItem{Data: sessionstore.ModelResponse{Response: response}})
 			a.Apply(host.HistoryItem{Data: sessionstore.ModelResponse{Response: llm.Response{Model: "qwen3.8-flash", Usage: llm.Usage{AuthMethod: "api_key", InputTokens: 30, OutputTokens: 40}}}})
-			r := (&Tree{nodes: []*treeNode{{acc: a, parent: "lead", template: "worker-max", observed: true}}}).Snapshot(nil)
+			r := (&Tree{nodes: []*TreeNode{{acc: a, parent: "lead", template: "worker-max", observed: true}}}).Snapshot(nil)
 			if len(r.Layers) != 2 || r.Sessions[0].SelectionSource != "derived-from-responses" || r.Sessions[0].Provider != tc.provider || r.Sessions[0].Model != response.Model || !r.Tasks[0].MixedModels {
 				t.Fatalf("response identity/split incorrect: %+v", r)
 			}
@@ -292,7 +266,7 @@ func TestWorkerTierSharedRoleModelPreservesRecordedProvider(t *testing.T) {
 			a := New("worker")
 			a.active = &sessionstore.RuntimeSelection{Provider: provider, Model: "gpt-6-luna", Effort: llm.ReasoningEffortHigh}
 			a.Apply(host.HistoryItem{Data: sessionstore.ModelResponse{Response: llm.Response{Model: "gpt-6-luna", Usage: llm.Usage{InputTokens: 10, OutputTokens: 20}}}})
-			r := (&Tree{nodes: []*treeNode{{acc: a, template: "worker-high", observed: true}}}).Snapshot(nil)
+			r := (&Tree{nodes: []*TreeNode{{acc: a, template: "worker-high", observed: true}}}).Snapshot(nil)
 			if len(r.Layers) != 1 || r.Layers[0].Provider != provider || r.Layers[0].Usage.Input != 10 || r.Layers[0].Usage.Output != 20 || r.Layers[0].Effort != "high" {
 				t.Fatalf("catalog reassigned the role's recorded runtime: %+v", r.Layers)
 			}
@@ -322,7 +296,7 @@ func TestWorkerTierLayersSplitFastRequests(t *testing.T) {
 	a.Apply(host.HistoryItem{Data: sessionstore.HostRecord{Kind: sessionstore.HostContext, Context: &sessionstore.ContextRecord{
 		Usage: &llm.Usage{InputTokens: 20, OutputTokens: 1, Fast: new(true)},
 	}}})
-	r := (&Tree{nodes: []*treeNode{{acc: a, observed: true}}}).Snapshot(nil)
+	r := (&Tree{nodes: []*TreeNode{{acc: a, observed: true}}}).Snapshot(nil)
 	if len(r.Layers) != 3 {
 		t.Fatalf("Fast rows: %+v", r.Layers)
 	}
@@ -365,8 +339,8 @@ func TestWorkerTierCompactionVolumeAndLayerSources(t *testing.T) {
 	unknown := New("custom-child")
 	unknown.Created(at)
 	unknown.metrics.selection = choice
-	a.metrics.starts["collector"] = childStart{activity: llm.ActivityRecord{Layer: "collector", StartedAt: at}}
-	tree := &Tree{nodes: []*treeNode{{acc: a, observed: true}, {acc: collector, parent: "main", handle: "collector", template: "renamed-template", observed: true}, {acc: unknown, parent: "main", handle: "custom", template: "custom", observed: true}}}
+	a.metrics.starts["collector"] = childStart{layer: "collector", startedAt: at}
+	tree := &Tree{nodes: []*TreeNode{{acc: a, observed: true}, {acc: collector, parent: "main", handle: "collector", template: "renamed-template", observed: true}, {acc: unknown, parent: "main", handle: "custom", template: "custom", observed: true}}}
 	r := tree.Snapshot(nil)
 	if r.Sessions[0].Requests[0].Kind != "compaction" || r.Sessions[0].Requests[0].Usage.Input != 200 || r.Sessions[0].FirstResponse.Known {
 		t.Fatal("compaction hidden or mistaken for first response", r.Sessions[0])
@@ -399,7 +373,7 @@ func TestAnalyzeShowsActiveUsageReset(t *testing.T) {
 	a := New("main")
 	at := time.Unix(1000, 0)
 	until := at.Add(time.Hour)
-	tree := &Tree{nodes: []*treeNode{{acc: a, observed: true}}}
+	tree := &Tree{nodes: []*TreeNode{{acc: a, observed: true}}}
 	record := func(at, retryAt time.Time) {
 		a.Apply(host.HistoryItem{RecordedAt: at, Data: sessionstore.HostRecord{
 			Kind: sessionstore.HostActivity, Activity: &llm.ActivityRecord{Kind: "usage_limit_wait", StartedAt: at, RetryAt: retryAt},
@@ -434,7 +408,7 @@ func TestWorkerTierModelSwitchAndMixedRework(t *testing.T) {
 	a.Apply(host.HistoryItem{Data: sessionstore.ModelResponse{Response: llm.Response{Usage: llm.Usage{InputTokens: 10, OutputTokens: 20}}}})
 	a.Apply(host.HistoryItem{Data: sessionstore.HostRecord{Kind: sessionstore.HostRuntimeApplied, Selection: &sessionstore.RuntimeSelection{Provider: "other", Model: "changed", Effort: llm.ReasoningEffortLow}}})
 	a.Apply(host.HistoryItem{Data: sessionstore.ModelResponse{Response: llm.Response{Usage: llm.Usage{InputTokens: 30, OutputTokens: 40}}}})
-	r := (&Tree{nodes: []*treeNode{{acc: a, observed: true}}}).Snapshot(nil)
+	r := (&Tree{nodes: []*TreeNode{{acc: a, observed: true}}}).Snapshot(nil)
 	if len(r.Layers) != 2 || r.Layers[0].Requests+r.Layers[1].Requests != 2 {
 		t.Fatal("model switch reassigned earlier requests", r.Layers)
 	}
@@ -469,39 +443,44 @@ func TestWorkerTierPricesUnknownAndPeak(t *testing.T) {
 	}
 }
 
-func TestTreeRefreshResumesValidatedPrefix(t *testing.T) {
-	root := session.ID("root")
-	at := time.Unix(1700000000, 0)
-	items := []host.HistoryItem{
-		{Sequence: 1, RecordedAt: at, Data: session.Turn{ID: "turn"}},
-		{Sequence: 2, RecordedAt: at, Data: sessionstore.ModelResponse{TurnID: "turn", Response: llm.Response{Usage: llm.Usage{InputTokens: 10}}}},
+func TestTreeReaderResumesValidatedPrefixAfterBadTail(t *testing.T) {
+	const root session.ID = "root"
+	dir := t.TempDir()
+	store, err := localfile.New(dir)
+	checkTreeReaderFixture(t, err)
+	snapshot, err := store.Create(t.Context(), root)
+	checkTreeReaderFixture(t, err)
+	treeReaderResponse(t, store, root, "head", "", "openai-codex", "test", 10, 0)
+	reader := NewTreeReader(dir)
+	now := snapshot.Session.CreatedAt.Add(time.Hour)
+	check := func(wantInput int64, wantTurns int) {
+		t.Helper()
+		data, err := reader.Read(t.Context(), root, now, nil, nil)
+		checkTreeReaderFixture(t, err)
+		if r := data.Report; r.Usage.Input != wantInput || len(r.Turns) != wantTurns || r.Tree.Partial {
+			t.Fatal("incremental replay lost or duplicated history", r.Usage, r.Turns, r.Tree.Partial)
+		}
 	}
-	var offsets []sessionstore.Sequence
-	read := func(_ context.Context, id session.ID, after sessionstore.Sequence, _ int) (host.View, error) {
-		offsets = append(offsets, after)
-		end := min(int(after)+2, len(items))
-		return host.View{Session: sessionstore.Snapshot{Session: session.Session{ID: id, CreatedAt: at}},
-			History: host.HistoryPage{Items: items[int(after):end], NextAfter: sessionstore.Sequence(end), More: end < len(items)}}, nil
+	check(10, 1)
+	treeReaderResponse(t, store, root, "tail", "head", "openai-codex", "test", 20, 0)
+	path, err := store.ResolveSessionPath(root)
+	checkTreeReaderFixture(t, err)
+	valid, err := os.Stat(path)
+	checkTreeReaderFixture(t, err)
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0600)
+	checkTreeReaderFixture(t, err)
+	// The valid new records precede a fully written record with a hole.
+	const bad = `{"type":"item","data":{"Item":{"Sequence":6,"RecordedAt":"2026-01-01T00:00:00Z","Kind":"turn","Data":{"ID":"last","PreviousTurnID":"tail","Type":"regular"}}}}`
+	_, err = f.WriteString(bad + "\n")
+	checkTreeReaderFixture(t, err)
+	checkTreeReaderFixture(t, f.Close())
+	for range 2 {
+		if _, err := reader.Read(t.Context(), root, now, nil, nil); err == nil || !strings.Contains(err.Error(), "sequence 6, want 5") {
+			t.Fatalf("accepted a hole in the canonical prefix: %v", err)
+		}
 	}
-	tree, err := ReadTree(t.Context(), root, read)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A malformed suffix page must not absorb its first, otherwise valid item.
-	items = append(items, host.HistoryItem{Sequence: 3, RecordedAt: at, Data: sessionstore.ModelResponse{TurnID: "turn", Response: llm.Response{Usage: llm.Usage{InputTokens: 20}}}},
-		host.HistoryItem{Sequence: 5, RecordedAt: at, Data: sessionstore.ModelResponse{TurnID: "turn", Response: llm.Response{Usage: llm.Usage{InputTokens: 30}}}})
-	if err := tree.Refresh(t.Context(), root, read); err == nil {
-		t.Fatal("accepted a hole in the canonical prefix")
-	}
-	items[3].Sequence = 4
-	if err := tree.Refresh(t.Context(), root, read); err != nil {
-		t.Fatal(err)
-	}
-	if err := tree.Refresh(t.Context(), root, read); err != nil {
-		t.Fatal(err)
-	}
-	r := tree.Report(at.Add(time.Second), nil)
-	if !reflect.DeepEqual(offsets, []sessionstore.Sequence{0, 2, 2, 4}) || r.Usage.Input != 60 || r.Tree.Partial {
-		t.Fatal("incremental replay lost or duplicated history", offsets, r.Usage, r.Tree.Partial)
-	}
+	checkTreeReaderFixture(t, os.Truncate(path, valid.Size()))
+	treeReaderResponse(t, store, root, "last", "tail", "openai-codex", "test", 30, 0)
+	check(60, 3)
+	check(60, 3)
 }

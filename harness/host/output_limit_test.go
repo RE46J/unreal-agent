@@ -52,6 +52,13 @@ func testOutputLimitResponseHistory(t *testing.T, provider string) {
 	bodies := make(chan []byte, 4)
 	estimates := make(chan int64, 4)
 	httpClient := &http.Client{Transport: restoreRoundTripper(func(r *http.Request) (*http.Response, error) {
+		if provider == opencodego.ProviderID && r.Method == http.MethodGet && r.URL.String() == "https://opencode.ai/inference/go/v1/usage" {
+			// Subscription metering is not part of the Responses bodies below.
+			return &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody}, nil
+		}
+		if r.Method != http.MethodPost {
+			return nil, fmt.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
 		defer r.Body.Close()
 		body, err := io.ReadAll(r.Body)
 		if err != nil {

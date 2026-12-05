@@ -52,6 +52,22 @@ func (b *backgroundWork) add(e Entry) {
 	}
 }
 
+// addTools counts a response's own tool runs in the folded line.
+func (b *backgroundWork) addTools(e Entry, n int) {
+	if e.Sequence > 0 && e.Sequence <= b.skipThrough {
+		return
+	}
+	if b.turns == nil {
+		b.turns = make(map[session.TurnID]bool)
+		b.reports = make(map[session.ID]bool)
+	}
+	b.entries++
+	b.tools += n
+	if e.TurnID != "" {
+		b.turns[e.TurnID] = true
+	}
+}
+
 func (b backgroundWork) row(marks map[session.ID]string, width int, t Theme) line {
 	return b.rowWithMark(marks, width, t, false, 0)
 }

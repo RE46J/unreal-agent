@@ -23,7 +23,7 @@ func (m *Manager) RetainOperation(ctx context.Context, op operation.Operation) (
 		return false, nil
 	}
 	if resumableStart(op) && m.usage != nil {
-		if queued, err := m.usage.isQueued(ctx, p.ParentID, op.ID); err == nil && queued {
+		if queued, err := m.usage.isQueued(ctx, p.ParentID, op.ID, usageRestart); err == nil && queued {
 			return true, nil
 		}
 	}
@@ -181,14 +181,14 @@ func (m *Manager) retainQueuedWork(ctx context.Context, op operation.Operation) 
 	if err != nil || p.Action != "start" || !resumableStart(op) || m.usage == nil {
 		return false, nil
 	}
-	queued, _ := m.usage.isQueued(ctx, p.ParentID, op.ID)
+	queued, _ := m.usage.isQueued(ctx, p.ParentID, op.ID, usageRestart)
 	return queued || m.usage.hasQueuedDescendant(ctx, p.ChildID), nil
 }
 
 func (r *UsageReader) hasQueuedDescendant(ctx context.Context, id session.ID) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	entries, err := r.readTree(ctx, id, true)
+	entries, err := r.readTree(ctx, id, true, usageRestart)
 	if err != nil {
 		return false
 	}

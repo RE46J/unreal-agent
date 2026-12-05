@@ -6,10 +6,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
-	"github.com/unreallabsai/unreal-agent/harness/host"
-	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
-	"github.com/unreallabsai/unreal-agent/harness/permission"
-	"github.com/unreallabsai/unreal-agent/harness/subagent"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,6 +14,15 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
+	"github.com/unreallabsai/unreal-agent/harness/llm"
+	"github.com/unreallabsai/unreal-agent/harness/permission"
+	"github.com/unreallabsai/unreal-agent/harness/session"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
+	"github.com/unreallabsai/unreal-agent/harness/subagent"
 )
 
 func TestSocket(t *testing.T) {
@@ -120,5 +126,55 @@ func TestExtensionBoundaryAndMalformedReplies(t *testing.T) {
 	}
 	if _, err := remote.SteerChild(t.Context(), ControlRequest{ParentID: "other", InputID: "request"}); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("cross-parent control forwarded")
+	}
+}
+
+func TestSpendExtensionReturnsOnlySpendAndKeepsExplicitUsage(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	h := viewerOwner(t, dir)
+	parent, err := h.Create(ctx, host.Options{ID: "parent", Lifecycle: "interactive", Policy: permission.Unrestricted()})
+	must(t, err)
+	handler := NewExtensionHandler(h, dir)
+	var request extensionRequest
+	var fields map[string]jsontext.Value
+	remote := Remote{ParentID: parent.ID, Call: func(ctx context.Context, body jsontext.Value) (jsontext.Value, error) {
+		request = extensionRequest{}
+		must(t, json.Unmarshal(body, &request))
+		out := httptest.NewRecorder()
+		handler.ServeHTTP(out, httptest.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/v1/extension", bytes.NewReader(body)))
+		fields = nil
+		must(t, json.Unmarshal(out.Body.Bytes(), &fields))
+		return out.Body.Bytes(), nil
+	}}
+	spend, err := remote.Spend(ctx)
+	must(t, err)
+	if len(spend) != 0 || len(fields) != 1 || string(fields["Spend"]) != "[]" {
+		t.Fatalf("expected an empty Spend result, got %v in %s", spend, fields)
+	}
+	store, err := localfile.New(dir)
+	must(t, err)
+	must(t, store.AppendTurn(ctx, parent.ID, session.Turn{ID: "turn", Type: session.TurnRegular}))
+	must(t, store.AppendModelResponse(ctx, parent.ID, sessionstore.ModelResponse{TurnID: "turn", Response: llm.Response{
+		ID: "response", Provider: "opencode-go", Model: "m", Usage: llm.Usage{InputTokens: 100,
+			Charge: &llm.Charge{Currency: "USD", Charged: new(1.2)}},
+	}}))
+	spend, err = remote.Spend(ctx)
+	must(t, err)
+	if request.Action != "spend" || request.ParentID != parent.ID || request.Since != "" || len(fields) != 1 || fields["Spend"] == nil {
+		t.Fatalf("wrong Spend envelope: %+v → %s", request, fields)
+	}
+	if len(spend) != 1 || spend[0].Provider != "opencode-go" || spend[0].Today == nil || *spend[0].Today != 1.2 {
+		t.Fatalf("wrong Spend values: %+v", spend)
+	}
+	ledger, err := remote.UsageTree(ctx, 10*time.Minute)
+	must(t, err)
+	if request.Action != "usage" || request.Since != "10m0s" || len(fields) != 1 || fields["Usage"] == nil ||
+		len(ledger.Sessions) != 1 || ledger.All.Totals.Calls != 1 || ledger.Recent.Totals.Calls != 1 || len(ledger.Spend) != 1 {
+		t.Fatalf("explicit Usage lost its request or full ledger: %+v → %s", request, fields)
+	}
+	remote.ParentID = "missing"
+	if _, err := remote.Spend(ctx); !errors.Is(err, fs.ErrNotExist) || len(fields) != 1 || fields["Error"] == nil {
+		t.Fatalf("Spend did not check the Session owner: %v in %s", err, fields)
 	}
 }

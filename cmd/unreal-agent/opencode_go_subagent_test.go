@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/cmd/internal/agentrunner"
-	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/authflow"
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/host"
@@ -35,11 +34,14 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
+	"github.com/unreallabsai/unreal-agent/harness/viewer"
 	"github.com/unreallabsai/unreal-agent/internal/testclaude"
 )
 
-// openCodeGoServer is OpenCode Go on a loopback server: the public model list
-// and Responses, answered by fakeGPT.
+const openCodeGoChildrenKey = "opencode-go-key-sensitive"
+
+// openCodeGoServer serves the public model list and fakeGPT Responses on
+// loopback. Account usage is unmeasured in these routing tests.
 type openCodeGoServer struct {
 	t    *testing.T
 	gpt  *fakeGPT
@@ -54,7 +56,8 @@ type openCodeGoServer struct {
 }
 
 func (s *openCodeGoServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/inference/go/v1/models" {
+	switch r.Method + " " + r.URL.Path {
+	case "GET /inference/go/v1/models":
 		if r.Header.Get("Authorization") != "" {
 			s.t.Error("the model list request carried a key")
 		}
@@ -65,9 +68,15 @@ func (s *openCodeGoServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write(s.list)
 		return
-	}
-	if r.URL.Path != "/inference/go/openai/v1/responses" {
-		s.t.Error("request outside OpenCode Go's Responses", r.URL.Path)
+	case "GET /inference/go/v1/usage":
+		if r.Header.Get("Authorization") != "Bearer "+openCodeGoChildrenKey {
+			s.t.Error("the usage request did not carry the stored key")
+		}
+		http.NotFound(w, r)
+		return
+	case "POST /inference/go/openai/v1/responses":
+	default:
+		s.t.Error("unexpected OpenCode Go request", r.Method, r.URL.Path)
 		http.NotFound(w, r)
 		return
 	}
@@ -107,7 +116,7 @@ func (s *openCodeGoServer) check(t *testing.T) {
 		t.Fatal("OpenCode Go requests", len(s.models), s.sessions)
 	}
 	for i := range s.models {
-		if s.models[i] != "deepseek-v4.1-flash" || s.keys[i] != "Bearer opencode-go-key-sensitive" {
+		if s.models[i] != "deepseek-v4.1-flash" || s.keys[i] != "Bearer "+openCodeGoChildrenKey {
 			t.Fatal("request", i, s.models[i])
 		}
 	}
@@ -154,7 +163,7 @@ func startOpenCodeGoChildren(t *testing.T, codex, leadRuns bool, codexResponds .
 	calls, auth := fakeCodexSource(t, &cfg, codex, responders...)
 	h := &openCodeGoChildren{gptHost: &gptHost{binary: binary, gpt: gpt, claude: f, environment: testCLIEnvironment(t)}, server: server, codexCalls: calls, cfg: cfg, codexAuth: auth}
 	h.store = filepath.Join(privateCLIDirectory(t), "credentials")
-	storeKey(t, h.store, openCodeGoKey, "opencode-go-key-sensitive")
+	storeKey(t, h.store, openCodeGoKey, openCodeGoChildrenKey)
 	h.modelFile = filepath.Join(privateCLIDirectory(t), "subagent-model.json")
 	h.start(t)
 	return h
@@ -314,14 +323,12 @@ func TestSubagentRoleSelectionRoutingAndRestart(t *testing.T) {
 		}
 		h.waitReport(t, childHandle.FindStringSubmatch(started)[1], summary)
 	}
-	tree, err := analysis.ReadTree(t.Context(), "designer", func(ctx context.Context, id session.ID, after sessionstore.Sequence, limit int) (host.View, error) {
-		child, err := subagent.ReadChild(ctx, filepath.Join(h.directory, "sessions"), id, after, limit)
-		return child.View, err
-	})
+	remote := viewer.Remote{ParentID: "designer", Parent: h.client, Call: h.client.Extension, CallPages: h.client.ExtensionPages}
+	data, err := remoteAnalysisExport(remote)(t.Context(), time.Now(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	report := tree.Snapshot(nil)
+	report := data.Report.Tree
 	if report.Partial {
 		t.Fatal("partial analysis tree")
 	}
@@ -803,16 +810,7 @@ func TestOpenCodeGoSubagentSelectionAndRuntimeRouting(t *testing.T) {
 	handle := subagent.StartOperationID("designer", input)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
-	var completed operation.Operation
-	end, err := waitSubscribedView(ctx, h.client, "designer", func(v host.View) bool {
-		for _, op := range v.Operations {
-			if op.ID == handle && (op.Status == operation.StatusCompleted || op.Status == operation.StatusFailed || op.Status == operation.StatusCanceled) {
-				completed = op
-				return true
-			}
-		}
-		return false
-	})
+	end, completed, err := waitSubscribedOperation(ctx, h.client, "designer", handle, operation.StatusCompleted, operation.StatusFailed, operation.StatusCanceled)
 	if err != nil || completed.Status != operation.StatusCompleted || len(end.Permissions.Pending) != 0 {
 		t.Fatal("selected lead did not complete without a human request", err, completed.Status)
 	}

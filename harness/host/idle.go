@@ -15,7 +15,25 @@ func (s *Session) recordConversation(ctx context.Context, record llm.Conversatio
 }
 
 func (s *Session) recordActivity(ctx context.Context, record llm.ActivityRecord) error {
-	return (&serializedStore{Session: s}).AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running && s.stoppedSize != 0 {
+		writer, err := s.store.AcquireWriter(s.ID)
+		if err != nil {
+			return err
+		}
+		defer writer.Close()
+		if err = s.verifyStoppedWrite(ctx); err != nil {
+			return err
+		}
+		unload, err := s.loadStopped(ctx)
+		if err != nil {
+			return err
+		}
+		defer unload()
+		defer s.finishStoppedWrite(ctx)
+	}
+	return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{
 		Version: 1, Kind: sessionstore.HostActivity, Activity: &record,
 	})
 }

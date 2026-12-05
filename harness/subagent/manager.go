@@ -412,14 +412,7 @@ func endedText(id operation.ID, status operation.Status, finish *sessionstore.Fi
 	return text
 }
 func (m *Manager) ownedChild(id operation.ID) (Plan, error) {
-	view, err := m.config.Owner.Inspect(0, 1)
-	if err != nil {
-		return Plan{}, err
-	}
-	for _, op := range view.Operations {
-		if op.ID != id {
-			continue
-		}
+	if op, ok := m.config.Owner.Operation(id); ok {
 		p, err := DecodePlan(op)
 		if err != nil || p.Action != "start" || p.ParentID != m.config.Owner.ID {
 			return Plan{}, fmt.Errorf("child ownership mismatch")
@@ -455,14 +448,8 @@ func (m *Manager) connection(ctx context.Context, id operation.ID) (*processChan
 	if _, err := m.ownedChild(id); err != nil {
 		return nil, err
 	}
-	view, err := m.config.Owner.Inspect(0, 1)
-	if err != nil {
-		return nil, err
-	}
-	for _, op := range view.Operations {
-		if op.ID == id && terminalStatus(op.Status) {
-			return nil, childEnded{id, op.Status}
-		}
+	if op, ok := m.config.Owner.Operation(id); ok && terminalStatus(op.Status) {
+		return nil, childEnded{id, op.Status}
 	}
 	for {
 		m.mu.Lock()

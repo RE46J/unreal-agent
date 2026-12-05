@@ -4,13 +4,14 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"strings"
+
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
-	"strings"
 )
 
 type sessionContextKey struct{}
@@ -22,28 +23,25 @@ func (s *Session) commitUnreportedFinish(ctx context.Context, turn session.TurnI
 	if s.finish != nil || turn == "" || s.awaitingParentReply() {
 		return nil
 	}
-	for i := len(s.items) - 1; i >= 0; i-- {
-		r, ok := s.items[i].Data.(sessionstore.ModelResponse)
-		if !ok || r.TurnID != turn {
-			continue
-		}
-		if reportFromReply {
-			if result, ok := childReplyReport(r.Response); ok {
-				f := sessionstore.FinishRecord{Version: 1, ModelTurnID: turn, Result: result}
-				return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "finish", Finish: &f})
-			}
-		}
-		reason := "child ended its turn without Finish"
-		if r.Response.Stop != "" {
-			reason += " (stop=" + string(r.Response.Stop) + ")"
-		}
-		if r.Response.Failure != nil {
-			reason += ": " + r.Response.Failure.Code
-		}
-		f := sessionstore.FinishRecord{Version: 1, ModelTurnID: turn, Result: sessionstore.FinishResult{Status: "failed", Summary: reason, Blockers: []string{reason}}}
-		return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "finish", Finish: &f})
+	r, ok, err := s.childResponse(ctx, turn)
+	if err != nil || !ok {
+		return err // No canonical response yet, including an explicit user interrupt.
 	}
-	return nil // No canonical response yet, including an explicit user interrupt.
+	if reportFromReply {
+		if result, ok := childReplyReport(r.Response); ok {
+			f := sessionstore.FinishRecord{Version: 1, ModelTurnID: turn, Result: result}
+			return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "finish", Finish: &f})
+		}
+	}
+	reason := "child ended its turn without Finish"
+	if r.Response.Stop != "" {
+		reason += " (stop=" + string(r.Response.Stop) + ")"
+	}
+	if r.Response.Failure != nil {
+		reason += ": " + r.Response.Failure.Code
+	}
+	f := sessionstore.FinishRecord{Version: 1, ModelTurnID: turn, Result: sessionstore.FinishResult{Status: "failed", Summary: reason, Blockers: []string{reason}}}
+	return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "finish", Finish: &f})
 }
 
 func childReplyReport(response llm.Response) (sessionstore.FinishResult, bool) {
@@ -71,62 +69,103 @@ func childReplyReport(response llm.Response) (sessionstore.FinishResult, bool) {
 	return result, true
 }
 
-// Only SendParent's decision/question kind establishes a reply wait. Progress
-// does not. Compare the first durable request with incoming parent messages;
-// an answer can arrive before the sending Operation's terminal checkpoint.
-// Caller holds s.mu; no text is interpreted as a scheduling instruction.
+// Only the first durable SendParent intent and the latest qualifying
+// completion matter. A parent reply can predate the terminal checkpoint.
+type parentReplyProjection struct {
+	firstRemote map[operation.ID]sessionstore.Sequence
+	waiting     map[operation.ID]sessionstore.Sequence
+	external    sessionstore.Sequence
+	messages    map[string]sessionstore.Sequence
+}
+
+func (p *parentReplyProjection) observeItem(item sessionstore.Item) {
+	request := func(op operation.Operation) {
+		if op.Type != operation.TypeRemoteJob || p.firstRemote[op.ID] != 0 {
+			return
+		}
+		if p.firstRemote == nil {
+			p.firstRemote = make(map[operation.ID]sessionstore.Sequence)
+		}
+		p.firstRemote[op.ID] = item.Sequence
+	}
+	switch value := item.Data.(type) {
+	case inbox.Input:
+		if value.Kind == inbox.InputExternal {
+			p.external = item.Sequence
+		}
+		if peer, err := value.DecodePeerMessage(); err == nil && peer.Kind == "message" {
+			if p.messages == nil {
+				p.messages = make(map[string]sessionstore.Sequence)
+			}
+			p.messages[peer.Sender] = item.Sequence
+		}
+		if op, err := sessionstore.DecodeOperationIntent(value); err == nil {
+			request(op)
+		}
+	case sessionstore.ToolCallStatus:
+		for _, op := range value.Operations {
+			request(op)
+		}
+	case sessionstore.Fork:
+		// A fork has no inherited owned Operations, but preserves its
+		// historical inputs (including the order of any reused request ID).
+		clear(p.waiting)
+	}
+}
+
+func (p *parentReplyProjection) observeOperation(op operation.Operation) {
+	first := p.firstRemote[op.ID]
+	if first == 0 {
+		return
+	}
+	delete(p.waiting, op.ID)
+	if op.Status != operation.StatusCompleted {
+		return
+	}
+	state, err := operation.DecodeRemoteJobState(op)
+	var plan struct {
+		Action   string
+		Progress bool
+	}
+	if err != nil || state.Plan.Type != "subagent" || json.Unmarshal(state.Plan.Data, &plan) != nil || plan.Action != "parent" || plan.Progress {
+		return
+	}
+	var receipt struct {
+		Answer string `json:"answer"`
+	}
+	if json.Unmarshal(state.Handle, &receipt) == nil && receipt.Answer != "" {
+		return
+	}
+	if p.waiting == nil {
+		p.waiting = make(map[operation.ID]sessionstore.Sequence)
+	}
+	p.waiting[op.ID] = first
+}
+
 func (s *Session) awaitingParentReply() bool {
 	var lineage struct{ ParentID string }
 	_ = json.Unmarshal(s.historyState.Configuration, &lineage)
-	seen := map[operation.ID]bool{}
-	waiting := false
-	request := func(op operation.Operation) {
-		if seen[op.ID] || op.Type != operation.TypeRemoteJob {
-			return
-		}
-		seen[op.ID] = true
-		latest, ok := s.operations[op.ID]
-		if !ok || latest.Status != operation.StatusCompleted {
-			return
-		}
-		state, err := operation.DecodeRemoteJobState(latest)
-		var plan struct {
-			Action   string
-			Progress bool
-		}
-		if err == nil && state.Plan.Type == "subagent" && json.Unmarshal(state.Plan.Data, &plan) == nil && plan.Action == "parent" && !plan.Progress {
-			var receipt struct {
-				Answer string `json:"answer"`
-			}
-			if json.Unmarshal(state.Handle, &receipt) == nil && receipt.Answer != "" {
-				return // The SendParent receipt already answered this question.
-			}
-			waiting = true
+	last := max(s.parentReply.external, s.parentReply.messages[lineage.ParentID])
+	for _, request := range s.parentReply.waiting {
+		if request > last {
+			return true
 		}
 	}
-	for _, item := range s.items {
-		switch d := item.Data.(type) {
-		case inbox.Input:
-			if d.Kind == inbox.InputPeer {
-				if peer, err := d.DecodePeerMessage(); err == nil && peer.Kind == "message" && peer.Sender == lineage.ParentID {
-					waiting = false
-				}
-			}
-			if d.Kind == inbox.InputExternal {
-				waiting = false
-			}
-			if d.Kind == inbox.InputControl {
-				if op, err := sessionstore.DecodeOperationIntent(d); err == nil {
-					request(op)
-				}
-			}
-		case sessionstore.ToolCallStatus:
-			for _, op := range d.Operations {
-				request(op)
-			}
-		}
+	return false
+}
+
+func (s *Session) childResponse(ctx context.Context, turn session.TurnID) (sessionstore.ModelResponse, bool, error) {
+	seq := s.responsePositions[turn]
+	if seq == 0 {
+		return sessionstore.ModelResponse{}, false, nil
 	}
-	return waiting
+	history := sessionHistory{Session: s}
+	defer history.close()
+	item, err := history.itemAt(ctx, seq)
+	if err != nil {
+		return sessionstore.ModelResponse{}, false, err
+	}
+	return item.Data.(sessionstore.ModelResponse), true, nil
 }
 
 func (s *Session) commitTextFinish(ctx context.Context, turn session.TurnID) error {
@@ -138,43 +177,41 @@ func (s *Session) commitTextFinish(ctx context.Context, turn session.TurnID) err
 	if s.finish != nil {
 		return nil
 	}
-	for _, op := range s.operations {
-		if !terminal(op.Status) {
-			return fmt.Errorf("text completion requires no unfinished operations")
+	if len(s.operations) != 0 {
+		return fmt.Errorf("text completion requires no unfinished operations")
+	}
+	r, ok, err := s.childResponse(ctx, turn)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return fmt.Errorf("text child response is not canonical")
+	}
+	if r.Response.Failure != nil {
+		return fmt.Errorf("text child response failed")
+	}
+	var text []string
+	for _, out := range r.Response.Output {
+		if call, ok := out.Data.(llm.ToolCall); ok && !call.Incomplete {
+			return fmt.Errorf("text child tools unsupported")
+		}
+		if m, ok := out.Data.(llm.Message); ok && m.Role == llm.RoleAssistant {
+			text = append(text, m.Text)
 		}
 	}
-	for i := len(s.items) - 1; i >= 0; i-- {
-		r, ok := s.items[i].Data.(sessionstore.ModelResponse)
-		if !ok || r.TurnID != turn {
-			continue
-		}
-		if r.Response.Failure != nil {
-			return fmt.Errorf("text child response failed")
-		}
-		var text []string
-		for _, out := range r.Response.Output {
-			if call, ok := out.Data.(llm.ToolCall); ok && !call.Incomplete {
-				return fmt.Errorf("text child tools unsupported")
-			}
-			if m, ok := out.Data.(llm.Message); ok && m.Role == llm.RoleAssistant {
-				text = append(text, m.Text)
-			}
-		}
-		summary := strings.TrimSpace(strings.Join(text, "\n"))
-		if summary == "" {
-			summary = "Text-only child completed without text output"
-		}
-		result := sessionstore.FinishResult{Status: "completed", Summary: summary}
-		switch r.Response.Stop {
-		case llm.StopRefused:
-			result.Status, result.Blockers = "failed", []string{"model response refused"}
-		case llm.StopMaxOutputTokens:
-			result.Status, result.Blockers = "failed", []string{"model response reached its output limit"}
-		}
-		f := sessionstore.FinishRecord{Version: 1, ModelTurnID: turn, Result: result}
-		return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "finish", Finish: &f})
+	summary := strings.TrimSpace(strings.Join(text, "\n"))
+	if summary == "" {
+		summary = "Text-only child completed without text output"
 	}
-	return fmt.Errorf("text child response is not canonical")
+	result := sessionstore.FinishResult{Status: "completed", Summary: summary}
+	switch r.Response.Stop {
+	case llm.StopRefused:
+		result.Status, result.Blockers = "failed", []string{"model response refused"}
+	case llm.StopMaxOutputTokens:
+		result.Status, result.Blockers = "failed", []string{"model response reached its output limit"}
+	}
+	f := sessionstore.FinishRecord{Version: 1, ModelTurnID: turn, Result: result}
+	return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "finish", Finish: &f})
 }
 
 // SessionFromContext is available to the Host runtime factory and its handlers.
@@ -203,6 +240,11 @@ func (s *Session) WithCapabilityPolicy(ctx context.Context) context.Context {
 func (s *Session) Finish() *sessionstore.FinishRecord {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
+		return nil
+	}
+	defer unload()
 	if s.finish == nil {
 		return nil
 	}
@@ -215,7 +257,12 @@ func (s *Session) Finish() *sessionstore.FinishRecord {
 func (s *Session) HasCommittedInput(id inbox.ID) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.submissions[id] != nil && s.submissions[id].committed
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
+		return false
+	}
+	defer unload()
+	return s.submissions[id].sequence != 0
 }
 
 // HasChildReport checks canonical parent delivery, including legacy batches
@@ -223,6 +270,11 @@ func (s *Session) HasCommittedInput(id inbox.ID) bool {
 func (s *Session) HasChildReport(id operation.ID) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
+		return false
+	}
+	defer unload()
 	return s.childReports.Has(id)
 }
 
@@ -247,13 +299,11 @@ func (s *Session) CommitFinish(ctx context.Context, id operation.ID, result sess
 		return ErrConflict
 	}
 	op, ok := s.operations[id]
-	if !ok || op.ToolName != "Finish" || terminal(op.Status) {
+	if !ok || op.ToolName != "Finish" {
 		return fmt.Errorf("Finish operation is not active")
 	}
-	for other, value := range s.operations {
-		if other != id && !terminal(value.Status) {
-			return fmt.Errorf("Finish requires no unfinished operations")
-		}
+	if len(s.operations) != 1 {
+		return fmt.Errorf("Finish requires no unfinished operations")
 	}
 	return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "finish", Finish: &r})
 }
@@ -310,11 +360,25 @@ func (s *Session) SubmitOperation(ctx context.Context, generation string, inputI
 func (s *Session) OperationIntent(id inbox.ID) (inbox.OperationIntent, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	p := s.submissions[id]
-	if p == nil {
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
 		return inbox.OperationIntent{}, false
 	}
-	r, e := p.input.DecodeControlMessage()
+	defer unload()
+	entry, ok := s.submissions[id]
+	if !ok {
+		return inbox.OperationIntent{}, false
+	}
+	var input inbox.Input
+	if entry.sequence != 0 {
+		input, err = s.committedInput(context.Background(), entry.sequence)
+		if err != nil {
+			return inbox.OperationIntent{}, false
+		}
+	} else {
+		input = entry.pending.input
+	}
+	r, e := input.DecodeControlMessage()
 	if e != nil || r.Mode != inbox.DispatchOperation {
 		return inbox.OperationIntent{}, false
 	}

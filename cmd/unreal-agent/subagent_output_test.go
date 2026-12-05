@@ -13,40 +13,63 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 )
 
 func TestSubagentListAndShowFlags(t *testing.T) {
-	var view host.View
+	var ops []operation.Operation
 	for _, status := range []operation.Status{operation.StatusReady, operation.StatusAwaiting, operation.StatusCompleted, operation.StatusFailed, operation.StatusCanceled} {
 		spec, err := subagent.NewSpec(subagent.Plan{Version: 1, Action: "start", ParentID: "parent", Template: "worker", Text: "original task", Configuration: &subagent.Template{Workspace: t.TempDir(), Runtime: []byte(`{}`)}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		view.Operations = append(view.Operations, operation.Operation{ID: operation.ID("handle-" + string(status)), ToolName: "SubagentStart", Type: spec.Type, Version: spec.Version, State: spec.State, MaxOutputLength: spec.MaxOutputLength, Status: status})
+		ops = append(ops, operation.Operation{ID: operation.ID("handle-" + string(status)), ToolName: "SubagentStart", Type: spec.Type, Version: spec.Version, State: spec.State, MaxOutputLength: spec.MaxOutputLength, Status: status})
 	}
 	socket := filepath.Join(t.TempDir(), "host.sock")
 	listener, err := net.Listen("unix", socket)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var current atomic.Pointer[host.View]
-	current.Store(&view)
+	var current atomic.Pointer[[]operation.Operation]
+	current.Store(&ops)
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v1/extension" {
-			w.Write([]byte(`{"Error":"unsupported_action"}`))
-			return
-		}
-		if r.URL.Path != "/v1/inspect" {
+		switch r.URL.Path {
+		case "/v1/extension":
+			var req struct{ Action string }
+			if err := json.UnmarshalRead(r.Body, &req); err != nil {
+				t.Error(err)
+				return
+			}
+			if req.Action != "child.list" {
+				w.Write([]byte(`{"Error":"unsupported_action"}`)) // optional usage
+				return
+			}
+			var children []childState
+			for _, op := range *current.Load() {
+				child, _ := decodeChildState("parent", op)
+				children = append(children, child)
+			}
+			data, _ := json.Marshal(modelReply{Children: children})
+			w.Write(data)
+		case "/v1/operation":
+			var req struct{ OperationID operation.ID }
+			if err := json.UnmarshalRead(r.Body, &req); err != nil || req.OperationID != "handle-completed" {
+				t.Errorf("unexpected Operation request: %+v (%v)", req, err)
+				return
+			}
+			for _, op := range *current.Load() {
+				if op.ID == req.OperationID {
+					data, _ := json.Marshal(struct{ Operation operation.Operation }{op})
+					w.Write(append(data, '\n'))
+					return
+				}
+			}
+		default:
 			t.Errorf("unexpected request: %s", r.URL.Path)
 			http.Error(w, "unexpected request", 500)
-			return
 		}
-		data, _ := json.Marshal(map[string]any{"View": current.Load()})
-		w.Write(append(data, '\n'))
 	})}
 	go server.Serve(listener)
 	t.Cleanup(func() { server.Close() })
@@ -81,12 +104,13 @@ func TestSubagentListAndShowFlags(t *testing.T) {
 			}
 		})
 	}
-	current.Store(&host.View{Operations: view.Operations[2:]})
+	ended := ops[2:]
+	current.Store(&ended)
 	var out bytes.Buffer
 	if err := runSubagentCLI(t.Context(), []string{"list"}, nil, &out); err != nil || out.String() != "ended: 1 completed, 1 failed, 1 canceled (subagent list --all)\n" {
 		t.Fatalf("ended-only list = %q, %v", out.String(), err)
 	}
-	current.Store(&host.View{})
+	current.Store(new([]operation.Operation))
 	for _, args := range [][]string{{"list"}, {"list", "--all"}} {
 		out.Reset()
 		if err := runSubagentCLI(t.Context(), args, nil, &out); err != nil || out.String() != "No children in this Session.\n" {
@@ -96,7 +120,7 @@ func TestSubagentListAndShowFlags(t *testing.T) {
 }
 
 func TestSubagentReportRetainsResultsAndApprovals(t *testing.T) {
-	child := childState{handle: "handle", task: "original task", approvals: []subagent.Approval{{ID: "request", Tool: "Bash", Scope: "command"}}, finish: &sessionstore.FinishRecord{Result: sessionstore.FinishResult{Status: "completed", Summary: "result details", ChangedFiles: []string{"file.go"}, Tests: []string{"focused: PASS"}, Blockers: []string{"parent decision"}}}}
+	child := childState{Handle: "handle", Task: "original task", Approvals: []subagent.Approval{{ID: "request", Tool: "Bash", Scope: "command"}}, Finish: &sessionstore.FinishRecord{Result: sessionstore.FinishResult{Status: "completed", Summary: "result details", ChangedFiles: []string{"file.go"}, Tests: []string{"focused: PASS"}, Blockers: []string{"parent decision"}}}}
 	var out bytes.Buffer
 	child.report(&out, "unreal-agent", false)
 	for _, want := range []string{"approval needed: request request: Bash command", "result: completed", "summary: result details", "changed files:\n  - file.go", "tests:\n  - focused: PASS", "blockers:\n  - parent decision"} {

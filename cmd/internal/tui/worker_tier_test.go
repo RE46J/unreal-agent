@@ -57,14 +57,14 @@ func TestWorkerTierTUIReadsArchivedGrandchildrenWithoutResuming(t *testing.T) {
 	if err := m.apply(v); err != nil {
 		t.Fatal(err)
 	}
-	handler := viewer.NewExtensionHandler(h, dir)
-	remote := viewer.Remote{ParentID: "main", Parent: r, Call: func(ctx context.Context, raw jsontext.Value) (jsontext.Value, error) {
+	handler := analysisTestExtension(h, dir)
+	remote := viewer.Remote{ParentID: "main", CallPages: func(ctx context.Context, raw jsontext.Value, consume func(jsontext.Value) error) error {
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/v1/extension", bytes.NewReader(raw))
 		out := httptest.NewRecorder()
 		handler.ServeHTTP(out, req)
-		return jsontext.Value(out.Body.Bytes()), nil
+		return consume(jsontext.Value(out.Body.Bytes()))
 	}}
-	report, err := m.readAnalysisTree(t.Context(), remote.InspectTree, time.Now(), nil, nil)
+	report, err := m.freezeAnalysisLive().readExport(t.Context(), analysisTestRemote(remote.ReadAnalysisExport), time.Now(), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

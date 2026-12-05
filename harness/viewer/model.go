@@ -3,13 +3,6 @@ package viewer
 import (
 	"encoding/json/v2"
 	"fmt"
-	"github.com/rivo/uniseg"
-	"github.com/unreallabsai/unreal-agent/harness/host"
-	"github.com/unreallabsai/unreal-agent/harness/inbox"
-	"github.com/unreallabsai/unreal-agent/harness/llm"
-	"github.com/unreallabsai/unreal-agent/harness/operation"
-	"github.com/unreallabsai/unreal-agent/harness/session"
-	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"math"
 	"reflect"
 	"slices"
@@ -18,6 +11,14 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/rivo/uniseg"
+	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/inbox"
+	"github.com/unreallabsai/unreal-agent/harness/llm"
+	"github.com/unreallabsai/unreal-agent/harness/operation"
+	"github.com/unreallabsai/unreal-agent/harness/session"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 )
 
 type responseKey struct {
@@ -34,44 +35,49 @@ type decodedChild struct {
 }
 
 type projection struct {
-	children          map[operation.ID]decodedChild
-	view              host.View
-	cursor            sessionstore.Sequence
-	recent            []host.HistoryItem
-	recentNext        int
-	activityTimes     [256]time.Time
-	activityNext      int
-	activityCount     int
-	lastActivityAt    time.Time
-	operations        map[operation.ID]operation.Operation
-	times             map[operation.ID]timing
-	callTargets       map[string]string
-	callOrder         []string
-	targets           map[operation.ID]string
-	opSequences       map[operation.ID]sessionstore.Sequence
-	responses         map[responseKey]bool
-	usage             Usage
-	lastUsage         Usage
-	outputTPS         float64
-	outputTPSKnown    bool
-	finish            *Finish
-	end               *sessionstore.EndRecord
-	activity          string
-	usageWaitUntil    time.Time
-	liveUsageRetryAt  time.Time
-	runtime           Liveness
-	resync            bool
-	more              bool
-	problem           string
-	managedPolicyMode string
-	selection         *sessionstore.RuntimeSelection
-	observedModel     string
+	compact              *childDisplay
+	children             map[operation.ID]decodedChild
+	view                 host.View
+	cursor               sessionstore.Sequence
+	recent               []host.HistoryItem
+	recentNext           int
+	activityTimes        [256]time.Time
+	activityNext         int
+	activityCount        int
+	lastActivityAt       time.Time
+	operations           map[operation.ID]operation.Operation
+	unfinished           map[operation.ID]struct{}
+	operationRawCapacity int64
+	times                map[operation.ID]timing
+	callTargets          map[string]string
+	callOrder            []string
+	targets              map[operation.ID]string
+	opSequences          map[operation.ID]sessionstore.Sequence
+	responses            map[responseKey]bool
+	usage                Usage
+	lastUsage            Usage
+	outputTPS            float64
+	outputTPSKnown       bool
+	finish               *Finish
+	end                  *sessionstore.EndRecord
+	activity             string
+	activityIsModel      bool
+	usageWaitUntil       time.Time
+	liveUsageRetryAt     time.Time
+	runtime              Liveness
+	resync               bool
+	more                 bool
+	problem              string
+	managedPolicyMode    string
+	selection            *sessionstore.RuntimeSelection
+	observedModel        string
 }
 type Model struct {
 	version  uint64
 	mu       sync.Mutex
 	options  Options
 	sessions map[session.ID]*projection
+	memory   projectionMemory
 	selected session.ID
 }
 
@@ -118,7 +124,9 @@ func (m *Model) Replace(id session.ID, view host.View) error {
 	}
 	p := &projection{operations: map[operation.ID]operation.Operation{}, times: map[operation.ID]timing{}, responses: map[responseKey]bool{}, runtime: RuntimeUnknown,
 		callTargets: map[string]string{}, targets: map[operation.ID]string{}, opSequences: map[operation.ID]sessionstore.Sequence{}}
+	before := measureProjection(m.sessions[id])
 	m.sessions[id] = p
+	defer func() { m.memory.replace(before, measureProjection(p)) }()
 	if m.selected == "" {
 		m.selected = id
 	}
@@ -130,21 +138,71 @@ func (m *Model) Replace(id session.ID, view host.View) error {
 			return err
 		}
 	}
+	m.mergeOperations(p, v.Operations, nil)
 	p.more = v.History.More
 	return nil
 }
 
 // Child plans are decoded when their Operation changes, never when a UI asks
 // for rows or advances its clock.
-func (m *Model) setOperation(p *projection, op operation.Operation) {
-	p.operations[op.ID] = op
-	if m.options.DecodeChild != nil {
-		if p.children == nil {
-			p.children = make(map[operation.ID]decodedChild)
-		}
-		child, ok, err := m.options.DecodeChild(p.view.Session.Session.ID, op)
-		p.children[op.ID] = decodedChild{child, ok, err}
+func (m *Model) setOperation(p *projection, op operation.Operation) bool {
+	old, exists := p.operations[op.ID]
+	if exists && (reflect.DeepEqual(old, op) || terminal(old.Status) && !terminal(op.Status)) {
+		// An ID lookup can see the terminal checkpoint before an older
+		// queued event or page arrives. An Operation does not go live again
+		// within this projection epoch.
+		return false
 	}
+	var childChanged bool
+	if m.options.DecodeChild != nil {
+		child, ok, err := m.options.DecodeChild(p.view.Session.Session.ID, op)
+		if child.Selection != nil {
+			selection := *child.Selection
+			selection.Binding = ""
+			child.Selection = &selection
+		}
+		decoded := decodedChild{child, ok, err}
+		childChanged = !reflect.DeepEqual(p.children[op.ID], decoded)
+		if ok || err != nil {
+			if p.children == nil {
+				p.children = make(map[operation.ID]decodedChild)
+			}
+			p.children[op.ID] = decoded
+		} else {
+			delete(p.children, op.ID)
+		}
+	}
+	if terminal(op.Status) {
+		// Only metadata and the decoded lineage are used by viewer rows.
+		// Terminal states from replayed pages must not accumulate here.
+		delete(p.unfinished, op.ID)
+		op = operation.Operation{ID: op.ID, Type: op.Type, ToolName: op.ToolName, Status: op.Status}
+	} else {
+		if p.unfinished == nil {
+			p.unfinished = make(map[operation.ID]struct{})
+		}
+		p.unfinished[op.ID] = struct{}{}
+	}
+	p.operationRawCapacity += operationRawCapacity(op) - operationRawCapacity(old)
+	p.operations[op.ID] = op
+	return childChanged || !exists || !reflect.DeepEqual(old, op)
+}
+
+func (m *Model) mergeOperations(p *projection, ops []operation.Operation, removed []operation.ID) bool {
+	changed := false
+	for _, id := range removed {
+		if op, ok := p.operations[id]; ok {
+			p.operationRawCapacity -= operationRawCapacity(op)
+			delete(p.operations, id)
+			delete(p.unfinished, id)
+			delete(p.children, id)
+			changed = true
+		}
+	}
+	for _, op := range ops {
+		changed = m.setOperation(p, op) || changed
+	}
+	return changed
 }
 
 func (m *Model) snapshot(p *projection, v host.View) {
@@ -156,19 +214,6 @@ func (m *Model) snapshot(p *projection, v host.View) {
 	p.view.ProjectInstructions = v.ProjectInstructions
 	p.view.ModelPhase = v.ModelPhase
 	p.liveUsageRetryAt = v.Progress.UsageRetryAt()
-	previous, children := p.operations, p.children
-	p.operations = make(map[operation.ID]operation.Operation, len(v.Operations))
-	p.children = make(map[operation.ID]decodedChild)
-	for _, op := range v.Operations {
-		if old, ok := previous[op.ID]; ok && reflect.DeepEqual(old, op) {
-			p.operations[op.ID] = op
-			if child, ok := children[op.ID]; ok {
-				p.children[op.ID] = child
-			}
-		} else {
-			m.setOperation(p, op)
-		}
-	}
 	p.runtime = RuntimeUnknown
 	if v.Generation != "" {
 		p.runtime = RuntimeStopped
@@ -178,6 +223,10 @@ func (m *Model) snapshot(p *projection, v host.View) {
 	}
 }
 func (m *Model) AppendPage(id session.ID, after sessionstore.Sequence, view host.View) error {
+	return m.appendPage(id, after, view, nil)
+}
+
+func (m *Model) appendPage(id session.ID, after sessionstore.Sequence, view host.View, removed []operation.ID) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	changed := true
@@ -203,23 +252,17 @@ func (m *Model) AppendPage(id session.ID, after sessionstore.Sequence, view host
 	if view.Revision < p.view.Revision {
 		return ErrStale
 	}
-	if (!view.Running || p.runtime != RuntimeUnknown) && len(view.History.Items) == 0 && !view.History.More && !p.more && view.Revision == p.view.Revision && reflect.DeepEqual(view.Session, p.view.Session) && view.Running == p.view.Running && view.Failure == p.view.Failure && view.ModelPhase == p.view.ModelPhase && view.Progress.UsageRetryAt().Equal(p.liveUsageRetryAt) && reflect.DeepEqual(view.ProjectInstructions, p.view.ProjectInstructions) && len(view.Operations) == len(p.operations) {
-		same := true
-		for _, op := range view.Operations {
-			if old, ok := p.operations[op.ID]; !ok || !reflect.DeepEqual(old, op) {
-				same = false
-				break
-			}
-		}
-		if same {
-			changed = false
-			return nil
-		}
+	unchanged := (!view.Running || p.runtime != RuntimeUnknown) && len(view.History.Items) == 0 && !view.History.More && !p.more && view.Revision == p.view.Revision && reflect.DeepEqual(view.Session, p.view.Session) && view.Running == p.view.Running && view.Failure == p.view.Failure && view.ModelPhase == p.view.ModelPhase && view.Progress.UsageRetryAt().Equal(p.liveUsageRetryAt) && reflect.DeepEqual(view.ProjectInstructions, p.view.ProjectInstructions)
+	if unchanged && len(view.Operations) == 0 && len(removed) == 0 {
+		changed = false
+		return nil
 	}
 	v, err := copyValue(view)
 	if err != nil {
 		return err
 	}
+	before := measureProjection(p)
+	defer func() { m.memory.replace(before, measureProjection(p)) }()
 	m.snapshot(p, v)
 	for _, item := range v.History.Items {
 		if err = m.item(p, item); err != nil {
@@ -228,6 +271,7 @@ func (m *Model) AppendPage(id session.ID, after sessionstore.Sequence, view host
 			return err
 		}
 	}
+	changed = m.mergeOperations(p, v.Operations, removed) || !unchanged
 	p.more = v.History.More
 	return nil
 }
@@ -266,6 +310,8 @@ func (m *Model) Apply(id session.ID, event host.Event) error {
 	if err != nil {
 		return err
 	}
+	before := measureProjection(p)
+	defer func() { m.memory.replace(before, measureProjection(p)) }()
 	switch e.Kind {
 	case "item":
 		if e.Item == nil || e.Item.Sequence != p.cursor+1 {
@@ -287,9 +333,6 @@ func (m *Model) Apply(id session.ID, event host.Event) error {
 			if op, err := sessionstore.DecodeOperationIntent(data); err == nil {
 				m.setOperation(p, op)
 			}
-		case sessionstore.Fork:
-			clear(p.operations)
-			clear(p.children)
 		}
 	case "operation":
 		if e.Operation == nil || e.Operation.ID == "" {
@@ -330,6 +373,10 @@ func (m *Model) Invalidate(id session.ID) {
 	}
 }
 func (m *Model) item(p *projection, item host.HistoryItem) error {
+	return m.observeItem(p, item, true)
+}
+
+func (m *Model) observeItem(p *projection, item host.HistoryItem, keepRecent bool) error {
 	if item.Sequence != p.cursor+1 {
 		return ErrInvalidPage
 	}
@@ -353,11 +400,13 @@ func (m *Model) item(p *projection, item host.HistoryItem) error {
 	if item.RecordedAt.After(p.lastActivityAt) {
 		p.lastActivityAt = item.RecordedAt
 	}
-	if len(p.recent) < m.options.RecentLimit {
-		p.recent = append(p.recent, item)
-	} else {
-		p.recent[p.recentNext] = item
-		p.recentNext = (p.recentNext + 1) % len(p.recent)
+	if keepRecent {
+		if len(p.recent) < m.options.RecentLimit {
+			p.recent = append(p.recent, item)
+		} else {
+			p.recent[p.recentNext] = item
+			p.recentNext = (p.recentNext + 1) % len(p.recent)
+		}
 	}
 	switch data := item.Data.(type) {
 	case sessionstore.HostRecord:
@@ -390,6 +439,10 @@ func (m *Model) item(p *projection, item host.HistoryItem) error {
 			}
 		}
 	case sessionstore.Fork:
+		clear(p.operations)
+		clear(p.unfinished)
+		clear(p.children)
+		p.operationRawCapacity = 0
 		p.managedPolicyMode = ""
 		p.selection = nil
 		p.observedModel = ""
@@ -417,10 +470,10 @@ func (m *Model) item(p *projection, item host.HistoryItem) error {
 		}
 		for _, out := range data.Response.Output {
 			if msg, ok := out.Data.(llm.Message); ok && msg.Role == llm.RoleAssistant {
-				p.activity = short(msg.Text)
+				p.activity, p.activityIsModel = short(msg.Text), true
 			}
 			if call, ok := out.Data.(llm.ToolCall); ok {
-				p.activity = "tool: " + short(call.Name)
+				p.activity, p.activityIsModel = "tool: "+short(call.Name), false
 				if _, exists := p.callTargets[call.CallID]; !exists {
 					p.callOrder = append(p.callOrder, call.CallID)
 				}
@@ -437,12 +490,12 @@ func (m *Model) item(p *projection, item host.HistoryItem) error {
 		case inbox.InputExternal:
 			var text string
 			if json.Unmarshal(data.Payload, &text) == nil {
-				p.activity = "input: " + short(text)
+				p.activity, p.activityIsModel = "input: "+short(text), false
 			}
 		case inbox.InputControl:
-			p.activity = "control received"
+			p.activity, p.activityIsModel = "control received", false
 		case inbox.InputCrash:
-			p.activity = "crash recorded"
+			p.activity, p.activityIsModel = "crash recorded", false
 		}
 	case sessionstore.ToolCallStatus:
 		if target, ok := p.callTargets[data.CallID]; ok {
@@ -531,6 +584,9 @@ func (m *Model) base(id session.ID, p *projection, now time.Time) Row {
 	if p == nil {
 		return r
 	}
+	if p.compact != nil {
+		return childDisplayAt(p.compact.Row, now)
+	}
 	r.ProjectInstructions = p.view.ProjectInstructions
 	r.ManagedPolicyMode = p.managedPolicyMode
 	if p.selection != nil {
@@ -542,7 +598,7 @@ func (m *Model) base(id session.ID, p *projection, now time.Time) Row {
 	r.Generation = p.view.Generation
 	r.Runtime = p.runtime
 	r.Failure = p.view.Failure
-	r.Activity = p.activity
+	r.Activity, r.ActivityIsModel = p.activity, p.activityIsModel
 	r.ModelPhase = p.view.ModelPhase
 	r.UsageWaitUntil = p.usageWaitUntil
 	if !p.liveUsageRetryAt.IsZero() && !p.resync {
@@ -553,7 +609,7 @@ func (m *Model) base(id session.ID, p *projection, now time.Time) Row {
 	cutoff := now.Add(-10 * time.Minute)
 	for i := 0; i < p.activityCount; i++ {
 		at := p.activityTimes[(p.activityNext-p.activityCount+i+len(p.activityTimes))%len(p.activityTimes)]
-		if !at.IsZero() && !at.Before(cutoff) && !at.After(now) {
+		if !at.IsZero() && (now.IsZero() || !at.Before(cutoff) && !at.After(now)) {
 			r.RecentActivity = append(r.RecentActivity, at)
 		}
 	}

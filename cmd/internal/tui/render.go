@@ -13,7 +13,6 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	ledgerusage "github.com/unreallabsai/unreal-agent/harness/usage"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
-	"github.com/unreallabsai/unreal-agent/internal/displaytext"
 	"github.com/unreallabsai/unreal-agent/internal/usertext"
 )
 
@@ -80,6 +79,9 @@ type displayRow struct {
 	content    line
 	role, seam string
 	work       *backgroundWork
+	// A boundary or folded row has no ordinary entry range. Keep the
+	// page of the first entry contributing to a visible fold.
+	historyBoundary sessionstore.Sequence
 }
 type layout struct {
 	width, height, main, text int
@@ -125,8 +127,14 @@ func (l layout) row(r displayRow) line {
 		mark, color = r.seam, visualStyle(stateYou)
 	case "agent":
 		color = visualStyle(stateMain)
+		if mark == "↪" || mark == ">" {
+			color = style{fg: codeColor}
+		}
 	case "draft":
 		color = visualStyle(dimColor)
+		if mark == "↪" || mark == ">" {
+			color = style{fg: codeColor}
+		}
 	case "error":
 		color = visualStyle(stateBad)
 	case "host":
@@ -311,22 +319,27 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 	case u.HistoryLoading:
 		out = append(out, displayRow{content: textLine("古い履歴を読み込み中", meta)})
 	case s.OlderDropped:
-		out = append(out, displayRow{content: textLine(olderMessage, meta)})
+		out = append(out, displayRow{content: textLine(olderMessage, meta), historyBoundary: s.HistoryFirst})
 	case s.Connected && s.LazyHistory:
-		out = append(out, displayRow{content: textLine("ここが会話の始まり", meta)})
+		out = append(out, displayRow{content: textLine("ここが会話の始まり", meta), historyBoundary: s.HistoryFirst})
 	}
 	gap := func() {
 		if len(out) > 0 && len(out[len(out)-1].content) > 0 {
 			out = append(out, displayRow{})
 		}
 	}
-	lastRole, background := "", s.HistoryBackground
+	lastRole := ""
 	work := backgroundPrefix(s.HistoryWorkPrefix)
+	var workFrom sessionstore.Sequence
 	marks := marksFor(u, s)
 	flush := func(active bool) {
 		if work.entries > 0 {
 			gap()
-			row := displayRow{content: work.row(marks, l.text, u.Theme)}
+			boundary := workFrom
+			if boundary == 0 {
+				boundary = s.HistoryFirst // A prefix-only row belongs to this page.
+			}
+			row := displayRow{content: work.row(marks, l.text, u.Theme), historyBoundary: boundary}
 			if active {
 				animated := work
 				row.work = &animated
@@ -334,9 +347,18 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 			out = append(out, row)
 			lastRole = "background"
 			work = backgroundWork{}
+			workFrom = 0
 		}
 	}
-	for _, e := range entries {
+	// Count from the source group's tail, even for entries folded out of view.
+	groupEnd := 0
+	for i, e := range entries {
+		if u.collect != nil && i == groupEnd {
+			groupEnd = i + 1
+			for groupEnd < len(entries) && entries[groupEnd].Sequence == e.Sequence {
+				groupEnd++
+			}
+		}
 		if e.Role == "error" && (s.Selection != nil || e.Code == llm.ActivityModelFailure) {
 			provider := ""
 			if s.Selection != nil {
@@ -349,23 +371,38 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 			}
 			e.Code = "user_message"
 		}
-		switch e.Role {
-		case "you":
-			background = false
-		case "peer", "child":
-			// A child's ready or progress note does not start background
-			// work: the reply that started the child is still the user's turn.
-			// Progress still counts as a report in the folded line.
+		// Children's messages fold into the background line; a ready note is
+		// not a report, while progress counts as one. The main agent's text
+		// stays in the chat, also in turns that a child's message started.
+		if e.Role == "peer" || e.Role == "child" {
 			if e.PeerKind == "ready" {
 				continue
 			}
-			if !quietPeerKind(e.PeerKind) {
-				background = true
-			}
-		}
-		if e.Role == "peer" || e.Role == "child" || background && e.Role == "agent" && !forHuman(e.Text) {
 			work.add(e)
+			if workFrom == 0 {
+				workFrom = e.Sequence
+			}
 			continue
+		}
+		// The main agent's own tool runs (Bash, Read, ...) fold into the
+		// background line; child dispatches stay visible as chips.
+		if e.Role == "agent" && len(e.Calls) > 0 {
+			var keep []Receipt
+			for _, c := range e.Calls {
+				if c.Name == "SubagentStart" || c.nativeAgent() {
+					keep = append(keep, c)
+				}
+			}
+			if folded := len(e.Calls) - len(keep); folded > 0 {
+				work.addTools(e, folded)
+				if workFrom == 0 {
+					workFrom = e.Sequence
+				}
+				e.Calls = keep
+				if e.Text == "" && len(keep) == 0 {
+					continue
+				}
+			}
 		}
 		flush(false)
 		// Dispatch receipts and tool-only responses follow their agent message
@@ -375,6 +412,7 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 			gap()
 		}
 		show := e.Role != lastRole
+		entryStart := len(out)
 		var content []bodyLine
 		if !callOnly {
 			if u.cache != nil {
@@ -392,7 +430,7 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 				b.text = joined(b.text, textLine(strings.Repeat(" ", max(0, l.text-b.text.width())), normal))
 				for j := range b.text {
 					b.text[j].style.bg = youBlock
-					if b.text[j].style.fg == "" {
+					if b.text[j].style.fg == colorNone {
 						b.text[j].style.fg = colorDefault
 					}
 				}
@@ -424,8 +462,12 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 				out = append(out, displayRow{content: b.text})
 			}
 			if timed && u.collect != nil {
-				u.collect.patches = append(u.collect.patches, timedChips{start, len(out), e})
+				u.collect.patches = append(u.collect.patches, timedChips{start: start, end: len(out), entry: e, rangeIndex: len(u.collect.entryRanges)})
 			}
+		}
+		if u.collect != nil && len(out) > entryStart {
+			id := scrollEntryID{sequence: e.Sequence, ordinal: groupEnd - i}
+			u.collect.entryRanges = append(u.collect.entryRanges, scrollEntryRange{id: id, start: entryStart, end: len(out)})
 		}
 		lastRole = e.Role
 		if e.Role == "you" {
@@ -433,11 +475,28 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 		}
 	}
 	flush(backgroundTurn(s) && mainBusy(s) && s.Connected && s.Running && u.Transcript == nil)
-	if u.Transcript == nil && s.Connected && s.Running && s.Progress != nil && s.Progress.Mode == "streaming" && s.Progress.Text != "" {
+	if p := s.Progress; u.Transcript == nil && s.Connected && s.Running && p != nil && p.Mode == "streaming" && (p.Text != "" || p.Truncated) {
 		gap()
-		for _, b := range entryBody(Entry{Role: "draft", Text: s.Progress.Text}, l.text, u.Theme) {
-			out = append(out, displayRow{content: b.text, role: "draft", seam: u.Theme.symbol("⋮", ":")})
+		start := len(out)
+		e := Entry{Role: "draft", Text: p.Text, Clipped: p.Truncated, UnsafeLinks: s.progressUnsafeLinks}
+		var content []bodyLine
+		if u.cache != nil {
+			content = u.cache.draftRows(e, l.text, u.Theme)
+		} else {
+			content = entryBody(e, l.text, u.Theme)
 		}
+		for _, b := range content {
+			mark := b.seam
+			if mark == "" {
+				mark = u.Theme.symbol("⋮", ":")
+			}
+			out = append(out, displayRow{content: b.text, role: "draft", seam: mark})
+		}
+		if u.collect != nil && len(out) > start {
+			u.collect.entryRanges = append(u.collect.entryRanges, scrollEntryRange{id: scrollEntryID{ordinal: -1}, start: start, end: len(out)})
+		}
+	} else if u.cache != nil {
+		u.cache.draft = cachedDraft{}
 	}
 	if len(out) == 0 && !s.Connected {
 		out = append(out, displayRow{content: textLine("connecting to the host", meta)})
@@ -466,7 +525,7 @@ func composer(s Snapshot, u UIState, l layout) ([]line, int, int, int, string) {
 	if input == "" {
 		placeholder = "Ask, or type / for commands"
 		if child := focus(u, s); child != "" {
-			placeholder = "Message " + string(s.ID) + ", or /child-send TEXT for " + string(child)
+			placeholder = "Message " + string(s.ID) + " about " + string(child)
 		}
 		switch {
 		case !s.Connected && s.Status == "connecting":
@@ -631,7 +690,7 @@ func keybar(s Snapshot, u UIState, l layout, label string) line {
 	case u.Scroll > 0:
 		value = "PgUp/PgDn scroll   " + enter + " send and return to live"
 	case focus(u, s) != "":
-		value = enter + " send to " + string(s.ID) + "   /child-send TEXT   ^C stop session"
+		value = enter + " send to " + string(s.ID) + "   /child-cancel   ^C stop session"
 	case l.width < 69:
 		value = enter + " send  ^A all  / cmds  ^C stop  ^D detach"
 	case l.width >= 119:
@@ -645,12 +704,21 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 	if u.Now.IsZero() {
 		u.Now = time.Now()
 	}
+	view := u.View.effective(width)
 	if u.analysis != nil {
-		return renderAnalysisScreen(u, l, u.View.effective(width))
+		return renderAnalysisScreen(u, l, view)
 	}
 	if u.cache != nil {
 		if f, ok := u.cache.inputFrame(s, u, width, height); ok {
 			return f
+		}
+		u.cache.cardFrame++
+		defer u.cache.pruneCardRows()
+		if view == ViewOrchestration && u.cache.conversation.valid {
+			u.cache.releaseConversation()
+		}
+		if view == ViewChat {
+			u.cache.releaseWorkCards()
 		}
 		u.index = u.cache.prepare(s, u)
 	} else {
@@ -666,7 +734,7 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 		}
 	}
 	f := Frame{Width: l.width, Height: l.height}
-	f.View = u.View.effective(width)
+	f.View = view
 	if l.height == 0 {
 		return f
 	}
@@ -785,12 +853,9 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 		rows[len(rows)-1] = l.gutter(title, "", textLine(fmt.Sprintf("+%d more; type / to search", hidden), meta))
 		return rows
 	}
-	dock := childDock(s, u, l, u.Sheet != nil || u.Picker != nil || label == "cmd")
-	if f.View != ViewChat {
-		dock = nil
-	}
-	if u.Picker != nil {
-		dock = nil
+	var dock []line
+	if f.View == ViewChat && u.Picker == nil {
+		dock = childDock(s, u, l, u.Sheet != nil || label == "cmd")
 	}
 	childBudget := available
 	if len(menuOptions(s, u)) > 0 {
@@ -962,10 +1027,4 @@ func selectionLabel(s sessionstore.RuntimeSelection, t Theme) string {
 		name += t.symbol(" · ", " / ") + "fast on"
 	}
 	return SafeText(name)
-}
-
-// forHuman reports a message the agent marked for the user.
-func forHuman(text string) bool {
-	text = strings.TrimSpace(text)
-	return displaytext.ForHuman(text)
 }

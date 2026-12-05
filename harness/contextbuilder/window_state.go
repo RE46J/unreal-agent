@@ -37,7 +37,7 @@ func (b *builder) windowState(ctx context.Context, recentEventCount int) (contex
 			delete(state.Requests.Current, id)
 		}
 	}
-	return state.Render(recentEventCount), seq, nil
+	return state.RenderWindow(recentEventCount), seq, nil
 }
 
 func (b *builder) fitWindowState(state contextstate.State, heading string, target int64) (llm.Item, int, error) {

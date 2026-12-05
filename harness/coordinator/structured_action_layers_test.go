@@ -137,16 +137,27 @@ func TestStructuredLayerActionExecution(t *testing.T) {
 			if !strings.Contains(output.String(), tc.contains) {
 				t.Fatal("canonical executor feedback missing", output.String())
 			}
-			if len(current.state.operations) != tc.operations || len(store.appendedResponses) != 1 {
-				t.Fatal("Operation/public call count", len(current.state.operations), len(store.appendedResponses))
+			if len(current.state.operations) != 0 || len(current.state.settled) != tc.operations || len(store.appendedResponses) != 1 {
+				t.Fatal("Operation/public call count", len(current.state.operations), len(current.state.settled), len(store.appendedResponses))
 			}
-			for _, op := range current.state.operations {
-				if !operationIsTerminal(op.Status) || op.ToolName != tc.tool {
+			var terminal []operation.Operation
+			for _, status := range store.appendedStatuses {
+				for _, op := range status.Operations {
+					if operationIsTerminal(op.Status) {
+						terminal = append(terminal, op)
+					}
+				}
+			}
+			if len(terminal) != tc.operations {
+				t.Fatal("canonical receipt lost terminal Operations", len(terminal))
+			}
+			for _, op := range terminal {
+				if current.state.settled[op.ID].status != op.Status || op.ToolName != tc.tool {
 					t.Fatal("Operation identity/lifecycle")
 				}
 			}
 			if tc.pathDeny {
-				for _, op := range current.state.operations {
+				for _, op := range terminal {
 					if op.Denial == nil {
 						t.Fatal("filesystem denial lost")
 					}

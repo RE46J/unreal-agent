@@ -158,15 +158,16 @@ func TestParentReadCacheObservesAppendsReplacementAndKeepsOwnershipChecks(t *tes
 	r := ParentReader{Host: f.host, ParentID: f.parent.ID, Directory: f.dir, cache: cache}
 	first, err := r.Inspect(t.Context(), f.child.ID, 0, 128)
 	must(t, err)
-	observed := cache.children[f.child.ID]
+	oldStat, err := os.Stat(filepath.Join(f.dir, string(f.child.ID)+".session.jsonl"))
+	must(t, err)
 	if len(first.History.Items) == 0 {
 		t.Fatal("empty child fixture")
 	}
 	first.History.Items[0].Sequence = 999
 	again, err := r.Inspect(t.Context(), f.child.ID, 0, 128)
 	must(t, err)
-	if again.History.Items[0].Sequence != 1 || cache.children[f.child.ID].info != observed.info {
-		t.Fatal("unchanged observation was reloaded or aliased")
+	if again.History.Items[0].Sequence != 1 || len(cache.visible) != 0 {
+		t.Fatal("one-shot history aliased the previous reply or retained the index")
 	}
 	_, err = f.child.Submit(t.Context(), f.child.Generation, inbox.Input{ID: "cache-append", Kind: inbox.InputExternal, Payload: []byte(`"continue"`)})
 	must(t, err)
@@ -187,8 +188,10 @@ func TestParentReadCacheObservesAppendsReplacementAndKeepsOwnershipChecks(t *tes
 	must(t, os.Rename(other, path))
 	_, err = r.Inspect(t.Context(), f.child.ID, 0, 128)
 	must(t, err)
-	if os.SameFile(observed.info, cache.children[f.child.ID].info) {
-		t.Fatal("replaced inode retained old observation")
+	newStat, err := os.Stat(path)
+	must(t, err)
+	if os.SameFile(oldStat, newStat) || len(cache.visible) != 0 {
+		t.Fatal("replacement fixture did not replace the inode, or legacy Inspect retained it")
 	}
 	// Replacing the original configuration with a mismatched one must be
 	// checked again, even though the parent identity was already cached.

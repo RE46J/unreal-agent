@@ -70,6 +70,9 @@ func TestRestoreHistoryViewClosesBeforeReconciliation(t *testing.T) {
 	if err := current.restore(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	if current.dependencies.Restored.Operations != nil || current.dependencies.Restored.Snapshot.Session.ID != "" {
+		t.Fatal("consumed restore state remains in coordinator dependencies")
+	}
 	if store.opened != 1 || store.closed != 1 || store.reads != 1 || len(base.savedOperations) != 1 {
 		t.Fatalf("boundary or reconciliation missing: %+v saves=%d", store, len(base.savedOperations))
 	}
@@ -111,6 +114,35 @@ func TestRestoreHistoryViewFaultsCloseAndNeverReconcile(t *testing.T) {
 		})
 	}
 }
+func TestRestoreReleasesChildReportIndexAfterDeduplicatingRestartNotice(t *testing.T) {
+	base := emptyFakeStore()
+	// The notice has a different input ID from the committed report; its
+	// suppression must come from the report's operation handle, not ID dedup.
+	base.items = []sessionstore.Item{storedItem(1, sessionstore.ItemInput,
+		progressPeerInput(t, "ended:child-op", "ended", "already delivered"))}
+	base.resume.Operations = []operation.Operation{
+		{ID: "child-op", Status: operation.StatusReady},
+		{ID: "unreported", Status: operation.StatusReady},
+	}
+	current := newTestCoordinator(base, newTestInbox(t), newFakeOperationManager(), contextbuilder.NewBuilder(), tool.NewRegistry(tool.StaticTranslators{}))
+	current.dependencies.InterruptedInput = func(op operation.Operation) (*inbox.Input, error) {
+		if op.ID != "unreported" {
+			t.Fatalf("already delivered operation reached restart callback: %s", op.ID)
+		}
+		input := progressPeerInput(t, "restarted:unreported", "ended", "new restart notice")
+		return &input, nil
+	}
+	if err := current.restore(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(base.appendedInputs) != 1 || base.appendedInputs[0].ID != "restarted:unreported" || len(base.savedOperations) != 2 {
+		t.Fatal("restore changed interruption evidence or reconciliation")
+	}
+	if current.childReports != nil {
+		t.Fatal("coordinator still retains the child-report recovery index")
+	}
+}
+
 func TestRestoreHistoryViewLegacyStoreFallback(t *testing.T) {
 	base := emptyFakeStore()
 	current := newTestCoordinator(base, newTestInbox(t), &fakeOperationManager{}, contextbuilder.NewBuilder(), tool.NewRegistry(tool.StaticTranslators{}))

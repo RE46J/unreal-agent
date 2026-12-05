@@ -43,6 +43,35 @@ func TestHyperlinkMarkdownBareURLsAndUnicode(t *testing.T) {
 	}
 }
 
+func TestMarkdownLinkLabelsAndDestinations(t *testing.T) {
+	const dest = "https://example.com/docs"
+	theme := Theme{Hyperlinks: true}
+	for _, tc := range []struct {
+		input, plain string
+		links        int
+	}{
+		{"[" + dest + "](" + dest + ")", dest, 1},
+		{"<" + dest + ">", dest, 1},
+		{"[`code`](" + dest + ")", "code (" + dest + ")", 2},
+		{"![図](" + dest + ")", "図 (" + dest + ")", 2},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			rows := entryBody(Entry{Role: "agent", Text: tc.input}, 78, theme)
+			if len(rows) != 1 {
+				t.Fatalf("body has %d rows, want 1", len(rows))
+			}
+			painted := rows[0].text.paint(theme)
+			assertOwnedLinks(t, painted)
+			if got := visibleLinkText(painted); got != tc.plain {
+				t.Fatalf("visible link: got %q, want %q", got, tc.plain)
+			}
+			if got := strings.Count(painted, "\x1b]8;;"+dest+"\x1b\\"); got != tc.links {
+				t.Fatalf("got %d links, want %d: %q", got, tc.links, painted)
+			}
+		})
+	}
+}
+
 func assertOwnedLinks(t *testing.T, painted string) {
 	t.Helper()
 	active := false
@@ -71,34 +100,67 @@ func assertOwnedLinks(t *testing.T, painted string) {
 }
 
 func TestHyperlinkInjectionStaysPlainThroughCanonicalProjection(t *testing.T) {
-	for _, input := range []string{
-		"[docs](https://example.com/\x1b]8;;https://evil.invalid\a)",
-		"\x1b[31m[docs](https://example.com)\x1b[0m",
-		"\x1b]8;;https://evil.invalid\x1b\\[docs](https://example.com)\x1b]8;;\x1b\\",
-		"[docs](https://example.com/\u202e)", "[docs](https://example.com/\u2066)",
-		"[docs](https://example.com/%1b%5d8;evil)", "[docs](https://user@example.com)",
-		"[\x1b]52;c;SECRET\a docs](https://example.com)",
+	for _, tc := range []struct {
+		name, input, want string
+	}{
+		{"OSC in target", "[docs](https://example.com/\x1b]8;;https://evil.invalid\a)", ""},
+		{"SGR surrounding link", "\x1b[31m[docs](https://example.com)\x1b[0m", ""},
+		{"OSC surrounding link", "\x1b]8;;https://evil.invalid\x1b\\[docs](https://example.com)\x1b]8;;\x1b\\", ""},
+		{"bidi override in target", "[docs](https://example.com/\u202e)", ""},
+		{"bidi isolate in target", "[docs](https://example.com/\u2066)", ""},
+		{"encoded control in target", "[docs](https://example.com/%1b%5d8;evil)", ""},
+		{"userinfo in target", "[docs](https://user@example.com)", ""},
+		{"OSC in link label", "[\x1b]52;c;SECRET\a docs](https://example.com)", ""},
+		{"heading", "## 見\x1b[2J出し\n[safe](https://safe.example)", "見出し\nsafe (https://safe.example)"},
+		{"table cell", "| Key | Value |\n| --- | --- |\n| Name | **before\u009d0;TITLE\u009cafter** |\n\n[safe](https://safe.example)", "Key  │ Value\n─────┼────────────\nName │ beforeafter\n\nsafe (https://safe.example)"},
+		{"fenced code", "```go\n    before\x1bPpayload\x1b\\after **literal**\n```\nhttps://safe.example", "go\n    beforeafter **literal**\nhttps://safe.example"},
+		{"inline code", "use `before\x00after` then [safe](https://safe.example)", "use beforeafter then safe (https://safe.example)"},
+		{"link destination", "[docs](https://example.com/be\u202efore) and [safe](https://safe.example)", "docs (https://example.com/before) and safe (https://safe.example)"},
 	} {
-		record := host.HistoryItem{Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{Response: llm.Response{Output: []llm.Item{{Type: llm.ItemMessage, Data: llm.Message{Text: input}}}}}}
-		before, _ := json.Marshal(record)
-		for _, entry := range append(entriesFor(record), Entry{Role: "agent", Text: input}) {
-			for _, row := range entryBody(entry, 100, Theme{}) {
-				painted := row.text.paint(Theme{Hyperlinks: true})
-				if strings.Contains(painted, "\x1b]8;") {
-					t.Fatal("sanitization made an unsafe provider link clickable")
-				}
-				assertOwnedLinks(t, painted)
+		t.Run(tc.name, func(t *testing.T) {
+			record := host.HistoryItem{Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{Response: llm.Response{Output: []llm.Item{{Type: llm.ItemMessage, Data: llm.Message{Text: tc.input}}}}}}
+			before, _ := json.Marshal(record)
+			projected := entriesFor(record)
+			if len(projected) != 1 {
+				t.Fatalf("want one projected entry, got %d", len(projected))
 			}
-		}
-		after, _ := json.Marshal(record)
-		if string(before) != string(after) {
-			t.Fatal("projection mutated canonical history")
-		}
+			for _, entry := range append(projected, Entry{Role: "agent", Text: tc.input}) {
+				theme := Theme{Hyperlinks: true}
+				var rows []string
+				for _, row := range entryBody(entry, 100, theme) {
+					painted := row.text.paint(theme)
+					if strings.Contains(painted, "\x1b]8;") {
+						t.Fatalf("sanitization made a link clickable in the same entry: %q", painted)
+					}
+					assertOwnedLinks(t, painted)
+					visible := sgrRE.ReplaceAllString(painted, "")
+					if terminaltext.Clean(visible) != visible {
+						t.Fatalf("provider control survived rendering: %q", visible)
+					}
+					rows = append(rows, visible)
+				}
+				if got := strings.Join(rows, "\n"); tc.want != "" && got != tc.want {
+					t.Fatalf("visible text: got %q, want %q", got, tc.want)
+				}
+			}
+			after, _ := json.Marshal(record)
+			if string(before) != string(after) {
+				t.Fatal("projection mutated canonical history")
+			}
+		})
 	}
 }
 
 func TestHyperlinkGraphemeWrappingClippingAndRowBoundaries(t *testing.T) {
-	l := markdown("[猫👨‍👩‍👧‍👦é👩🏽‍💻](https://example.com/資料?q=a%20b) tail")
+	entry := Entry{Role: "agent", Text: "[猫👨‍👩‍👧‍👦é👩🏽‍💻](https://example.com/資料?q=a%20b) tail"}
+	body := entryBody(entry, 120, Theme{Hyperlinks: true})
+	if len(body) != 1 {
+		t.Fatalf("wide body unexpectedly wrapped into %d rows", len(body))
+	}
+	l := body[0].text
+	if !strings.Contains(l.paint(Theme{Hyperlinks: true}), "\x1b]8;;https://example.com/") {
+		t.Fatal("expected a clickable link before wrapping")
+	}
 	for _, width := range []int{1, 2, 3, 7, 20, 120} {
 		for _, row := range wrapLine(l, width, false, 0) {
 			painted := row.clip(width).paint(Theme{Hyperlinks: true})
@@ -179,7 +241,11 @@ func TestHyperlinkSanitizationFlagInvalidatesCachedBody(t *testing.T) {
 
 func TestHyperlinkCandidateLimitFallsBackWithoutTruncatingText(t *testing.T) {
 	text := strings.Repeat("https://example.com ", 276)
-	for _, l := range []line{webTextLine(text, normal), markdown(text)} {
+	body := entryBody(Entry{Role: "agent", Text: text}, len(text)+1, Theme{Hyperlinks: true})
+	if len(body) != 1 {
+		t.Fatalf("wide body unexpectedly wrapped into %d rows", len(body))
+	}
+	for _, l := range []line{webTextLine(text, normal), body[0].text} {
 		if l.plain() != text {
 			t.Fatal("candidate bound truncated conversation text")
 		}

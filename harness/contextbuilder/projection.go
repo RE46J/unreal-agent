@@ -95,6 +95,16 @@ func (b *builder) SetHistoryItem(item sessionstore.Item) {
 		b.estimate = derivedEstimate{}
 	}
 }
+
+// EndHistoryReplay drops the last replayed source record and the peer formatting
+// scratch. Subsequent Coordinator projection calls supply their own source.
+func (b *builder) EndHistoryReplay() {
+	b.source = sessionstore.Item{}
+	b.sourceOutputIndex = 0
+	b.lastPeer.value = inbox.PeerMessage{}
+	b.lastPeer.text = ""
+}
+
 func (b *builder) ObserveHistory(item sessionstore.Item) {
 	if b.engine != nil {
 		b.engine.Observe(item, sourceKey(item))

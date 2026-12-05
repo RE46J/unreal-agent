@@ -5,10 +5,13 @@ package main
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
@@ -175,15 +178,15 @@ func inspectObservedView(ctx context.Context, reader interactiveObserver, id ses
 	return view, err
 }
 
-func interactiveReady(ctx context.Context, view host.View, ready func(host.View) bool) (bool, error) {
+func interactiveReady(ctx context.Context, view host.View, ready func(host.View) (bool, error)) (bool, error) {
 	if err := context.Cause(ctx); err != nil {
 		return false, err
 	}
-	accepted := ready(view)
-	if err := context.Cause(ctx); err != nil {
-		return false, err
+	accepted, err := ready(view)
+	if cause := context.Cause(ctx); cause != nil {
+		return false, cause
 	}
-	return accepted, nil
+	return accepted, err
 }
 
 func inspectSubscribedInteractivePhase(t *testing.T, phase interactivePhase, reader interactiveObserver, id session.ID, ready func(host.View) bool, options ...interactiveDiagnostics) host.View {
@@ -227,6 +230,26 @@ func inspectSubscribedInteractivePhase(t *testing.T, phase interactivePhase, rea
 }
 
 func waitSubscribedView(ctx context.Context, reader interactiveObserver, id session.ID, ready func(host.View) bool) (host.View, error) {
+	return waitSubscribedObservation(ctx, reader, id, func(v host.View) (bool, error) { return ready(v), nil })
+}
+
+// Operation checkpoints can outlive the history page that references them (or
+// have no such page). Events only wake the observer; verify the known ID via
+// its canonical read on both the candidate and the final fresh observation.
+func waitSubscribedOperation(ctx context.Context, client *gateway.Client, id session.ID, oid operation.ID, statuses ...operation.Status) (host.View, operation.Operation, error) {
+	var op operation.Operation
+	view, err := waitSubscribedObservation(ctx, client, id, func(host.View) (bool, error) {
+		var err error
+		op, err = client.Operation(ctx, id, oid)
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil // The submitted intent may not have a checkpoint yet.
+		}
+		return slices.Contains(statuses, op.Status), err
+	})
+	return view, op, err
+}
+
+func waitSubscribedObservation(ctx context.Context, reader interactiveObserver, id session.ID, ready func(host.View) (bool, error)) (host.View, error) {
 	for ctx.Err() == nil {
 		sub, err := reader.Subscribe(ctx, id, 0, 256, 32)
 		if err != nil {
@@ -245,7 +268,7 @@ func waitSubscribedView(ctx context.Context, reader interactiveObserver, id sess
 	return host.View{}, context.Cause(ctx)
 }
 
-func observeInteractiveSubscription(ctx context.Context, reader interactiveObserver, id session.ID, sub host.Subscription, ready func(host.View) bool) (host.View, bool, error) {
+func observeInteractiveSubscription(ctx context.Context, reader interactiveObserver, id session.ID, sub host.Subscription, ready func(host.View) (bool, error)) (host.View, bool, error) {
 	defer sub.Cancel()
 	view := sub.Initial
 	verify := func() (host.View, bool, error) {

@@ -41,7 +41,7 @@ func TestBackgroundActivitySpinsInHeaderChatAndMainCard(t *testing.T) {
 		writeVisualFrame(t, first, "background-child-"+number(int64(width)))
 	}
 	for _, phase := range []string{"waiting", "streaming", "tools"} {
-		s.Entries = []Entry{{Role: "peer", PeerID: "child", Text: "finished"}, {Role: "agent", Text: "hidden work", TurnID: "background"}}
+		s.Entries = []Entry{{Role: "peer", PeerID: "child", Text: "finished"}, {Role: "agent", TurnID: "background", Calls: []Receipt{{Name: "Bash", Status: operation.StatusCompleted}}}}
 		s.Progress = &host.Progress{Mode: phase}
 		if phase == "streaming" {
 			s.Progress.Text = "処理中"

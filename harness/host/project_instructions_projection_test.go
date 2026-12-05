@@ -72,7 +72,7 @@ func TestProjectInstructionsPublicProjection(t *testing.T) {
 	canonical := s.items[0]
 	s.mu.Unlock()
 	observer := &Session{Generation: "event-generation", running: true,
-		submissions: map[inbox.ID]*submission{}, operations: map[operation.ID]operation.Operation{},
+		submissions: map[inbox.ID]submissionEntry{}, operations: map[operation.ID]operation.Operation{},
 		subscribers: map[uint64]chan Event{}}
 	observer.rememberItem(canonical, false)
 	events, err := observer.Subscribe(0, 128, 16)

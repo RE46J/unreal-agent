@@ -212,6 +212,7 @@ type Child struct {
 	Sends               uint64           `json:"sends"`
 	UnansweredQuestions []record.Locator `json:"unanswered_questions,omitempty"`
 	Accept              Acceptance       `json:"accept"`
+	ReviewReason        string           `json:"review_reason,omitempty"`
 	Rework              uint64           `json:"rework"`
 	EndedBy             Ending           `json:"ended_by,omitempty"`
 	EndedAfter          uint64           `json:"ended_after,omitzero"`
@@ -220,7 +221,32 @@ type Child struct {
 
 type Children struct {
 	Entries[Child]
-	ByEnding []ChildCount `json:"by_ending,omitempty"`
+	ByEnding []ChildCount            `json:"by_ending,omitempty"`
+	Settled  map[string]ChildSummary `json:"settled,omitempty"` // RenderWindow folds ended rows into Current.
+}
+
+// ChildSummary is the report row kept after settlement, without the brief or result body.
+type ChildSummary struct {
+	Title        string         `json:"title"`
+	State        ChildStatus    `json:"state"`
+	Accept       Acceptance     `json:"accept"`
+	ReviewReason string         `json:"review_reason,omitempty"`
+	Report       record.Locator `json:"report,omitempty"`
+	LastEvent    record.Locator `json:"last_event,omitempty"`
+}
+
+func (c Child) summary() ChildSummary {
+	return ChildSummary{
+		Title: c.Title, State: c.State, Accept: c.Accept, ReviewReason: c.ReviewReason,
+		Report: c.Report, LastEvent: c.LastEvent,
+	}
+}
+
+func (s ChildSummary) child(handle string) Child {
+	return Child{
+		Handle: handle, Title: s.Title, State: s.State, Accept: s.Accept, ReviewReason: s.ReviewReason,
+		Report: s.Report, LastEvent: s.LastEvent,
+	}
 }
 
 type ChildCount struct {

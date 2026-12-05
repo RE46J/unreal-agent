@@ -134,12 +134,13 @@ func (r Report) MarshalJSON() ([]byte, error) {
 }
 
 type call struct {
-	name       string
-	id         string
-	turn       session.TurnID
-	start, end time.Time
-	status     *sessionstore.ToolCallStatus
-	childWait  bool
+	name                           string
+	id                             string
+	turn                           session.TurnID
+	start, end                     time.Time
+	endSequence                    sessionstore.Sequence
+	waitingFor                     []operation.ID
+	statusKnown, failed, childWait bool
 }
 type Accumulator struct {
 	metrics             *sessionMetrics
@@ -164,23 +165,29 @@ type Accumulator struct {
 	calls               map[string]*call
 	toolScopes          llm.ToolScopes
 	nestedTools         map[string]int
-	operations          map[operation.ID]operation.Operation
-	routingInputs       routingCounts
-	deliveredReports    map[operation.ID]bool
-	events, errors      []Event
-	providerErrors      int
-	providerOK          []time.Time
-	crashes             int
-	partial             bool
-	lastActivity        time.Time
-	approvalStarts      map[string]time.Time
-	approvalSpans       []workSpan
+	operations          map[operation.ID]operationSummary
+	// The projected tree consumes latest checkpoints separately from historical
+	// receipts. Only receipts supply the timestamps for tool-call timing.
+	projected, childOnly bool
+	treeReceipts         treeReceiptBatch
+	lastChildTurn        session.TurnID
+	lastChildModel       string
+	routingInputs        routingCounts
+	deliveredReports     map[operation.ID]bool
+	events, errors       []Event
+	providerErrors       int
+	providerOK           []time.Time
+	crashes              int
+	partial              bool
+	lastActivity         time.Time
+	approvalStarts       map[string]time.Time
+	approvalSpans        []workSpan
 }
 
 func New(id session.ID) *Accumulator {
 	return &Accumulator{
 		metrics: newSessionMetrics(id), context: newContextReplay(id), id: id, turnIndex: map[session.TurnID]int{},
-		calls: map[string]*call{}, operations: map[operation.ID]operation.Operation{},
+		calls: map[string]*call{}, operations: map[operation.ID]operationSummary{},
 		routingInputs: routingCounts{}, deliveredReports: map[operation.ID]bool{},
 	}
 }
@@ -201,7 +208,7 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 		switch v.Kind {
 		case sessionstore.HostActivity:
 			if v.Activity != nil {
-				a.activities = append(a.activities, *v.Activity)
+				a.recordActivity(*v.Activity)
 				a.subscriptionUsage.Observe(*v.Activity, item.RecordedAt)
 				e.Kind, e.Name = v.Activity.Kind, viewer.SafeText(v.Activity.ID)
 				switch v.Activity.Kind {
@@ -217,15 +224,20 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 			if v.Context != nil && v.Context.Conversation != nil {
 				c := *v.Context.Conversation
 				if c.Phase == "compact" || c.Compacted || c.Interrupted || c.Error != "" {
-					a.compactions = append(a.compactions, c)
-					e.Kind = "historical Claude compaction"
 					if c.Usage != nil {
 						a.observeInputTokens(*c.Usage)
 						viewer.AddUsage(&a.usage, *c.Usage)
 					}
+					if !a.childOnly {
+						if a.projected {
+							c.Usage = compactUsage(c.Usage)
+						}
+						a.compactions = append(a.compactions, c)
+					}
+					e.Kind = "historical Claude compaction"
 				}
 			}
-			if v.Context != nil && v.Context.Kind == "prune" {
+			if !a.childOnly && v.Context != nil && v.Context.Kind == "prune" {
 				a.pruning.Epochs++
 				a.pruning.Results += len(v.Context.Projections)
 				if v.Context.UnitID != "" {
@@ -237,33 +249,37 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 			if v.Context != nil && v.Context.Usage != nil {
 				a.observeInputTokens(*v.Context.Usage)
 				viewer.AddUsage(&a.usage, *v.Context.Usage)
-				a.latestUsage = viewer.Usage{}
-				viewer.AddUsage(&a.latestUsage, *v.Context.Usage)
+				if !a.childOnly {
+					a.latestUsage = viewer.Usage{}
+					viewer.AddUsage(&a.latestUsage, *v.Context.Usage)
+				}
 				e.Kind = "historical context compaction"
 			}
 		case "configuration":
 			if a.active == nil {
 				a.active = sessionstore.SelectionFromConfiguration(v.Configuration)
 			}
-			a.managedPolicyMode = sessionstore.ManagedPolicyModeFromConfiguration(v.Configuration)
-			a.toolBridgeEnabled = sessionstore.ToolBridgeEnabledFromConfiguration(v.Configuration)
-			a.toolBridgeMode = sessionstore.ToolBridgeModeFromConfiguration(v.Configuration)
+			if !a.childOnly {
+				a.observeToolPolicy(v.Configuration)
+			}
 		case sessionstore.HostRuntimeSelection:
-			a.pending = v.Selection
+			if !a.childOnly {
+				a.pending = a.keepSelection(v.Selection)
+			}
 			e.Kind = "model selection queued"
 			if v.Selection != nil {
 				e.Name = viewer.SafeText(v.Selection.Model)
 			}
 		case sessionstore.HostRuntimeApplied:
-			a.active = v.Selection
-			if v.Selection != nil && v.Selection.Binding != "" {
-				a.managedPolicyMode = sessionstore.ManagedPolicyModeFromConfiguration([]byte(v.Selection.Binding))
-				a.toolBridgeEnabled = sessionstore.ToolBridgeEnabledFromConfiguration([]byte(v.Selection.Binding))
-				a.toolBridgeMode = sessionstore.ToolBridgeModeFromConfiguration([]byte(v.Selection.Binding))
-			} else if v.Selection != nil && v.Selection.Provider != "claude-code" {
-				a.managedPolicyMode = ""
-				a.toolBridgeEnabled = false
-				a.toolBridgeMode = ""
+			a.active = a.keepSelection(v.Selection)
+			if !a.childOnly && v.Selection != nil {
+				if v.Selection.Binding != "" {
+					a.observeToolPolicy([]byte(v.Selection.Binding))
+				} else if v.Selection.Provider != "claude-code" {
+					a.managedPolicyMode = ""
+					a.toolBridgeEnabled = false
+					a.toolBridgeMode = ""
+				}
 			}
 			a.pending = nil
 			e.Kind = "model selection applied"
@@ -271,7 +287,9 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 				e.Name = viewer.SafeText(v.Selection.Model)
 			}
 		case sessionstore.HostApproval:
-			a.observeApproval(v, item.RecordedAt)
+			if !a.childOnly {
+				a.observeApproval(v, item.RecordedAt)
+			}
 			e.Kind = "approval requested"
 			if v.Approval != nil && v.Approval.Decision != "" {
 				e.Kind = "approval resolved"
@@ -303,8 +321,10 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 				a.active = &choice
 				e.Kind = "reasoning settings"
 			}
-			if op, err := sessionstore.DecodeOperationIntent(v); err == nil {
-				e.Kind, e.Name = "operation intent", viewer.SafeText(op.ToolName)
+			if !a.childOnly {
+				if op, err := sessionstore.DecodeOperationIntent(v); err == nil {
+					e.Kind, e.Name = "operation intent", viewer.SafeText(op.ToolName)
+				}
 			}
 		}
 	case session.Turn:
@@ -321,25 +341,33 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 		if v.Type == session.TurnCompaction {
 			e.Kind = "historical Unreal compaction"
 		}
-		t := Turn{ID: v.ID, Number: len(a.turns) + 1, At: item.RecordedAt}
-		if a.active != nil && a.active.Revision == v.RuntimeRevision {
-			t.Selection = summarize(a.active)
-		} else {
-			a.partial = true
-		}
+		known := a.active != nil && a.active.Revision == v.RuntimeRevision
+		a.partial = a.partial || !known
 		a.turnIndex[v.ID] = len(a.turns)
-		a.turns = append(a.turns, t)
+		if a.childOnly {
+			a.lastChildTurn, a.lastChildModel = v.ID, ""
+		} else {
+			t := Turn{ID: v.ID, Number: len(a.turns) + 1, At: item.RecordedAt}
+			if known {
+				t.Selection = summarize(a.active)
+			}
+			a.turns = append(a.turns, t)
+		}
 	case sessionstore.ModelResponse:
 		v.ObserveSubscriptionSuccess(&a.subscriptionUsage, a.active, item.RecordedAt)
 		a.observeInputTokens(v.Response.Usage)
 		viewer.AddUsage(&a.usage, v.Response.Usage)
-		a.latestUsage = viewer.Usage{}
-		viewer.AddUsage(&a.latestUsage, v.Response.Usage)
-		if index, ok := a.turnIndex[v.TurnID]; ok {
+		if !a.childOnly {
+			a.latestUsage = viewer.Usage{}
+			viewer.AddUsage(&a.latestUsage, v.Response.Usage)
+		}
+		if index, ok := a.turnIndex[v.TurnID]; !ok {
+			a.partial = true
+		} else if !a.childOnly {
 			viewer.AddUsage(&a.turns[index].Usage, v.Response.Usage)
 			a.turns[index].ObservedModel = viewer.SafeText(v.Response.Model)
-		} else {
-			a.partial = true
+		} else if v.TurnID == a.lastChildTurn {
+			a.lastChildModel = viewer.SafeText(v.Response.Model)
 		}
 		e.Kind = "model response"
 		if v.Response.Failure != nil {
@@ -358,6 +386,9 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 				a.calls[key] = &call{name: viewer.SafeText(tc.Name), id: tc.CallID, turn: v.TurnID, start: item.RecordedAt, childWait: toolWaitsForChildren(tc)}
 				a.addEvent(Event{At: item.RecordedAt, Kind: "tool call", Name: viewer.SafeText(tc.Name)})
 			}
+			if a.childOnly {
+				continue
+			}
 			for _, observation := range out.ToolObservations {
 				if observation.Type == llm.ItemToolCall && observation.Tool != "" {
 					if a.nestedTools == nil {
@@ -368,7 +399,7 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 			}
 		}
 	case contextstate.Event:
-		if v.Kind == contextstate.QuestionChanged && v.Version == contextstate.Version {
+		if !a.childOnly && v.Kind == contextstate.QuestionChanged && v.Version == contextstate.Version {
 			var q contextstate.Question
 			if json.Unmarshal(v.Data, &q) == nil {
 				e.Kind, e.Name, e.Question = string(v.Kind), viewer.SafeText(string(q.Status)), q.FirstLine
@@ -382,17 +413,21 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 		}
 		key := string(v.TurnID) + "\x00" + v.CallID
 		if c := a.calls[key]; c != nil {
-			copy := v
-			c.status = &copy
-			for _, op := range v.Operations {
-				prior, exists := a.operations[op.ID]
-				if !exists || prior.Status != op.Status {
-					a.addEvent(Event{At: item.RecordedAt, Kind: "operation " + string(op.Status), Name: viewer.SafeText(op.ToolName)})
+			c.statusKnown, c.failed = true, v.Status.Error != ""
+			c.waitingFor = slices.Clone(v.Status.WaitingFor)
+			if a.projected {
+				a.stageTreeReceipt(c, item.Sequence, item.RecordedAt, v.Operations)
+			} else {
+				for _, op := range v.Operations {
+					prior, exists := a.operations[op.ID]
+					if !exists || prior.status != op.Status {
+						a.addEvent(Event{At: item.RecordedAt, Kind: "operation " + string(op.Status), Name: viewer.SafeText(op.ToolName)})
+					}
+					a.operations[op.ID] = summarizeOperation(op)
 				}
-				a.operations[op.ID] = op
-			}
-			if terminalCall(c, a.operations) != "" {
-				c.end = item.RecordedAt
+				if terminalCall(c, a.operationStatus) != "" {
+					c.end = item.RecordedAt
+				}
 			}
 		}
 		e.Kind = "tool status"
@@ -404,14 +439,23 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 	a.context.apply(item, a.active, a.metrics)
 }
 
+func (a *Accumulator) observeToolPolicy(configuration []byte) {
+	a.managedPolicyMode = sessionstore.ManagedPolicyModeFromConfiguration(configuration)
+	a.toolBridgeEnabled = sessionstore.ToolBridgeEnabledFromConfiguration(configuration)
+	a.toolBridgeMode = sessionstore.ToolBridgeModeFromConfiguration(configuration)
+}
+
 func (a *Accumulator) observeInputTokens(usage llm.Usage) {
+	if a.childOnly {
+		return
+	}
 	if reported := llm.ReportedTokens(usage); reported.InputKnown {
 		a.inputTokens += reported.Input
 		a.inputTokenResponses++
 	}
 }
 func (a *Accumulator) addEvent(e Event) {
-	if e.At.IsZero() {
+	if a.childOnly || e.At.IsZero() {
 		return
 	}
 	a.events = append(a.events, e)
@@ -419,20 +463,20 @@ func (a *Accumulator) addEvent(e Event) {
 func (a *Accumulator) addError(e Event) {
 	a.errors = append(a.errors, e)
 }
-func terminalCall(c *call, ops map[operation.ID]operation.Operation) string {
-	if c.status == nil {
+func terminalCall(c *call, statusOf func(operation.ID) operation.Status) string {
+	if !c.statusKnown {
 		return ""
 	}
-	if c.status.Status.Error != "" {
+	if c.failed {
 		return "failed"
 	}
+	return terminalWait(c.waitingFor, statusOf)
+}
+
+func terminalWait(waitingFor []operation.ID, statusOf func(operation.ID) operation.Status) string {
 	status := "completed"
-	for _, id := range c.status.Status.WaitingFor {
-		op, ok := ops[id]
-		if !ok {
-			return ""
-		}
-		switch op.Status {
+	for _, id := range waitingFor {
+		switch statusOf(id) {
 		case operation.StatusFailed:
 			status = "failed"
 		case operation.StatusCanceled:
@@ -465,7 +509,30 @@ func count(c *Counts, status string, d viewer.Duration) {
 		c.ElapsedPartial = true
 	}
 }
+
+// ObserveOperation records only the fields used by analysis, not the checkpoint State.
+func (a *Accumulator) ObserveOperation(op operation.Operation) {
+	a.operations[op.ID] = summarizeOperation(op)
+}
+
+// ObserveOperationsFrom overlays operation summaries after a history replay.
+// The caller may select only IDs whose source checkpoint is newer.
+func (a *Accumulator) ObserveOperationsFrom(src *Accumulator, accept func(operation.ID) bool) {
+	for id, op := range src.operations {
+		if accept == nil || accept(id) {
+			a.operations[id] = op
+		}
+	}
+}
+
 func (a *Accumulator) Snapshot(now time.Time, _ bool, resync bool, rows []viewer.Row, ops []operation.Operation) Report {
+	for _, op := range ops {
+		a.ObserveOperation(op)
+	}
+	return a.snapshot(now, resync, rows, nil)
+}
+
+func (a *Accumulator) snapshot(now time.Time, resync bool, rows []viewer.Row, operationCounts map[session.ID]int) Report {
 	r := Report{LatestUsage: a.latestUsage, Version: 1, Session: a.id, At: now, CreatedAt: a.created, Partial: a.partial || resync, Resync: resync, Selection: summarize(a.active), Pending: summarize(a.pending), Usage: a.usage, Turns: append([]Turn(nil), a.turns...), Timeline: append([]Event(nil), a.events...), Errors: Errors{Provider: a.providerErrors, Crashes: a.crashes, Recent: append([]Event(nil), a.errors...)}}
 	r.Activities = append([]llm.ActivityRecord(nil), a.activities...)
 	r.SubscriptionUsage = SubscriptionWindows(a.subscriptionUsage, now)
@@ -497,9 +564,6 @@ func (a *Accumulator) Snapshot(now time.Time, _ bool, resync bool, rows []viewer
 		}
 	}
 	r.Usage.Partial = r.Usage.Partial || r.Partial
-	for _, op := range ops {
-		a.operations[op.ID] = op
-	}
 	r.Routing = a.routing().sorted()
 	byTool := map[string]*Tool{}
 	nativeTimes := map[string]viewer.Duration{}
@@ -515,7 +579,7 @@ func (a *Accumulator) Snapshot(now time.Time, _ bool, resync bool, rows []viewer
 		}
 	}
 	for _, c := range a.calls {
-		status := terminalCall(c, a.operations)
+		status := terminalCall(c, a.operationStatus)
 		d, native := nativeTimes[c.id]
 		if !native && !c.start.IsZero() && !c.end.IsZero() && !c.end.Before(c.start) {
 			d = viewer.Duration{Known: true, Value: c.end.Sub(c.start)}
@@ -554,6 +618,9 @@ func (a *Accumulator) Snapshot(now time.Time, _ bool, resync bool, rows []viewer
 		if agent.Observed {
 			r.AgentCounts.Observed++
 			count := len(row.Operations)
+			if operationCounts != nil {
+				count = operationCounts[row.ID]
+			}
 			agent.Operations = &count
 		} else {
 			agent.Usage = viewer.Usage{Partial: true}

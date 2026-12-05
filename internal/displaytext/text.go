@@ -98,10 +98,6 @@ func Message(value string) string {
 	}
 	return value[:end]
 }
-func ForHuman(text string) bool {
-	text = strings.TrimSpace(text)
-	return strings.HasPrefix(text, "【報告】") || strings.HasPrefix(text, "【要確認】")
-}
 func Attention(text string) (string, bool) {
 	text = strings.TrimSpace(text)
 	if !strings.HasPrefix(text, "【要確認】") {

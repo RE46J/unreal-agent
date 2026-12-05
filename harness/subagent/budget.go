@@ -24,7 +24,7 @@ type callTally struct {
 func (r *UsageReader) tally(ctx context.Context, id session.ID, warn inbox.ID) (callTally, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	tree, err := r.readTree(ctx, id, false)
+	tree, err := r.readTree(ctx, id, false, usageBudget)
 	if err != nil {
 		return callTally{}, err
 	}
@@ -33,9 +33,9 @@ func (r *UsageReader) tally(ctx context.Context, id session.ID, warn inbox.ID) (
 		if entry.node == nil {
 			continue
 		}
-		for sample := range entry.node.Samples {
-			tally.count += sample.Calls
-			tally.providers[sample.Provider] += sample.Calls
+		for provider, calls := range entry.node.Calls {
+			tally.count += calls
+			tally.providers[provider] += calls
 		}
 	}
 	return tally, nil
@@ -104,11 +104,14 @@ func parentNoticeThresholds(calls, budget int, notify func(string)) {
 }
 
 func (m *Manager) checkChildUsage(ctx context.Context, p Plan, id operation.ID, channel *processChannel) {
+	m.notifyChildUsage(ctx, p.ParentID, p.ChildID, id, childUsageTitle(p), p.Brief.BudgetSteps, channel)
+}
+
+func (m *Manager) notifyChildUsage(ctx context.Context, parent, child session.ID, id operation.ID, title string, budget int, channel *processChannel) {
 	if m.usage == nil || ctx.Err() != nil {
 		return
 	}
-	budget := p.Brief.BudgetSteps
-	tally, err := m.usage.tally(ctx, p.ChildID, budgetWarningID(id))
+	tally, err := m.usage.tally(ctx, child, budgetWarningID(id))
 	if err != nil {
 		return
 	}
@@ -117,7 +120,7 @@ func (m *Manager) checkChildUsage(ctx context.Context, p Plan, id operation.ID, 
 		// covers a fast response and any former executor's committed notice.
 		select {
 		case <-channel.connected:
-			_, _ = channel.send(ctx, budgetWarning(p.ChildID, p.ParentID, id, budget))
+			_, _ = channel.send(ctx, budgetWarning(child, parent, id, budget))
 		default:
 		}
 	}
@@ -130,15 +133,14 @@ func (m *Manager) checkChildUsage(ctx context.Context, p Plan, id operation.ID, 
 		if m.config.Owner.HasCommittedInput(noticeID) {
 			return
 		}
-		title := childUsageTitle(p)
 		detail := strings.Join(providers, ", ")
 		kind, text := "progress", fmt.Sprintf("Child %s reached %s model calls (%d so far, %s).", title, strings.TrimPrefix(threshold, "milestone:"), tally.count, detail)
 		if budget > 0 {
 			kind = "budget"
 			text = fmt.Sprintf("Child %s used %d of %d budgeted model calls (%s). Continue, stop, or split?", title, tally.count, budget, detail)
 		}
-		input := budgetPeer(kind, p.ChildID, p.ParentID, id, noticeID, text)
-		_, _ = m.config.Owner.SubmitPeer(ctx, m.config.Owner.Generation, string(p.ChildID), string(id), input)
+		input := budgetPeer(kind, child, parent, id, noticeID, text)
+		_, _ = m.config.Owner.SubmitPeer(ctx, m.config.Owner.Generation, string(child), string(id), input)
 	})
 }
 
@@ -157,16 +159,15 @@ func (m *Manager) RecoverUsageNotices() {
 	m.workers.Go(func() {
 		r := m.usage
 		r.mu.Lock()
-		n, err := r.readNode(m.ctx, m.config.Owner.ID)
-		var starts map[operation.ID]usageChild
+		n, err := r.readNode(m.ctx, m.config.Owner.ID, usageBudget)
+		var starts []usageStart
 		if err == nil {
-			starts = maps.Clone(n.children)
+			starts = n.children.Ordered()
 		}
 		r.mu.Unlock()
-		for _, id := range slices.Sorted(maps.Keys(starts)) {
-			c := starts[id]
-			if terminalStatus(c.status) && (c.plan.UsageReceipt || c.plan.Brief.BudgetSteps > 0) {
-				m.checkChildUsage(m.ctx, c.plan, id, nil)
+		for _, c := range starts {
+			if terminalStatus(c.Status) && (c.usageReceipt || c.budgetSteps > 0) {
+				m.notifyChildUsage(m.ctx, m.config.Owner.ID, c.ID, c.Handle, c.usageTitle, c.budgetSteps, nil)
 			}
 		}
 	})

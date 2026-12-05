@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/contextbuilder"
 	"github.com/unreallabsai/unreal-agent/harness/contextstate"
 	"github.com/unreallabsai/unreal-agent/harness/host"
@@ -73,8 +72,10 @@ func TestSubagentShowWaitAndHistoryOnArchivedHandle(t *testing.T) {
 	socket := filepath.Join(privateCLIDirectory(t), "archive.sock")
 	serverCtx, stopServer := context.WithCancel(t.Context())
 	done := make(chan error, 1)
+	config := withViewer(gateway.Config{Host: h, Policy: permission.Unrestricted()}, dir)
+	config.Extension = modelUI{owner: h, next: config.Extension}
 	go func() {
-		done <- gateway.ListenAndServe(serverCtx, socket, gateway.Config{Host: h, Policy: permission.Unrestricted(), Extension: viewer.NewExtensionHandler(h, dir)})
+		done <- gateway.ListenAndServe(serverCtx, socket, config)
 	}()
 	defer func() { stopServer(); <-done }()
 	client := gateway.NewClient(socket)
@@ -102,7 +103,7 @@ func TestSubagentShowWaitAndHistoryOnArchivedHandle(t *testing.T) {
 			}
 		}
 	}
-	remote := viewer.Remote{ParentID: "main", Parent: client, Call: client.Extension}
+	remote := viewer.Remote{ParentID: "main", Parent: client, Call: client.Extension, CallPages: client.ExtensionPages}
 	for range 2 { // First observation and cached subsequent observation.
 		view, err := remote.Inspect(ctx, children[0], 0, 256)
 		if err != nil || len(view.History.Items) == 0 || view.Session.Session.ID != children[0] {
@@ -191,11 +192,11 @@ func TestSubagentShowWaitAndHistoryOnArchivedHandle(t *testing.T) {
 		if _, ok := state.Children.Processed.Sources[reviewLocator]; !ok {
 			t.Fatal("L2 did not reference the canonical review", reviewLocator)
 		}
-		tree, err := analysis.ReadTree(ctx, owner.ID, remote.InspectTree)
+		data, err := remoteAnalysisExport(remote)(ctx, time.Now(), nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		report := tree.Snapshot(nil)
+		report := data.Report.Tree
 		for _, worker := range report.Workers {
 			wantRejected := 0
 			if action == "reject" {

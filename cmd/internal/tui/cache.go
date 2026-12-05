@@ -2,31 +2,50 @@ package tui
 
 import (
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
 
 // Wrapping canonical text is expensive compared to painting the visible rows.
-// This cache belongs only to a terminal, expires with its bounded entry window,
-// and is rebuilt on width/ASCII changes. Input, secrets and progress are excluded.
+// This terminal's entry cache expires with its bounded entry window. Markdown
+// analysis survives layout changes; input is never part of the body cache.
 type bodyKey struct {
 	role, text, peer, kind, code string
 	clipped, unsafeLinks         bool
 }
 type cachedBody struct {
+	capacityBytes  int64
+	markdown       markdownDocument
+	rows           []bodyLine
+	seen           uint64
+	plain, noColor bool
+	laidOut        bool
+}
+type draftKey struct {
+	text                  string
+	width                 int
+	plain, noColor, ascii bool
+	clipped, unsafeLinks  bool
+}
+type cachedDraft struct {
+	key  draftKey
 	rows []bodyLine
-	seen uint64
 }
 type bodyCache struct {
+	measureMemory              bool
+	bodyChipCardBytes          int64
 	width                      int
 	ascii                      bool
 	frame                      uint64
 	entries                    map[bodyKey]cachedBody
+	draft                      cachedDraft
 	chips                      map[chipKey]cachedChips
 	projection                 projectionKey
 	index                      *renderIndex
@@ -40,6 +59,7 @@ type bodyCache struct {
 	headerLine, statisticsLine cachedRegionLine
 	attention                  cachedAttention
 	cardRows                   map[session.ID]cachedCardRows
+	cardFrame                  uint64
 }
 
 type regionLineKey struct {
@@ -87,11 +107,13 @@ func (c *bodyCache) attentionRows(s Snapshot, u UIState, l layout) []line {
 }
 
 type cachedCardRows struct {
-	card      workCard
-	width     int
-	theme     Theme
-	alternate bool
-	rows      []line
+	capacityBytes int64
+	seen          uint64
+	card          workCard
+	width         int
+	theme         Theme
+	alternate     bool
+	rows          []line
 }
 
 func cardRows(c workCard, width int, u UIState, alternate bool) []line {
@@ -117,10 +139,71 @@ func cardRows(c workCard, width int, u UIState, alternate bool) []line {
 	}
 	value, ok := cache.cardRows[c.id]
 	if !ok || value.card != c || value.width != width || value.theme != u.Theme || value.alternate != alternate {
+		previousBytes := value.capacityBytes
 		value = cachedCardRows{card: c, width: width, theme: u.Theme, alternate: alternate, rows: workCardRows(c, width, u.Theme, alternate)}
-		cache.cardRows[c.id] = value
+		if cache.measureMemory {
+			value.capacityBytes = cardRowBytes(value.rows)
+			cache.bodyChipCardBytes += value.capacityBytes - previousBytes
+		}
 	}
+	value.seen = cache.cardFrame
+	cache.cardRows[c.id] = value
 	return value.rows
+}
+
+func (c *bodyCache) pruneCardRows() {
+	for id, row := range c.cardRows {
+		if row.seen != c.cardFrame {
+			c.bodyChipCardBytes -= row.capacityBytes
+			delete(c.cardRows, id)
+		}
+	}
+	if len(c.cardRows) == 0 {
+		c.cardRows = nil
+	}
+}
+
+func (c *bodyCache) releaseWorkCards() {
+	c.work, c.cards, c.beads = nil, nil, nil
+}
+
+// Drop the old projection, not just its validity bit. Timed chip patches,
+// work-card sources and the composer frame can still refer to its backing.
+func (c *bodyCache) releaseConversation() {
+	for _, value := range c.entries {
+		c.bodyChipCardBytes -= value.capacityBytes
+	}
+	for _, value := range c.chips {
+		c.bodyChipCardBytes -= value.capacityBytes
+	}
+	c.entries, c.chips = nil, nil
+	c.draft = cachedDraft{}
+	c.conversation = conversationCache{}
+	c.rendered = frameCache{}
+	c.index = nil
+	c.releaseWorkCards()
+}
+
+// latestVisibleSequence finds the first page needed by the tail viewport,
+// even when the conversation is currently scrolled to a different range.
+func (c *bodyCache) latestVisibleSequence(room int) sessionstore.Sequence {
+	v := &c.conversation
+	rows := v.rows
+	if room <= 0 || len(rows) == 0 || v.transcript != nil {
+		return 0
+	}
+	start := max(0, len(rows)-room)
+	var first sessionstore.Sequence
+	i := sort.Search(len(v.entryRanges), func(i int) bool { return v.entryRanges[i].end > start })
+	if i < len(v.entryRanges) && v.entryRanges[i].id.ordinal != -1 {
+		first = v.entryRanges[i].id.sequence
+	}
+	for _, row := range rows[start:] {
+		if seq := row.historyBoundary; seq != 0 && (first == 0 || seq < first) {
+			first = seq
+		}
+	}
+	return first
 }
 
 type projectionKey struct {
@@ -155,26 +238,33 @@ func (c *bodyCache) prepare(s Snapshot, u UIState) *renderIndex {
 	for _, op := range s.Operations {
 		index.operations[op.ID] = op
 	}
+	// The index above owns the current child projection. Do not let a
+	// cached card index from another view or selection hold the old Rows.
+	if c.workKey != k {
+		c.releaseWorkCards()
+	}
 	c.projection, c.index = k, index
 	return index
 }
 
 type conversationCache struct {
-	key        projectionKey
-	width      int
-	theme      Theme
-	transcript *transcriptPage
-	loading    bool
-	second     int64
-	timed      bool
-	rows       []displayRow
-	valid      bool
-	patches    []timedChips
+	key         projectionKey
+	width       int
+	theme       Theme
+	transcript  *transcriptPage
+	loading     bool
+	second      int64
+	timed       bool
+	rows        []displayRow
+	valid       bool
+	patches     []timedChips
+	entryRanges []scrollEntryRange
 }
 
 type timedChips struct {
 	start, end int
 	entry      Entry
+	rangeIndex int
 }
 
 type chipKey struct {
@@ -186,13 +276,14 @@ type resolvedReceipt struct {
 	elapsed viewer.Duration
 }
 type cachedChips struct {
-	resolved  []resolvedReceipt
-	width     int
-	theme     Theme
-	viewer    uint64
-	connected bool
-	rows      []bodyLine
-	seen      uint64
+	capacityBytes int64
+	resolved      []resolvedReceipt
+	width         int
+	theme         Theme
+	viewer        uint64
+	connected     bool
+	rows          []bodyLine
+	seen          uint64
 }
 
 func (c *bodyCache) chipRows(e Entry, s Snapshot, u UIState, l layout) ([]bodyLine, bool) {
@@ -214,7 +305,12 @@ func (c *bodyCache) chipRows(e Entry, s Snapshot, u UIState, l layout) ([]bodyLi
 	}
 	value, ok := c.chips[k]
 	if !ok || spawn && u.Viewer.Version == 0 || value.width != l.text || value.theme != u.Theme || value.viewer != version || value.connected != s.Connected || !reflect.DeepEqual(value.resolved, resolved) {
+		previousBytes := value.capacityBytes
 		value = cachedChips{resolved: resolved, width: l.text, theme: u.Theme, viewer: version, connected: s.Connected, rows: toolChips(e, s, u, l)}
+		if c.measureMemory {
+			value.capacityBytes = bodyRowBytes(value.rows) + sliceBytes(value.resolved)
+			c.bodyChipCardBytes += value.capacityBytes - previousBytes
+		}
 	}
 	value.seen = c.frame
 	c.chips[k] = value
@@ -237,6 +333,13 @@ func (c *bodyCache) conversationRows(s Snapshot, u UIState, l layout) []displayR
 				}
 				end = patch.end
 				v.patches[i].start, v.patches[i].end = start, len(rows)
+				if delta := len(chips) - (patch.end - patch.start); delta != 0 {
+					v.entryRanges[patch.rangeIndex].end += delta
+					for j := patch.rangeIndex + 1; j < len(v.entryRanges); j++ {
+						v.entryRanges[j].start += delta
+						v.entryRanges[j].end += delta
+					}
+				}
 			}
 			v.rows = append(rows, v.rows[end:]...)
 			v.second = second
@@ -245,11 +348,12 @@ func (c *bodyCache) conversationRows(s Snapshot, u UIState, l layout) []displayR
 	}
 	c.begin(l.text, u.Theme.ASCII)
 	defer c.end()
-	v.patches = nil
-	u.collect = v
-	rows := conversation(s, u, l)
-	*v = conversationCache{key: k, width: l.text, theme: u.Theme, transcript: u.Transcript, loading: u.HistoryLoading, second: second, timed: len(v.patches) > 0, rows: rows, valid: true, patches: v.patches}
-	return rows
+	next := conversationCache{key: k, width: l.text, theme: u.Theme, transcript: u.Transcript, loading: u.HistoryLoading, second: second, valid: true}
+	u.collect = &next
+	next.rows = conversation(s, u, l)
+	next.timed = len(next.patches) > 0
+	*v = next
+	return v.rows
 }
 
 type frameCache struct {
@@ -314,31 +418,63 @@ func (c *bodyCache) rememberFrame(s Snapshot, u UIState, width, height int, f Fr
 }
 
 func (c *bodyCache) begin(width int, ascii bool) {
-	if c.width != width || c.ascii != ascii || c.entries == nil {
+	if c.entries == nil {
 		c.entries = map[bodyKey]cachedBody{}
-		c.width = width
-		c.ascii = ascii
+	}
+	if c.width != width || c.ascii != ascii {
+		for key, value := range c.entries {
+			c.bodyChipCardBytes -= value.capacityBytes
+			value.rows, value.laidOut, value.capacityBytes = nil, false, 0
+			c.entries[key] = value
+		}
+		c.width, c.ascii = width, ascii
 	}
 	c.frame++
 }
 func (c *bodyCache) get(e Entry, width int, t Theme) []bodyLine {
 	k := bodyKey{e.Role, e.Text, e.PeerID, e.PeerKind, e.Code, e.Clipped, e.UnsafeLinks}
 	value, ok := c.entries[k]
-	if !ok {
+	updated := false
+	if e.Role == "agent" {
+		if !ok {
+			value.markdown = parseMarkdownEntry(e)
+		}
+		if !value.laidOut || value.plain != t.Plain || value.noColor != t.NoColor {
+			value.rows = value.markdown.layout(width, t, e.Clipped)
+			updated = true
+			value.plain, value.noColor = t.Plain, t.NoColor
+		}
+	} else if !value.laidOut {
 		value.rows = entryBody(e, width, t)
+		updated = true
 	}
+	if c.measureMemory && updated {
+		capacity := bodyRowBytes(value.rows)
+		c.bodyChipCardBytes += capacity - value.capacityBytes
+		value.capacityBytes = capacity
+	}
+	value.laidOut = true
 	value.seen = c.frame
 	c.entries[k] = value
 	return value.rows
 }
+func (c *bodyCache) draftRows(e Entry, width int, t Theme) []bodyLine {
+	k := draftKey{text: e.Text, width: width, plain: t.Plain, noColor: t.NoColor, ascii: t.ASCII, clipped: e.Clipped, unsafeLinks: e.UnsafeLinks}
+	if c.draft.key != k {
+		c.draft = cachedDraft{key: k, rows: entryBody(e, width, t)}
+	}
+	return c.draft.rows
+}
 func (c *bodyCache) end() {
 	for key, value := range c.entries {
 		if value.seen != c.frame {
+			c.bodyChipCardBytes -= value.capacityBytes
 			delete(c.entries, key)
 		}
 	}
 	for key, value := range c.chips {
 		if value.seen != c.frame {
+			c.bodyChipCardBytes -= value.capacityBytes
 			delete(c.chips, key)
 		}
 	}

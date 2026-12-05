@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"uuid"
 
 	"github.com/unreallabsai/unreal-agent/harness/authflow"
@@ -18,13 +20,15 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
+	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 )
 
 type Client struct {
-	http      *http.Client
-	transport *http.Transport
+	http          *http.Client
+	transport     *http.Transport
+	decoderMemory atomic.Pointer[decoderMemory]
 }
 
 func NewClient(socket string) *Client {
@@ -56,7 +60,20 @@ func (c *Client) Version(ctx context.Context, id session.ID) (host.ObservationVe
 	}
 	return *f.Version, nil
 }
-func (c *Client) connect(ctx context.Context, path string, q request) (*http.Response, *jsontext.Decoder, error) {
+
+// Operation returns the latest checkpoint owned by id, or fs.ErrNotExist.
+func (c *Client) Operation(ctx context.Context, id session.ID, oid operation.ID) (operation.Operation, error) {
+	f, err := c.call(ctx, "operation", request{ID: id, OperationID: oid})
+	if err != nil {
+		return operation.Operation{}, err
+	}
+	if f.Operation == nil {
+		return operation.Operation{}, errors.New("gateway: missing operation")
+	}
+	return *f.Operation, nil
+}
+
+func (c *Client) connect(ctx context.Context, path string, q request) (*http.Response, *trackedDecoder, error) {
 	body, err := json.Marshal(q)
 	if err != nil {
 		return nil, nil, err
@@ -75,12 +92,12 @@ func (c *Client) connect(ctx context.Context, path string, q request) (*http.Res
 	}
 	if response.StatusCode != 200 {
 		response.Body.Close()
-		return nil, nil, &Error{Code: "transport_failed"}
+		return nil, nil, &Error{Code: "transport_failed", Reason: httpStatus(response)}
 	}
-	scanner := jsontext.NewDecoder(response.Body)
+	scanner := c.newDecoder(response.Body, path == "subscribe")
 	return response, scanner, nil
 }
-func next(scanner *jsontext.Decoder) (frame, error) {
+func next(scanner *trackedDecoder) (frame, error) {
 	var f frame
 	value, err := scanner.ReadValue()
 	if err != nil {
@@ -100,6 +117,7 @@ func (c *Client) call(ctx context.Context, path string, q request) (frame, error
 		return frame{}, err
 	}
 	defer response.Body.Close()
+	defer scanner.release()
 	return next(scanner)
 }
 func (c *Client) Open(ctx context.Context, mode host.Mode, id session.ID) (host.View, error) {
@@ -123,12 +141,41 @@ func (c *Client) Inspect(ctx context.Context, id session.ID, after sessionstore.
 	return *f.View, nil
 }
 
+// ObserveSession registers one read-only attachment until cancel or ctx ends.
+// It is separate from Subscribe, whose terminal frame still ends that stream.
+func (c *Client) ObserveSession(ctx context.Context, id session.ID) (func(), error) {
+	ctx, cancel := context.WithCancel(ctx)
+	response, decoder, err := c.connect(ctx, "observe-session", request{ID: id})
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	_, err = next(decoder)
+	decoder.release()
+	if err != nil {
+		cancel()
+		response.Body.Close()
+		var e *Error
+		if errors.As(err, &e) && e.Code == "unknown_method" {
+			return nil, errors.ErrUnsupported
+		}
+		return nil, err
+	}
+	closeStream := sync.OnceFunc(func() { cancel(); response.Body.Close() })
+	go func() {
+		defer closeStream()
+		_, _ = io.Copy(io.Discard, response.Body)
+	}()
+	return closeStream, nil
+}
+
 func (c *Client) ObservePages(ctx context.Context, id session.ID, recent int, consume func(host.View) error) error {
 	response, scanner, err := c.connect(ctx, "observation", request{ID: id, Limit: recent})
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
+	defer scanner.release()
 	for {
 		f, err := next(scanner)
 		if err != nil {
@@ -184,6 +231,7 @@ func (c *Client) Subscribe(ctx context.Context, id session.ID, after sessionstor
 	}
 	first, err := next(scanner)
 	if err != nil || first.View == nil {
+		scanner.release()
 		response.Body.Close()
 		cancel()
 		if err == nil {
@@ -194,16 +242,16 @@ func (c *Client) Subscribe(ctx context.Context, id session.ID, after sessionstor
 	events := make(chan host.Event, max(1, capacity))
 	var once sync.Once
 	closeStream := func() { once.Do(func() { cancel(); response.Body.Close() }) }
-	go func() {
-		running := first.View.Running
+	go func(generation string, running bool) {
 		defer close(events)
+		defer scanner.release()
 		defer closeStream()
 		for {
 			f, e := next(scanner)
 			if e != nil {
 				if child.Err() == nil && running {
 					select {
-					case events <- host.Event{Generation: first.View.Generation, Kind: "disconnected"}:
+					case events <- host.Event{Generation: generation, Kind: "disconnected"}:
 					case <-child.Done():
 					}
 				}
@@ -221,7 +269,7 @@ func (c *Client) Subscribe(ctx context.Context, id session.ID, after sessionstor
 				return
 			}
 		}
-	}()
+	}(first.View.Generation, first.View.Running)
 	return host.Subscription{Initial: *first.View, Events: events, Cancel: closeStream}, nil
 }
 func (c *Client) Methods(ctx context.Context) ([]authflow.Support, error) {
@@ -247,10 +295,7 @@ func (c *Client) ListCredentials(ctx context.Context) ([]credential.Metadata, er
 	return f.Entries, e
 }
 
-// Extension carries one JSON value to the owner-installed extension.
-// That extension defines its own typed protocol; this transport neither reads
-// Session files nor grants access to arbitrary child owners.
-func (c *Client) Extension(ctx context.Context, value jsontext.Value) (jsontext.Value, error) {
+func (c *Client) connectExtension(ctx context.Context, value jsontext.Value) (*http.Response, error) {
 	if !value.IsValid() {
 		return nil, &Error{Code: "invalid_extension_request"}
 	}
@@ -267,10 +312,28 @@ func (c *Client) Extension(ctx context.Context, value jsontext.Value) (jsontext.
 		}
 		return nil, &Error{Code: "disconnected"}
 	}
-	defer response.Body.Close()
 	if response.StatusCode != http.StatusOK {
-		return nil, &Error{Code: "extension_failed"}
+		response.Body.Close()
+		return nil, &Error{Code: "extension_failed", Reason: httpStatus(response)}
 	}
+	return response, nil
+}
+
+// httpStatus names a refused request's status, such as a path the socket does
+// not serve (404), without the server's text.
+func httpStatus(response *http.Response) string {
+	return "HTTP " + strconv.Itoa(response.StatusCode)
+}
+
+// Extension carries one JSON value to the owner-installed extension.
+// That extension defines its own typed protocol; this transport neither reads
+// Session files nor grants access to arbitrary child owners.
+func (c *Client) Extension(ctx context.Context, value jsontext.Value) (jsontext.Value, error) {
+	response, err := c.connectExtension(ctx, value)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
 	result, err := io.ReadAll(response.Body)
 	if err != nil {
 		return nil, &Error{Code: "invalid_extension_frame"}
@@ -279,4 +342,32 @@ func (c *Client) Extension(ctx context.Context, value jsontext.Value) (jsontext.
 		return nil, &Error{Code: "invalid_extension_frame"}
 	}
 	return result, nil
+}
+
+// ExtensionPages consumes the JSON values of one extension response in order.
+// Each value is valid only during consume. The extension protocol determines
+// whether the sequence read before EOF is a complete reply.
+func (c *Client) ExtensionPages(ctx context.Context, value jsontext.Value, consume func(jsontext.Value) error) error {
+	response, err := c.connectExtension(ctx, value)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	decoder := c.newDecoder(response.Body, false)
+	defer decoder.release()
+	for {
+		page, err := decoder.ReadValue()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return &Error{Code: "invalid_extension_frame"}
+		}
+		if err := consume(page); err != nil {
+			return err
+		}
+	}
 }

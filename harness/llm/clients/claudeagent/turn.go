@@ -94,8 +94,9 @@ func newTurn(ctx context.Context, cancel context.CancelFunc, opt llm.RequestOpti
 func (t *turn) recordSubscriptionUsage(f frame, model llm.Model) {
 	info := f.RateLimitInfo
 	u := llm.SubscriptionUsage{}
-	switch info.Window {
-	case "five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "overage":
+	switch {
+	case info.Window == "five_hour", info.Window == "seven_day", info.Window == "overage",
+		llm.ClaudeWeeklyModel(info.Window) != "":
 		u.Window = info.Window
 	}
 	switch info.Status {
@@ -259,12 +260,10 @@ func (t *turn) handle(f frame) *frame {
 				t.text = append(t.text, llm.Item{ProviderID: itemPrefix + m.ID + "/" + strconv.Itoa(t.seq), Type: llm.ItemMessage, OutputLimit: limited, Data: llm.Message{Role: llm.RoleAssistant, Text: b.Text}})
 				t.mu.Unlock()
 			case "tool_use":
+				// The running tool is not echoed into the progress text: the
+				// chat counts it in the background line (user, 2026-12-01).
 				if b.Name != "Bash" {
 					t.startNativeTool(b.ID, b.Name)
-				}
-				if t.opt.Progress != nil {
-					subject := t.callSubject(b.Name, b.Input)
-					t.opt.Progress(llm.Progress{Attempt: 1, Delta: "\n› " + subject + "\n"})
 				}
 			}
 		}
@@ -335,17 +334,6 @@ func (t *turn) handle(f frame) *frame {
 		return &f
 	}
 	return nil
-}
-
-// callSubject names one tool call in the progress stream. Claude's Agent calls
-// show the model and the task instead of their JSON input; every other call
-// keeps approvalSubject's text.
-func (t *turn) callSubject(name string, input jsontext.Value) string {
-	if name == "Agent" {
-		return agentCallSubject(input)
-	}
-	_, scope := approvalSubject(name, input)
-	return scope
 }
 
 func (t *turn) approve(id string, req controlRequest) {

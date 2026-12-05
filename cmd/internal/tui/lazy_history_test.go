@@ -304,9 +304,10 @@ func TestLazyHistorySummaryKeepsBackgroundTopologyAndReceipts(t *testing.T) {
 	if !reflect.DeepEqual(cards, otherCards) || !reflect.DeepEqual(beads, otherBeads) || !reflect.DeepEqual(marksFor(u, s), marksFor(u, empty)) || !reflect.DeepEqual(attentionBand(s, u, makeLayout(120, 32)), attentionBand(empty, u, makeLayout(120, 32))) {
 		t.Fatal("topology depends on loaded transcript")
 	}
+	// A tail that starts in a background turn still shows the main agent's text.
 	text := chatText(s, u, 120)
-	if strings.Contains(text, "entry-") || !strings.Contains(text, "裏") {
-		t.Fatal("omitted peer prefix exposed background text", text)
+	if !strings.Contains(text, "entry-2872") || !strings.Contains(text, "entry-2999") || strings.Contains(text, "裏の作業") {
+		t.Fatal("background tail hid the main agent's text", text)
 	}
 	// A status beyond an older page must restore its chip linkage and elapsed time.
 	entries := entriesFor(host.HistoryItem{Sequence: 1, Kind: sessionstore.ItemModelResponse, Data: sessionstore.ModelResponse{Response: llm.Response{Output: []llm.Item{{Type: llm.ItemToolCall, Data: llm.ToolCall{CallID: "call", Name: "Read"}}}}}})
@@ -387,9 +388,9 @@ func TestBackgroundWorkPrefixStableAcrossLoadedRangeAndLiveAppend(t *testing.T) 
 	for i := range 300 {
 		id := session.TurnID(fmt.Sprintf("t-%d", i))
 		prefix.Turns = append(prefix.Turns, id)
-		entries = append(entries, Entry{Sequence: sessionstore.Sequence(i + 2), Role: "agent", Text: "background body", TurnID: id, Calls: []Receipt{{Name: "Read"}}})
+		entries = append(entries, Entry{Sequence: sessionstore.Sequence(i + 2), Role: "agent", TurnID: id, Calls: []Receipt{{Name: "Read"}}})
 	}
-	s := Snapshot{ID: "s", Connected: true, Running: true, LazyHistory: true, HistoryBackground: true, HistoryWorkPrefix: prefix, TailBackground: true, Entries: append([]Entry(nil), entries[len(entries)-128:]...)}
+	s := Snapshot{ID: "s", Connected: true, Running: true, LazyHistory: true, HistoryWorkPrefix: prefix, TailBackground: true, Entries: append([]Entry(nil), entries[len(entries)-128:]...)}
 	u := UIState{Theme: Theme{Plain: true}, Viewer: viewer.PanelSnapshot{ParentID: "s", Rows: []viewer.Row{{ID: "child", ParentID: "s", CreatedAt: time.Unix(1, 0)}}}}
 	row := func(s Snapshot) string {
 		for _, line := range strings.Split(chatText(s, u, 160), "\n") {
@@ -406,7 +407,6 @@ func TestBackgroundWorkPrefixStableAcrossLoadedRangeAndLiveAppend(t *testing.T) 
 	}
 	all := s
 	all.HistoryWorkPrefix = nil
-	all.HistoryBackground = false
 	all.Entries = entries
 	if row(all) != limited {
 		t.Fatal("background totals depend on loaded range", row(all), limited)

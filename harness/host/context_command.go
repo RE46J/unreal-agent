@@ -184,34 +184,35 @@ type previousTail struct{ locators *[]record.Locator }
 func (s *Session) beginRecordRead(action string) (sessionstore.RecordRead, previousTail) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	read := sessionstore.RecordRead{Action: action, After: sessionstore.Sequence(len(s.items))}
-	for i := len(s.items) - 1; i >= 0; i-- {
-		switch v := s.items[i].Data.(type) {
-		case sessionstore.Fork:
-			return read, previousTail{}
-		case session.Turn:
-			if v.ContextStrategy != "" && v.ContextStrategy != contextengine.WindowThreeLayer {
-				return read, previousTail{}
-			}
-		case sessionstore.HostRecord:
-			if c := v.Context; c != nil {
-				switch c.Kind {
-				case sessionstore.ContextWindowStart, sessionstore.ContextWindowFallback, "summary", "header":
-					return read, previousTail{}
-				case sessionstore.ContextWindowBoundary:
-					if c.Window != nil && c.Window.Tail != nil {
-						return read, previousTail{c.Window.Tail.Previous}
-					}
-					return read, previousTail{}
-				case "provider_conversation":
-					if c.Conversation != nil && c.Conversation.Compacted {
-						return read, previousTail{}
-					}
+	return sessionstore.RecordRead{Action: action, After: s.lastItem}, s.previousRecordTail
+}
+
+// Forward projection of the current context window's evidence-read baseline.
+func (s *Session) observeRecordTail(item sessionstore.Item) {
+	switch v := item.Data.(type) {
+	case sessionstore.Fork:
+		s.previousRecordTail = previousTail{}
+	case session.Turn:
+		if v.ContextStrategy != "" && v.ContextStrategy != contextengine.WindowThreeLayer {
+			s.previousRecordTail = previousTail{}
+		}
+	case sessionstore.HostRecord:
+		if c := v.Context; c != nil {
+			switch c.Kind {
+			case sessionstore.ContextWindowStart, sessionstore.ContextWindowFallback, "summary", "header":
+				s.previousRecordTail = previousTail{}
+			case sessionstore.ContextWindowBoundary:
+				s.previousRecordTail = previousTail{}
+				if c.Window != nil && c.Window.Tail != nil {
+					s.previousRecordTail = previousTail{c.Window.Tail.Previous}
+				}
+			case "provider_conversation":
+				if c.Conversation != nil && c.Conversation.Compacted {
+					s.previousRecordTail = previousTail{}
 				}
 			}
 		}
 	}
-	return read, previousTail{}
 }
 
 func (p previousTail) hits(locators []record.Locator) *int64 {

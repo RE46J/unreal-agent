@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // /copy puts exactly what /export writes on the clipboard: the latest response
@@ -40,6 +41,30 @@ func TestCopyMatchesExportAndUsesOSC52(t *testing.T) {
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSuffix(strings.TrimPrefix(sequence, "\x1b]52;c;"), "\x07"))
 	if err != nil || string(decoded) != all {
 		t.Fatal("clipboard payload does not round-trip", err)
+	}
+
+	before := f.inspects
+	source, runes, err := prepareConversationCopy(t.Context(), f, "s", throughHistory(f), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamed bytes.Buffer
+	writeErr := writeClipboardFrom(&streamed, source)
+	closeErr := source.Close()
+	if writeErr != nil || closeErr != nil {
+		t.Fatalf("clipboard stream: write=%v, close=%v", writeErr, closeErr)
+	}
+	if f.inspects-before != 6 { // Six records, two per page, across two passes.
+		t.Fatalf("wrong number of canonical pages for streaming copy: %d", f.inspects-before)
+	}
+	payload, ok := strings.CutPrefix(streamed.String(), "\x1b]52;c;")
+	payload, ended := strings.CutSuffix(payload, "\x07")
+	decoded, err = base64.StdEncoding.DecodeString(payload)
+	if !ok || !ended || err != nil || streamed.String() != clipboardSequence(string(decoded)) {
+		t.Fatal("streamed bytes are not the same OSC 52 encoding", err)
+	}
+	if stamp.ReplaceAllString(string(decoded), "") != stamp.ReplaceAllString(all, "") || utf8.RuneCount(decoded) != runes {
+		t.Fatal("streamed copy differs from export bytes or rune count", runes)
 	}
 }
 

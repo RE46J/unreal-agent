@@ -32,7 +32,7 @@ func (adapter *adapter) exchange(ctx context.Context, body []byte, cacheKey stri
 		ctx = context.WithValue(ctx, attemptKey{}, uint64(attempt))
 		request := adapter.remoteRequest(body, cacheKey)
 		result := adapter.exchangeAttempt(ctx, request, events)
-		if observe != nil && len(result.headers) > 0 {
+		if observe != nil && result.status != 0 {
 			observe(result.headers)
 		}
 		limit := adapter.maxAttempts

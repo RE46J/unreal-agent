@@ -385,7 +385,8 @@ func TestOrchestrationShowsOnlyWhatRuns(t *testing.T) {
 	}
 }
 
-// Background entries form one aggregate, until the agent marks a human report.
+// Children's messages fold into the background line; the main agent's text
+// stays in the chat in background turns, with or without a marker (12/05).
 func TestBackgroundTurnsFoldInTheChat(t *testing.T) {
 	s, u := idleSnapshot(), plainUI()
 	s.Entries = []Entry{
@@ -398,12 +399,15 @@ func TestBackgroundTurnsFoldInTheChat(t *testing.T) {
 		{Role: "agent", Text: "【報告】認証のテストが完成しました。\n12件すべて成功。"},
 	}
 	text := frameText(RenderFrame(s, u, 120, 40))
-	for _, want := range []string{"設計を書いて実装統括に渡しました。", "┄ 裏の作業  0ターン · ツール0回", "【報告】認証のテストが完成しました。", "12件すべて成功。"} {
+	for _, want := range []string{"設計を書いて実装統括に渡しました。", "┄ 裏の作業  0ターン · ツール0回", "有効期限は1時間と回答しました。", "理由は設計書のとおり。", "【報告】認証のテストが完成しました。", "12件すべて成功。"} {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q:\n%s", want, text)
 		}
 	}
-	for _, hidden := range []string{"Child is ready", "理由は設計書のとおり。", "詳しくは…", "質問: トークンの有効期限は?", "有効期限は1時間と回答しました。", "Child ended: completed"} {
+	if strings.Count(text, "裏の作業") != 2 {
+		t.Fatalf("each child message run folds on its own:\n%s", text)
+	}
+	for _, hidden := range []string{"Child is ready", "詳しくは…", "質問: トークンの有効期限は?", "Child ended: completed"} {
 		if strings.Contains(text, hidden) {
 			t.Fatalf("background detail %q shown:\n%s", hidden, text)
 		}

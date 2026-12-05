@@ -106,6 +106,11 @@ type builder struct {
 	lastHumanInput          windowRequest
 	windowTurn              windowTurn
 	deliveredThrough        string
+	// A child's task and the later messages from the same parent handle.
+	// Rebuilt windows keep these units, so a child need not search the
+	// record for its own instructions.
+	parentPeer         struct{ sender, handle string }
+	parentInstructions map[string]bool
 }
 
 var _ Builder = (*builder)(nil)
@@ -191,14 +196,35 @@ func (current *builder) ProjectPeerMessage(peer inbox.PeerMessage) (string, erro
 		return text, nil
 	}
 	ref := current.sourceRef()
+	var task bool
 	if input, ok := current.source.Data.(inbox.Input); ok && input.Kind == inbox.InputPeer {
 		ref.OperationID = peer.Handle
 		if strings.HasPrefix(peer.Sender, "child-") {
 			ref.ChildID = peer.Sender
 		}
+		task = strings.HasPrefix(string(input.ID), inbox.TaskInputPrefix)
 	}
-	current.addUnitChecked(item, contextengine.ChildResult, contextengine.Pin, true, "", ref)
+	unit, _, _ := current.addUnitChecked(item, contextengine.ChildResult, contextengine.Pin, true, "", ref)
+	current.noteParentInstruction(unit, task, peer)
 	return text, nil
+}
+
+// noteParentInstruction marks the task and the later messages its parent
+// sends to the same handle. Messages and notices from this Session's own
+// children carry their own handles and stay ordinary history.
+func (current *builder) noteParentInstruction(unit string, task bool, peer inbox.PeerMessage) {
+	if unit == "" || peer.Kind != "message" {
+		return
+	}
+	if task {
+		current.parentPeer.sender, current.parentPeer.handle = peer.Sender, peer.Handle
+	} else if current.parentPeer.handle == "" || peer.Sender != current.parentPeer.sender || peer.Handle != current.parentPeer.handle {
+		return
+	}
+	if current.parentInstructions == nil {
+		current.parentInstructions = make(map[string]bool)
+	}
+	current.parentInstructions[unit] = true
 }
 
 func formatPeerMessage(peer inbox.PeerMessage, legacy bool) (string, error) {

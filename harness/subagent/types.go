@@ -198,18 +198,22 @@ func DecodePlan(op operation.Operation) (Plan, error) {
 	if err != nil {
 		return Plan{}, err
 	}
-	if state.Plan.Type != PlanType || state.Plan.Version != PlanVersion {
+	return decodePlan(op.ID, state.Plan)
+}
+
+func decodePlan(op operation.ID, plan operation.RemoteJobPlan) (Plan, error) {
+	if plan.Type != PlanType || plan.Version != PlanVersion {
 		return Plan{}, operation.ErrUnsupported
 	}
 	var p Plan
-	if err = json.Unmarshal(state.Plan.Data, &p, json.RejectUnknownMembers(true)); err != nil {
+	if err := json.Unmarshal(plan.Data, &p, json.RejectUnknownMembers(true)); err != nil {
 		return p, fmt.Errorf("invalid subagent plan encoding")
 	}
-	if err = p.Validate(); err != nil {
+	if err := p.Validate(); err != nil {
 		return p, err
 	}
 	if p.Action == "start" {
-		id := ChildID(p.ParentID, op.ID)
+		id := ChildID(p.ParentID, op)
 		if p.ChildID != "" && p.ChildID != id {
 			return p, fmt.Errorf("child identity mismatch")
 		}
@@ -291,7 +295,7 @@ func (c ChildConfig) InitialInput() inbox.Input {
 		text = c.Brief.Render(c.Task)
 	}
 	data, _ := json.Marshal(inbox.PeerMessage{Version: 1, Sender: string(c.ParentID), Target: string(c.ChildID), Handle: string(c.OperationID), Kind: "message", Text: text})
-	return inbox.Input{ID: inbox.ID("task:" + string(c.OperationID)), Kind: inbox.InputPeer, Payload: data}
+	return inbox.Input{ID: inbox.ID(inbox.TaskInputPrefix + string(c.OperationID)), Kind: inbox.InputPeer, Payload: data}
 }
 
 func (p Plan) Title() string {

@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -28,15 +29,16 @@ func walkCopyMessages(ctx context.Context, r Reader, id session.ID, through sess
 	})
 }
 
+// The walker copies the conversation: the user's input and the main agent's
+// public text, including turns that a child's message started. Compaction
+// turns are not part of the conversation.
 type copyMessageWalker struct {
-	internal   map[session.TurnID]bool
-	background bool
+	internal map[session.TurnID]bool
 }
 
 func copyPageWalker(page host.HistoryPage) copyMessageWalker {
-	w := copyMessageWalker{internal: map[session.TurnID]bool{}, background: page.Background}
+	w := copyMessageWalker{internal: map[session.TurnID]bool{}}
 	if c := page.CopyContext; c != nil {
-		w.background = c.Background
 		for _, turn := range c.InternalTurns {
 			w.internal[turn] = true
 		}
@@ -49,28 +51,21 @@ func (w *copyMessageWalker) apply(item host.HistoryItem, visit func(MessageChoic
 		if text == "" {
 			return
 		}
-		first, _, _ := strings.Cut(text, "\n")
-		visit(MessageChoice{Sequence: item.Sequence, Part: part, Role: role, Preview: strings.Clone(clipBytes(first, 240))}, text)
+		visit(MessageChoice{Sequence: item.Sequence, Part: part, Role: role}, text)
 	}
 	switch data := item.Data.(type) {
 	case session.Turn:
 		w.internal[data.ID] = data.Type == session.TurnCompaction
 	case inbox.Input:
 		if data.Kind == inbox.InputExternal {
-			w.background = false
 			emit(0, "You", publicUserText(data))
-		}
-		if data.Kind == inbox.InputPeer {
-			if peer, err := data.DecodePeerMessage(); err != nil || !quietPeerKind(peer.Kind) {
-				w.background = true
-			}
 		}
 	case sessionstore.ModelResponse:
 		if w.internal[data.TurnID] || publicAgentText(data) == "" {
 			break
 		}
 		for part, output := range data.Response.Output {
-			if message, ok := publicAgentPart(output); ok && (!w.background || forHuman(message.Text)) {
+			if message, ok := publicAgentPart(output); ok {
 				emit(part, "Agent", exportText(message.Text))
 			}
 		}
@@ -87,7 +82,11 @@ type copyPage struct {
 // the beginning; live appends cannot change an already opened copy picker.
 func loadCopyPage(ctx context.Context, r Reader, id session.ID, before sessionstore.Sequence) (copyPage, error) {
 	var page copyPage
-	collect := func(choice MessageChoice, _ string) { page.messages = append(page.messages, choice) }
+	collect := func(choice MessageChoice, text string) {
+		first, _, _ := strings.Cut(text, "\n")
+		choice.Preview = strings.Clone(clipBytes(first, 240))
+		page.messages = append(page.messages, choice)
+	}
 	if backward, ok := r.(BackwardReader); ok {
 		for {
 			v, err := backward.InspectBefore(ctx, id, before, historyPageItems)
@@ -194,24 +193,55 @@ func loadCopyPicker(ctx context.Context, r Reader, id session.ID, through sessio
 }
 
 func copyPickerText(ctx context.Context, r Reader, id session.ID, p *Picker) (string, error) {
-	if p.copyAll() {
-		var bodies []string
-		err := walkCopyMessages(ctx, r, id, p.CopyThrough, func(choice MessageChoice, text string) {
-			bodies = append(bodies, "## "+choice.Role+"\n\n"+text)
-		})
-		if err != nil {
-			return "", exportFailure(ctx, err, "history_unavailable")
-		}
-		if len(bodies) == 0 {
-			return "", &ExportError{Code: "no_conversation"}
-		}
-		if len(bodies) == 1 {
-			_, text, _ := strings.Cut(bodies[0], "\n\n")
-			return text, nil
-		}
-		return strings.Join(bodies, "\n\n"), nil
+	if !p.copyAll() {
+		return CopyMessagesText(ctx, r, id, p.copySelection())
 	}
-	return CopyMessagesText(ctx, r, id, p.copySelection())
+	var text strings.Builder
+	start, err := writePickerConversation(ctx, r, id, p.CopyThrough, &text)
+	if err != nil {
+		return "", err
+	}
+	return text.String()[start:], nil
+}
+
+// Stage the first heading with the body without buffering the first message or
+// making a second pass. A one-message result starts just after that heading.
+func writePickerConversation(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence, w io.Writer) (start int, err error) {
+	var messages, firstBody int
+	var writeErr error
+	walker := copyMessageWalker{internal: map[session.TurnID]bool{}}
+	write := func(choice MessageChoice, text string) {
+		if writeErr != nil {
+			return
+		}
+		heading := "## " + choice.Role + "\n\n"
+		if messages == 0 {
+			firstBody = len(heading)
+		} else {
+			heading = "\n\n" + heading
+		}
+		messages++
+		if _, writeErr = io.WriteString(w, heading); writeErr == nil {
+			_, writeErr = io.WriteString(w, text)
+		}
+	}
+	if err := readHistory(ctx, r, id, 0, through, func(item host.HistoryItem) bool {
+		walker.apply(item, write)
+		return writeErr == nil
+	}); err != nil {
+		return 0, exportFailure(ctx, err, "history_unavailable")
+	}
+	if writeErr != nil {
+		return 0, writeErr
+	}
+	switch messages {
+	case 0:
+		return 0, &ExportError{Code: "no_conversation"}
+	case 1:
+		return firstBody, nil
+	default:
+		return 0, nil
+	}
 }
 
 func loadOlderCopyPicker(ctx context.Context, r Reader, id session.ID, p *Picker, delta int) (*Picker, error) {

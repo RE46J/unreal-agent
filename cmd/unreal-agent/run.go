@@ -24,6 +24,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/session"
+	"github.com/unreallabsai/unreal-agent/harness/subagent"
 	"github.com/unreallabsai/unreal-agent/internal/buildfeatures"
 )
 
@@ -76,9 +77,13 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if *path == "" || *directory == "" || *socket == "" || flags.NArg() != 0 {
 			return errors.New("serve requires --config, --session-directory and --socket")
 		}
+		if args[0] == "serve" {
+			configureHostMemory(ctx)
+		}
 		if args[0] == "exec" && (*promptFile == "" || *sessionID == "" || !permission.Mode(*mode).Valid()) {
 			return errors.New("exec requires --prompt-file, --session and a valid --permission-mode")
 		}
+		setHeapProfileSource(ctx, heapRoleHost, nil)
 		config, err := readServeConfiguration(*path)
 		if err != nil {
 			return err
@@ -297,6 +302,13 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			return err
 		}
 		defer owner.Close()
+		setHeapProfileSource(ctx, heapRoleHost, func(out *heapProfileSidecar) {
+			snapshot := owner.MemorySnapshot()
+			usage := subagent.UsageMemorySnapshot()
+			out.Host = &heapHostStats{MemorySnapshot: snapshot, Gateway: gateway.FrameMemorySnapshot(), Usage: usage}
+			out.LongestLockNS = max(snapshot.LongestLockNS, usage.LongestLockNS)
+		})
+		defer setHeapProfileSource(ctx, heapRoleHost, nil)
 		fmt.Fprintln(output, "Local Host starting; attach clients may disconnect without stopping sessions.")
 		workspace, err := filepath.Abs(config.Runtime.Workspace)
 		if err != nil {
@@ -329,6 +341,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		client := gateway.NewClient(*socket)
 		defer client.Close()
+		profileTUIClient(ctx, client)
 		var view host.View
 		var err error
 		switch *mode {

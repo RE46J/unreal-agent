@@ -49,7 +49,7 @@ func statisticsBar(s Snapshot, u UIState, l layout) line {
 		return out
 	}
 	windows := subscriptionWindows(s, u)
-	compact := subscriptionBar(windows, u.Theme, math.MaxInt, 0)
+	compact := subscriptionBar(windows, u.Theme, math.MaxInt)
 	for _, optional := range []*line{&cache, &speedBars, &contextBar} {
 		if build().width()+compact.width() > l.width {
 			*optional = nil
@@ -58,7 +58,7 @@ func statisticsBar(s Snapshot, u UIState, l layout) line {
 	out := build()
 	room := l.width - out.width()
 	if room != compact.width() {
-		compact = subscriptionBar(windows, u.Theme, room, room-compact.width())
+		compact = subscriptionBar(windows, u.Theme, room)
 	}
 	spend := spendBar(u.Spend, u.Theme, room-compact.width())
 	return joined(out, compact, spend).clip(l.width)

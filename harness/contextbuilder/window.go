@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -324,18 +325,38 @@ func (b *builder) prepareWindow(ctx context.Context, persist func(sessionstore.C
 	var l2 llm.Item
 	var after, head int64
 	var recent int
-	// Prefer the last-user tail, then the in-flight turn. An exceptionally
-	// long turn can also displace its already-delivered batches to L3.
-	for _, through := range slices.Compact([]string{preferred, minimum, b.lastUnit}) {
+	measure := func(through string) error {
 		tail = b.selectWindowTail(units, groups, through)
 		b.renderWindowTail(&tail, excerpt, nil, false)
+		var err error
 		l2, recent, err = b.fitWindowState(state, b.windowStateHeading(tail.omittedThrough), l2Target)
 		if err != nil {
-			return false, err
+			return err
 		}
 		after, head = b.sizeWindow(headTokens, l2, tail)
-		if after <= target {
-			break
+		return nil
+	}
+	// Prefer the last-user tail. If it does not fit, keep the newest complete
+	// batches before falling back to the in-flight turn, then required units only.
+	if err := measure(preferred); err != nil {
+		return false, err
+	}
+	if after > target && preferred < minimum {
+		if err := b.fitRecentWindow(units, groups, preferred, minimum, excerpt, target-headTokens, func(through string) (bool, error) {
+			err := measure(through)
+			return after <= target, err
+		}); err != nil {
+			return false, err
+		}
+		if after > target {
+			if err := measure(minimum); err != nil {
+				return false, err
+			}
+		}
+	}
+	if after > target && tail.through != b.lastUnit {
+		if err := measure(b.lastUnit); err != nil {
+			return false, err
 		}
 	}
 	requiredInput, requiredTail := after, after-head
@@ -549,6 +570,66 @@ func (b *builder) undeliveredWindowInput(u contextengine.Unit) bool {
 		(u.Kind == contextengine.UserMessage || u.Kind == contextengine.ChildResult)
 }
 
+// keptWindowInput is an input that every rebuilt window keeps in L1: one still
+// queued for delivery, or this child's task and its parent's later messages.
+func (b *builder) keptWindowInput(u contextengine.Unit) bool {
+	return b.undeliveredWindowInput(u) || u.Class != contextengine.Omit && b.parentInstructions[u.ID]
+}
+
+// fitRecentWindow tries the longest suffix first, without cutting through a
+// response and its receipts. A linear tail-size pass skips impossible cuts;
+// the complete projection (including the cut's L2 heading) decides what fits.
+func (b *builder) fitRecentWindow(units []contextengine.Unit, required map[string]bool, preferred, minimum string, excerpt int, bodyBudget int64, fits func(string) (bool, error)) error {
+	first := sort.Search(len(units), func(i int) bool { return units[i].ID > preferred })
+	end := sort.Search(len(units), func(i int) bool { return units[i].ID > minimum })
+	if end-first < 2 {
+		return nil // no cuts strictly between the preferred and minimum cuts
+	}
+	seen := maps.Clone(required)
+	var prompt windowPromptSize
+	var tokens int64
+	var cuts []string
+	for i := len(units) - 1; i >= first; i-- {
+		u := units[i]
+		if u.Class == contextengine.Omit {
+			continue
+		}
+		// The cut changes selection only when it drops an optional input,
+		// ungrouped item, or the newest unit of an optional response group.
+		// selectWindowTail includes earlier members when a group crosses the cut.
+		drops := !b.keptWindowInput(u)
+		if u.Group != "" {
+			drops = !seen[u.Group]
+			seen[u.Group] = true
+		}
+		if drops && u.ID < minimum {
+			cuts = append(cuts, u.ID)
+		}
+
+		// Count u after considering its cut: the raw suffix at that cut
+		// excludes u even if u by itself would consume the whole budget.
+		items := b.renderUnit(u, excerpt, nil)
+		if b.windowPrompt != nil {
+			prompt.add(b.measureWindowPrompt(items))
+			if prompt.lines > 0 {
+				tokens = prompt.tokens()
+			}
+		} else {
+			tokens += b.tokenEstimator().Items(items)
+		}
+		if tokens > bodyBudget {
+			break // every earlier cut contains at least this raw suffix
+		}
+	}
+	for _, cut := range slices.Backward(cuts) {
+		fit, err := fits(cut)
+		if err != nil || fit {
+			return err
+		}
+	}
+	return nil
+}
+
 func (b *builder) selectWindowTail(units []contextengine.Unit, required map[string]bool, through string) windowTail {
 	groups := maps.Clone(required)
 	for _, u := range units {
@@ -562,7 +643,7 @@ func (b *builder) selectWindowTail(units []contextengine.Unit, required map[stri
 			continue
 		}
 		if u.ID <= through {
-			if !groups[u.Group] && !b.undeliveredWindowInput(u) {
+			if !groups[u.Group] && !b.keptWindowInput(u) {
 				tail.omittedThrough = max(tail.omittedThrough, u.Source.Sequence)
 				continue
 			}

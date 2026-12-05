@@ -5,6 +5,8 @@ package tui
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -36,51 +38,57 @@ type Snapshot struct {
 	LastUserAt        time.Time
 	// Version changes for every local projection update, including permissions,
 	// connection state and progress that need not change the Host revision.
-	Version                           uint64
-	Permissions                       permission.ModeSnapshot
-	ID                                session.ID
-	Generation                        string
-	Revision                          uint64
-	After                             sessionstore.Sequence
-	Running, Connected                bool
-	Status                            string
-	Failure                           string
-	OfflineSince                      time.Time
-	Entries                           []Entry
-	OlderDropped                      bool
-	LazyHistory                       bool
-	HistoryFirst                      sessionstore.Sequence
-	HistoryBackground, TailBackground bool
-	LatestKind                        sessionstore.ItemKind
-	LatestAt                          time.Time
-	Operations                        []operation.Operation
-	Progress                          *host.Progress
-	LastGeneration                    *llm.GenerationStatistics
-	SpeedHistory                      []llm.GenerationStatistics
-	SubscriptionUsage                 llm.SubscriptionObservations
-	CacheLatest, CacheTotal           viewer.Usage
-	WaitingForModel                   bool
-	MainInterrupted                   bool
-	Selection                         *sessionstore.RuntimeSelection
-	PendingSelection                  *sessionstore.RuntimeSelection
-	ContextPackage                    *contextengine.Diagnostics
-	TurnID                            session.TurnID // observed canonical turn, for frontend topology
-	Workspace                         string         // immutable Session configuration, for filename completion only
+	Version                 uint64
+	Permissions             permission.ModeSnapshot
+	ID                      session.ID
+	Generation              string
+	Revision                uint64
+	After                   sessionstore.Sequence
+	Running, Connected      bool
+	Status                  string
+	Failure                 string
+	OfflineSince            time.Time
+	Entries                 []Entry
+	OlderDropped            bool
+	LazyHistory             bool
+	HistoryFirst            sessionstore.Sequence
+	TailBackground          bool
+	LatestKind              sessionstore.ItemKind
+	LatestAt                time.Time
+	Operations              []operation.Operation
+	operationReasons        map[operation.ID]string
+	Progress                *host.Progress
+	progressUnsafeLinks     bool
+	LastGeneration          *llm.GenerationStatistics
+	SpeedHistory            []llm.GenerationStatistics
+	SubscriptionUsage       llm.SubscriptionObservations
+	CacheLatest, CacheTotal viewer.Usage
+	WaitingForModel         bool
+	MainInterrupted         bool
+	Selection               *sessionstore.RuntimeSelection
+	PendingSelection        *sessionstore.RuntimeSelection
+	ContextPackage          *contextengine.Diagnostics
+	TurnID                  session.TurnID // observed canonical turn, for frontend topology
+	Workspace               string         // immutable Session configuration, for filename completion only
 }
 type Model struct {
 	mu                    sync.Mutex
+	memory                *memoryState
 	state                 Snapshot
 	completedEpoch        uint64
 	hasCompletedEpoch     bool
 	seenEpoch             uint64
 	analysis              *analysis.Accumulator
-	analysisMu            sync.Mutex
-	analysisTree          *analysis.Tree
+	operationAnalysis     *analysis.Accumulator
 	toolScopes            llm.ToolScopes
 	historyMore           bool
 	analysisFull          bool
 	createdAt             time.Time
 	olderMu               sync.Mutex
+	historyEpoch          uint64
+	historyPages          []historyPageStart // tail first, then each predecessor
+	operationPositions    map[operation.ID]operationPosition
+	unfinishedOperations  map[operation.ID]struct{}
 	diagnostics           []analysis.Event
 	capabilities          map[string]modelcatalog.Capabilities
 	speedHistory          [8]llm.GenerationStatistics
@@ -99,10 +107,16 @@ func (m *Model) Version() uint64 {
 func (m *Model) Analysis(now time.Time, rows []viewer.Row, descendantUsage ...llm.SubscriptionObservations) analysis.Report {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	r := m.analysis.Snapshot(now, m.state.Connected, strings.Contains(m.state.Status, "resync"), rows, m.state.Operations)
+	if m.operationAnalysis != nil {
+		m.analysis.ObserveOperationsFrom(m.operationAnalysis, func(id operation.ID) bool {
+			_, exists := m.operationPositions[id]
+			return exists
+		})
+	}
+	r := m.analysis.Snapshot(now, m.state.Connected, strings.Contains(m.state.Status, "resync"), rows, nil)
 	r.ContextMeasurements = m.analysis.ContextReport(!r.Partial)
 	m.analysis.DashboardReport(&r, rows)
-	m.enrichAnalysis(&r, descendantUsage...)
+	m.analysisLive().apply(&r, descendantUsage...)
 	if m.historyMore || !m.analysisFull {
 		r.Partial = true
 		r.Usage.Partial = true
@@ -111,38 +125,88 @@ func (m *Model) Analysis(now time.Time, rows []viewer.Row, descendantUsage ...ll
 	return r
 }
 
-// Caller holds the model lock. Keep history replay and report aggregation
-// outside this section so the event loop can keep reading the live snapshot.
-func (m *Model) enrichAnalysis(r *analysis.Report, descendantUsage ...llm.SubscriptionObservations) {
+// analysisLive is the terminal's contribution to both screen and export
+// reports, independent of the transcript and the root accumulator.
+type analysisLive struct {
+	state                    string
+	running, resync, waiting bool
+	retryAt                  time.Time
+	subscription             llm.SubscriptionObservations
+	pending                  []permission.Pending
+	capabilities             map[string]modelcatalog.Capabilities
+	contextPackage           *contextengine.Diagnostics
+	failure                  analysis.Event
+	diagnostics              []analysis.Event
+}
+
+// Caller holds the model lock. For use after unlocking, freeze the evidence.
+func (m *Model) analysisLive() analysisLive {
+	s := &m.state
+	live := analysisLive{
+		state: runtime(*s), running: s.Connected && s.Running, resync: strings.Contains(s.Status, "resync"),
+		subscription: s.SubscriptionUsage, pending: s.Permissions.Pending, capabilities: m.capabilities,
+		contextPackage: s.ContextPackage, diagnostics: m.diagnostics,
+	}
+	if p := s.Progress; p != nil && p.Mode == "usage_limit_wait" {
+		live.waiting, live.retryAt = true, p.RetryAt
+	}
+	if s.Failure != "" {
+		name := safeDiagnostic(s.Failure)
+		if len(live.diagnostics) == 0 || live.diagnostics[len(live.diagnostics)-1].Name != name {
+			live.failure = analysis.Event{At: s.LatestAt, Kind: "session", Name: name}
+		}
+	}
+	return live
+}
+
+func (m *Model) freezeAnalysisLive() analysisLive {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	live := m.analysisLive()
+	live.subscription = live.subscription.Clone()
+	live.pending = slices.Clone(live.pending)
+	live.capabilities = maps.Clone(live.capabilities)
+	live.diagnostics = slices.Clone(live.diagnostics)
+	if live.contextPackage != nil {
+		copy := *live.contextPackage
+		live.contextPackage = &copy
+	}
+	return live
+}
+
+func (live analysisLive) apply(r *analysis.Report, descendantUsage ...llm.SubscriptionObservations) {
 	var latest llm.SubscriptionObservations
 	for _, w := range r.SubscriptionUsage {
 		if !w.ObservedAt.IsZero() {
 			latest = append(latest, w.SubscriptionObservation)
 		}
 	}
-	latest.Merge(m.state.SubscriptionUsage)
+	latest.Merge(live.subscription)
 	for _, observations := range descendantUsage {
 		latest.Merge(observations)
 	}
 	r.SubscriptionUsage = analysis.SubscriptionWindows(latest, r.At)
-	r.Dashboard.State = runtime(m.state)
-	r.Dashboard.Approval = len(m.state.Permissions.Pending) > 0
-	if !r.Elapsed.Known && m.state.Connected && m.state.Running && !r.CreatedAt.IsZero() && !r.At.Before(r.CreatedAt) {
+	if !r.Elapsed.Known && live.running && !r.CreatedAt.IsZero() && !r.At.Before(r.CreatedAt) {
 		r.Elapsed = viewer.Duration{Known: true, Value: r.At.Sub(r.CreatedAt)}
 	}
-	if p := m.state.Progress; p != nil && p.Mode == "usage_limit_wait" {
-		r.UsageRetryAt = p.RetryAt
-		r.Dashboard.State = p.Mode
+	if live.waiting {
+		r.UsageRetryAt = live.retryAt
 	}
-	if m.state.Connected && m.state.Running {
-		r.Dashboard.Wall.IncludeLiveWaits(r.Dashboard.State == "usage_limit_wait" || r.UsageRetryAt.After(r.At), m.state.Permissions.Pending)
+	if d := r.Dashboard; d != nil {
+		d.State, d.Approval = live.state, len(live.pending) > 0
+		if live.waiting {
+			d.State = "usage_limit_wait"
+		}
+		if live.running {
+			d.Wall.IncludeLiveWaits(live.waiting || r.UsageRetryAt.After(r.At), live.pending)
+		}
 	}
-	r.Resync = r.Resync || strings.Contains(m.state.Status, "resync")
+	r.Resync = r.Resync || live.resync
 	if r.Resync {
 		r.Partial, r.Usage.Partial, r.Errors.CrashesKnown = true, true, false
 	}
 	if r.Selection != nil {
-		if c, ok := m.capabilities[r.Selection.Provider]; ok {
+		if c, ok := live.capabilities[r.Selection.Provider]; ok {
 			r.ToolBridgeEnabled, r.ToolBridgeStatus = c.Tools, c.ToolBridge
 			r.ToolCapability = "text-only"
 			if c.Tools {
@@ -153,17 +217,19 @@ func (m *Model) enrichAnalysis(r *analysis.Report, descendantUsage ...llm.Subscr
 			}
 		}
 	}
-	if m.state.ContextPackage != nil {
-		d := *m.state.ContextPackage
+	if live.contextPackage != nil {
+		d := *live.contextPackage
 		r.ContextPackage = &d
 	}
 	start := len(r.Errors.Recent)
-	if m.state.Failure != "" && (len(m.diagnostics) == 0 || m.diagnostics[len(m.diagnostics)-1].Name != safeDiagnostic(m.state.Failure)) {
-		r.Errors.Recent = append(r.Errors.Recent, analysis.Event{At: m.state.LatestAt, Kind: "session", Name: safeDiagnostic(m.state.Failure)})
+	if live.failure.Kind != "" {
+		r.Errors.Recent = append(r.Errors.Recent, live.failure)
 	}
-	r.Errors.Recent = append(r.Errors.Recent, m.diagnostics...)
-	r.Dashboard.Failures = append(r.Dashboard.Failures, r.Errors.Recent[start:]...)
-	for _, pending := range m.state.Permissions.Pending {
+	r.Errors.Recent = append(r.Errors.Recent, live.diagnostics...)
+	if d := r.Dashboard; d != nil {
+		d.Failures = append(d.Failures, r.Errors.Recent[start:]...)
+	}
+	for _, pending := range live.pending {
 		r.Timeline = append(r.Timeline, analysis.Event{Kind: "pending approval", Name: safeDiagnostic(pending.Tool + " · Operation " + pending.ID)})
 	}
 }
@@ -224,6 +290,7 @@ func (m *Model) Snapshot() Snapshot {
 	}
 
 	s.Operations = append([]operation.Operation(nil), s.Operations...)
+	s.operationReasons = maps.Clone(s.operationReasons)
 	s.Permissions.Pending = append([]permission.Pending(nil), s.Permissions.Pending...)
 	if s.Progress != nil {
 		p := *s.Progress
@@ -264,8 +331,13 @@ func (m *Model) status(s string, connected bool) {
 	m.mu.Unlock()
 }
 func (m *Model) apply(v host.View) error {
+	return m.applyView(v, nil)
+}
+
+func (m *Model) applyView(v host.View, removed []operation.ID) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.measureRoot()
 	m.state.Version++
 	s := &m.state
 	if m.analysis != nil {
@@ -273,9 +345,16 @@ func (m *Model) apply(v host.View) error {
 		m.analysis.Created(m.createdAt)
 	}
 	m.historyMore = v.History.More
+	referencesAfter := s.After
 	var responseTurn session.TurnID
 	responseSeen := false
 	if v.Generation != s.Generation {
+		// Resume keeps the loaded transcript, but revisions are local to
+		// the Host generation. Reconcile its formerly unfinished IDs.
+		for id, pos := range m.operationPositions {
+			pos.revision, pos.priorGeneration = 0, true
+			m.operationPositions[id] = pos
+		}
 		m.completedEpoch = 0
 		m.hasCompletedEpoch = false
 		m.seenEpoch = 0
@@ -295,6 +374,12 @@ func (m *Model) apply(v host.View) error {
 		}
 		m.analysis.Apply(item)
 		if item.Kind == sessionstore.ItemFork {
+			referencesAfter = item.Sequence
+			s.Operations = nil
+			clear(m.operationPositions)
+			clear(m.unfinishedOperations)
+			clear(s.operationReasons)
+			m.operationAnalysis = nil
 			s.Selection, s.PendingSelection = nil, nil
 			s.Workspace = ""
 		}
@@ -411,11 +496,15 @@ func (m *Model) apply(v host.View) error {
 		}
 		s.OlderDropped = s.OlderDropped || dropped
 	}
+	m.mergeOperations(v.Revision, v.Operations, removed)
+	if s.LazyHistory {
+		m.markHistoryOperations(v.History.Items, referencesAfter, 0)
+	}
+	applyHistoryReceipts(s.Entries, v.HistoryReceipts)
 	if v.Generation != s.Generation || v.Revision >= s.Revision {
 		s.Generation = v.Generation
 		s.Revision = v.Revision
 		s.Running = v.Running
-		s.Operations = v.Operations
 		if v.Permissions.Revision >= s.Permissions.Revision || v.Generation != s.Generation {
 			s.Permissions = v.Permissions
 		}
@@ -490,13 +579,17 @@ func (m *Model) setProgress(p *host.Progress) {
 		stats := *p.Statistics
 		copy.Statistics = &stats
 	}
-	copy.Text = clipBytes(copy.Text, 64<<10)
+	clean := displaytext.Clean(copy.Text)
+	m.state.progressUnsafeLinks = clean != copy.Text
+	copy.Truncated = copy.Truncated || len(clean) > messageDisplayBytes
+	copy.Text = clipBytes(clean, messageDisplayBytes)
 	m.state.Progress = &copy
 	m.seenEpoch = p.Epoch
 }
 
-// Watch batches canonical history refreshes independently of rendering. Events
-// are hints; history cursors and latest operation snapshots are authoritative.
+// Watch batches canonical history refreshes independently of rendering. A
+// history refresh can overtake item events, but not replace unrelated
+// Operation checkpoints carried by those events.
 func Watch(ctx context.Context, r Reader, m *Model, changed func()) error {
 	for ctx.Err() == nil {
 		s := m.watchSnapshot()
@@ -538,16 +631,17 @@ func Watch(ctx context.Context, r Reader, m *Model, changed func()) error {
 			}
 			continue
 		}
-		err = m.apply(sub.Initial)
+		err = m.applyPage(ctx, r, sub.Initial)
 		for more := sub.Initial.History.More; err == nil && more; {
 			s = m.watchSnapshot()
 			v, e := r.Inspect(ctx, s.ID, s.After, 128)
 			err = e
 			if err == nil {
-				err = m.apply(v)
+				err = m.applyPage(ctx, r, v)
 				more = v.History.More
 			}
 		}
+		sub.Initial = host.View{}
 		changed()
 		if err != nil {
 			sub.Cancel()
@@ -574,7 +668,11 @@ func Watch(ctx context.Context, r Reader, m *Model, changed func()) error {
 					continue
 				}
 				s = m.watchSnapshot()
+				operationChanged := e.Kind == "operation" && m.observeOperation(e)
 				if e.Generation == s.Generation && e.Revision <= s.Revision {
+					if operationChanged {
+						changed()
+					}
 					continue
 				}
 				if e.Kind == "progress" && m.progress(e) {
@@ -588,7 +686,7 @@ func Watch(ctx context.Context, r Reader, m *Model, changed func()) error {
 						err = e
 						break
 					}
-					if err = m.apply(v); err != nil || !v.History.More {
+					if err = m.applyPage(ctx, r, v); err != nil || !v.History.More {
 						break
 					}
 				}

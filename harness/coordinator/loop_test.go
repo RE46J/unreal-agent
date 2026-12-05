@@ -70,7 +70,7 @@ func TestCoordinatorRestoresSession(t *testing.T) {
 	resumedOperation.Status = operation.StatusCanceled
 	if current.state.currentTurnID != turn.ID ||
 		current.state.currentTurnType != session.TurnRegular ||
-		!reflect.DeepEqual(current.state.operations[resumedOperation.ID], resumedOperation) {
+		current.state.settled[resumedOperation.ID].status != resumedOperation.Status {
 		t.Fatalf("restored state = %#v", current.state)
 	}
 
@@ -321,8 +321,8 @@ func TestCoordinatorRestoresCompletedToolCallFromStatusSnapshots(t *testing.T) {
 	if _, exists := current.state.toolCalls[toolCallKey{turnID: "turn-1", callID: call.CallID}]; exists {
 		t.Fatal("completed tool call remains in local state")
 	}
-	if !reflect.DeepEqual(current.state.operations[completed.ID], completed) {
-		t.Fatalf("restored operation = %#v, want %#v", current.state.operations[completed.ID], completed)
+	if _, retained := current.state.operations[completed.ID]; retained || current.state.settled[completed.ID].status != completed.Status {
+		t.Fatal("completed snapshot was not reduced to its terminal status")
 	}
 	built, err := builder.Build()
 	if err != nil {
@@ -1881,6 +1881,9 @@ func TestCoordinatorReconcilesToolCallsFromPersistedOperationUpdates(t *testing.
 
 	first := operations[0]
 	first.Status = operation.StatusCompleted
+	first.State = jsontext.Value(`{"result":"known"}`)
+	first = operation.WithDependencies(first, []operation.ID{"prerequisite"})
+	first = operation.WithIdempotency(first, jsontext.Value(`{"key":"first"}`))
 	if err := current.handleOperationUpdate(t.Context(), first); err != nil {
 		t.Fatal(err)
 	}
@@ -1890,6 +1893,9 @@ func TestCoordinatorReconcilesToolCallsFromPersistedOperationUpdates(t *testing.
 	key := toolCallKey{turnID: status.TurnID, callID: status.CallID}
 	if _, exists := current.state.toolCalls[key]; !exists {
 		t.Fatal("tool call was removed before every operation became terminal")
+	}
+	if !reflect.DeepEqual(current.state.operations[first.ID], first) {
+		t.Fatal("unsettled tool call lost its already-terminal operation body")
 	}
 
 	second := operations[1]
@@ -1902,6 +1908,10 @@ func TestCoordinatorReconcilesToolCallsFromPersistedOperationUpdates(t *testing.
 	}
 	if _, exists := current.state.toolCalls[key]; exists {
 		t.Fatal("completed tool call remains in local state")
+	}
+	if len(current.state.operations) != 0 || len(current.state.operationRefs) != 0 ||
+		current.state.settled[first.ID].status != first.Status || current.state.settled[second.ID].status != second.Status {
+		t.Fatal("reconciled tool call kept full snapshots or lost terminal statuses")
 	}
 	if !reflect.DeepEqual(store.savedOperations, []operation.Operation{first, second}) {
 		t.Fatalf("saved operations = %#v, want %#v", store.savedOperations, []operation.Operation{first, second})

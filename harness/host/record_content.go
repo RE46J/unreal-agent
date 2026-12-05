@@ -23,6 +23,10 @@ func memoryRecord(data []byte) recordContent {
 	return recordContent{ReaderAt: bytes.NewReader(data), size: int64(len(data)), data: data}
 }
 
+func sectionRecord(data *io.SectionReader) recordContent {
+	return recordContent{ReaderAt: data, size: data.Size()}
+}
+
 func fileRecord(file *os.File, size int64) (recordContent, error) {
 	info, err := file.Stat()
 	if err == nil && (!info.Mode().IsRegular() || size >= 0 && size != info.Size()) {
@@ -106,7 +110,7 @@ func (c recordContent) contains(ctx context.Context, query []byte) (bool, error)
 	if int64(len(query)) > c.size {
 		return false, nil
 	}
-	if c.file == nil {
+	if c.data != nil || c.size == 0 {
 		return bytes.Contains(c.data, query), nil
 	}
 	input := io.NewSectionReader(c, 0, c.size)

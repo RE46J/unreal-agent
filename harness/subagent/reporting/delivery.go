@@ -2,6 +2,7 @@
 package reporting
 
 import (
+	"crypto/sha256"
 	"encoding/json/v2"
 	"fmt"
 	"strings"
@@ -23,16 +24,50 @@ type Index struct {
 
 func (d *Index) Has(id operation.ID) bool { return d.Delivered[id] }
 
-func (d *Index) mark(ids []operation.ID, id operation.ID) []operation.ID {
-	if d.Has(id) {
+func (d *Index) observer() deliveryObserver[string] {
+	return deliveryObserver[string]{&d.Delivered, &d.Finishes, &d.Tails, func(footer string) string { return footer }}
+}
+
+// AnalysisIndex observes the same deliveries without retaining report bodies.
+// The legacy tail join compares normalized footer length and SHA-256.
+type AnalysisIndex struct {
+	delivered map[operation.ID]bool
+	finishes  map[operation.ID]footerFingerprint
+	tails     map[operation.ID][]footerFingerprint
+}
+
+type footerFingerprint struct {
+	length int
+	hash   [sha256.Size]byte
+}
+
+func (d *AnalysisIndex) Has(id operation.ID) bool { return d.delivered[id] }
+
+func (d *AnalysisIndex) observer() deliveryObserver[footerFingerprint] {
+	return deliveryObserver[footerFingerprint]{&d.delivered, &d.finishes, &d.tails, func(footer string) footerFingerprint {
+		return footerFingerprint{len(footer), sha256.Sum256([]byte(footer))}
+	}}
+}
+
+type deliveryObserver[T comparable] struct {
+	delivered *map[operation.ID]bool
+	finishes  *map[operation.ID]T
+	tails     *map[operation.ID][]T
+	footer    func(string) T
+}
+
+func (d deliveryObserver[T]) mark(ids []operation.ID, id operation.ID) []operation.ID {
+	if (*d.delivered)[id] {
 		return ids
 	}
-	if d.Delivered == nil {
-		d.Delivered = make(map[operation.ID]bool)
+	if *d.delivered == nil {
+		*d.delivered = make(map[operation.ID]bool)
 	}
-	d.Delivered[id] = true
-	delete(d.Finishes, id)
-	delete(d.Tails, id)
+	// A handle parsed from a report must not retain the report body.
+	id = operation.ID(strings.Clone(string(id)))
+	(*d.delivered)[id] = true
+	delete(*d.finishes, id)
+	delete(*d.tails, id)
 	return append(ids, id)
 }
 
@@ -42,12 +77,32 @@ func terminal(status operation.Status) bool {
 
 // The observation methods return handles whose first delivery was found here.
 func (d *Index) ObserveItem(item sessionstore.Item) []operation.ID {
+	return d.observer().observeItem(item)
+}
+func (d *Index) ObserveOperation(op operation.Operation) []operation.ID {
+	return d.observer().observeOperation(op)
+}
+func (d *Index) ObservePeer(peer inbox.PeerMessage) []operation.ID {
+	return d.observer().observePeer(peer)
+}
+
+func (d *AnalysisIndex) ObserveItem(item sessionstore.Item) []operation.ID {
+	return d.observer().observeItem(item)
+}
+func (d *AnalysisIndex) ObserveOperation(op operation.Operation) []operation.ID {
+	return d.observer().observeOperation(op)
+}
+func (d *AnalysisIndex) ObservePeer(peer inbox.PeerMessage) []operation.ID {
+	return d.observer().observePeer(peer)
+}
+
+func (d deliveryObserver[T]) observeItem(item sessionstore.Item) []operation.ID {
 	var delivered []operation.ID
 	switch value := item.Data.(type) {
 	case inbox.Input:
 		if value.Kind == inbox.InputPeer {
 			if peer, err := value.DecodePeerMessage(); err == nil {
-				return d.ObservePeer(peer)
+				return d.observePeer(peer)
 			}
 		}
 	case sessionstore.ToolCallStatus:
@@ -58,14 +113,14 @@ func (d *Index) ObserveItem(item sessionstore.Item) []operation.ID {
 					continue
 				}
 			}
-			delivered = append(delivered, d.ObserveOperation(op)...)
+			delivered = append(delivered, d.observeOperation(op)...)
 		}
 	}
 	return delivered
 }
 
-// ObservePeer indexes a decoded, validated peer message.
-func (d *Index) ObservePeer(peer inbox.PeerMessage) []operation.ID {
+// observePeer indexes a decoded, validated peer message.
+func (d deliveryObserver[T]) observePeer(peer inbox.PeerMessage) []operation.ID {
 	if peer.Kind != "ended" {
 		return nil
 	}
@@ -101,11 +156,11 @@ func startState(op operation.Operation) (operation.RemoteJobState, bool) {
 	return state, ok
 }
 
-func (d *Index) ObserveOperation(op operation.Operation) []operation.ID {
+func (d deliveryObserver[T]) observeOperation(op operation.Operation) []operation.ID {
 	if !terminal(op.Status) {
 		return nil
 	}
-	if !d.Has(op.ID) {
+	if !(*d.delivered)[op.ID] {
 		if state, ok := startState(op); ok {
 			return d.observeFinish(op.ID, state)
 		}
@@ -155,37 +210,38 @@ func (d *Index) ObserveOperation(op operation.Operation) []operation.ID {
 			continue
 		}
 		id := operation.ID(header)
-		if d.Has(id) {
+		if (*d.delivered)[id] {
 			continue
 		}
-		tail = strings.TrimSpace("changed files:" + tail)
-		if expected, ok := d.Finishes[id]; ok && tail == expected {
+		footer := d.footer(strings.TrimSpace("changed files:" + tail))
+		if expected, ok := (*d.finishes)[id]; ok && footer == expected {
 			delivered = d.mark(delivered, id)
 		} else {
-			if d.Tails == nil {
-				d.Tails = make(map[operation.ID][]string)
+			if *d.tails == nil {
+				*d.tails = make(map[operation.ID][]T)
 			}
-			d.Tails[id] = append(d.Tails[id], tail)
+			id = operation.ID(strings.Clone(string(id)))
+			(*d.tails)[id] = append((*d.tails)[id], footer)
 		}
 	}
 	return delivered
 }
 
-func (d *Index) observeFinish(id operation.ID, state operation.RemoteJobState) []operation.ID {
+func (d deliveryObserver[T]) observeFinish(id operation.ID, state operation.RemoteJobState) []operation.ID {
 	var handle struct{ Finish *sessionstore.FinishRecord }
 	if json.Unmarshal(state.Handle, &handle) != nil || handle.Finish == nil {
 		return nil
 	}
-	tail := finishTail(handle.Finish.Result)
-	for _, candidate := range d.Tails[id] {
+	tail := d.footer(finishTail(handle.Finish.Result))
+	for _, candidate := range (*d.tails)[id] {
 		if candidate == tail {
 			return d.mark(nil, id)
 		}
 	}
-	if d.Finishes == nil {
-		d.Finishes = make(map[operation.ID]string)
+	if *d.finishes == nil {
+		*d.finishes = make(map[operation.ID]T)
 	}
-	d.Finishes[id] = tail
+	(*d.finishes)[id] = tail
 	return nil
 }
 

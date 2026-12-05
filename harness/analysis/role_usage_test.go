@@ -50,7 +50,7 @@ func TestUsageCountsModelCallsByRoleAndPairsMeasuredInputs(t *testing.T) {
 	legacy.turn(0, "old", contextengine.WindowThreeLayer)
 	legacy.respond(1, "old", "claude", "opus", "legacy invocation total", llm.Usage{InputTokens: 24_000})
 
-	tree := &Tree{nodes: []*treeNode{
+	tree := &Tree{nodes: []*TreeNode{
 		{acc: New("main"), observed: true},
 		{acc: lead, layer: "lead", parent: "main", observed: true},
 		{acc: worker, layer: "worker", parent: "lead", observed: true},

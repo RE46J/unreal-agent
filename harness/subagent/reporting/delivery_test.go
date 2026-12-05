@@ -2,6 +2,7 @@ package reporting
 
 import (
 	"encoding/json/v2"
+	"reflect"
 	"testing"
 
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
@@ -97,6 +98,7 @@ func TestTruncatedShowMustMatchCanonicalFinishInEitherReplayOrder(t *testing.T) 
 	for _, reversed := range []bool{false, true} {
 		for _, matches := range []bool{false, true} {
 			var index Index
+			var compact AnalysisIndex
 			tail := "changed files:\n  - fixture.go\ntests:\n  - focused: PASS\nblockers: none\n"
 			if !matches {
 				tail = "changed files:\n  - different.go\ntests:\n  - focused: PASS\nblockers: none\n"
@@ -106,13 +108,17 @@ func TestTruncatedShowMustMatchCanonicalFinishInEitherReplayOrder(t *testing.T) 
 			if reversed {
 				ops = []operation.Operation{read, start}
 			}
-			index.ObserveOperation(ops[0])
-			if index.Has("child") {
-				t.Fatal("one side of the join established delivery")
+			for i, op := range ops {
+				want := index.ObserveOperation(op)
+				if got := compact.ObserveOperation(op); !reflect.DeepEqual(got, want) {
+					t.Fatalf("analysis delivery differs at record %d: got %v want %v", i, got, want)
+				}
+				if index.Has("child") != (i == 1 && matches) || !reflect.DeepEqual(compact.delivered, index.Delivered) {
+					t.Fatal("truncated report delivery", reversed, matches, i, index.Has("child"))
+				}
 			}
-			index.ObserveOperation(ops[1])
-			if index.Has("child") != matches {
-				t.Fatal("truncated report delivery", reversed, matches, index.Has("child"))
+			if matches && (len(compact.tails) != 0 || len(compact.finishes) != 0) {
+				t.Fatal("matched footer comparison data was retained after delivery")
 			}
 		}
 	}

@@ -119,7 +119,7 @@ func TestCoordinatorCompactionPreservesPendingInputsOnReplay(t *testing.T) {
 	if _, err := current.addItemToLocalState(sessionstore.Item{Kind: sessionstore.ItemModelResponse, Data: response}); err != nil {
 		t.Fatal(err)
 	}
-	if current.state.currentTurnType != session.TurnCompaction || current.state.deliveredInputs != 0 || current.pendingInputs() != 3 || len(current.state.toolCalls) != 1 || len(current.state.operations) != 2 {
+	if current.state.currentTurnType != session.TurnCompaction || current.state.deliveredInputs != 0 || current.pendingInputs() != 3 || len(current.state.toolCalls) != 1 || len(current.state.operations) != 1 || current.state.settled[completed.ID].status != operation.StatusCompleted {
 		t.Fatalf("compaction changed pending work: %+v", current.state)
 	}
 	reopened, err := localfile.New(directory)

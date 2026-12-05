@@ -307,11 +307,12 @@ func TestChatBackgroundCountsMarksAndBoundaries(t *testing.T) {
 		u.Viewer.Rows = append(u.Viewer.Rows, viewer.Row{ID: id, ParentID: s.ID, CreatedAt: time.Unix(int64(i), 0)})
 		s.Entries = append(s.Entries,
 			Entry{Role: "peer", PeerID: string(id), PeerKind: "message", Text: "hidden child detail"},
-			Entry{Role: "agent", TurnID: session.TurnID(fmt.Sprintf("turn-%d", i/2)), Text: "hidden agent detail", Calls: []Receipt{{Name: "Bash"}, {Name: "Read"}}},
+			Entry{Role: "agent", TurnID: session.TurnID(fmt.Sprintf("turn-%d", i/2)), Calls: []Receipt{{Name: "Bash"}, {Name: "Read"}}},
 			Entry{Role: "peer", PeerID: string(id), PeerKind: "ended", Text: "hidden ended detail"})
 	}
-	// Repeated sender and a call-only dispatch contribute receipts, not a new turn.
-	s.Entries = append(s.Entries, Entry{Role: "peer", PeerID: "private-child-00"}, Entry{Role: "agent", Calls: []Receipt{{Name: "SubagentStart"}}})
+	// A repeated sender and a call-only response outside a turn contribute
+	// receipts, not a new turn.
+	s.Entries = append(s.Entries, Entry{Role: "peer", PeerID: "private-child-00"}, Entry{Role: "agent", Calls: []Receipt{{Name: "Bash"}}})
 	got := chatText(s, u, 120)
 	want := "┄ 裏の作業  5ターン · ツール21回 · 報告 [A][B][C][D][E][F][G][H]+2"
 	if strings.Count(got, "裏の作業") != 1 || !strings.Contains(got, want) || strings.Contains(got, "hidden") || strings.Contains(got, "private-child") {
@@ -344,18 +345,18 @@ func TestChatBackgroundCountsMarksAndBoundaries(t *testing.T) {
 	}
 	s.Entries = append(s.Entries,
 		Entry{Role: "agent", Text: "【報告】全文その1\n全文その2"},
-		Entry{Role: "agent", TurnID: "after-report", Text: "hidden"},
+		Entry{Role: "agent", TurnID: "after-report", Calls: []Receipt{{Name: "Read"}}},
 		Entry{Role: "agent", Text: "【要確認】全文その3\n全文その4"},
-		Entry{Role: "agent", TurnID: "after-attention", Text: "hidden"},
+		Entry{Role: "agent", TurnID: "after-attention", Calls: []Receipt{{Name: "Read"}}},
 		Entry{Role: "error", Text: "エラー全文その5\n全文その6", Code: "writer_owned"},
-		Entry{Role: "agent", TurnID: "after-error", Text: "hidden"},
+		Entry{Role: "agent", TurnID: "after-error", Calls: []Receipt{{Name: "Read"}}},
 		Entry{Role: "you", Text: "続けて"}, Entry{Role: "agent", Text: "ユーザーへの全文その7\n全文その8"})
 	got = chatText(s, u, 120)
 	if strings.Count(got, "裏の作業") != 4 {
 		t.Fatalf("human/error/user boundaries not separated:\n%s", got)
 	}
 	last := -1
-	for _, want := range []string{"6ターン · ツール22回", "● 【報告】全文その1\n  全文その2", "1ターン · ツール0回", "● 【要確認】全文その3\n  全文その4", "1ターン · ツール0回", "✗ 別の画面で使用中です。その画面を閉じてから /resume してください。", "1ターン · ツール0回", "▎ 続けて", "● ユーザーへの全文その7\n  全文その8"} {
+	for _, want := range []string{"6ターン · ツール22回", "● 【報告】全文その1\n  全文その2", "1ターン · ツール1回", "● 【要確認】全文その3\n  全文その4", "1ターン · ツール1回", "✗ 別の画面で使用中です。その画面を閉じてから /resume してください。", "1ターン · ツール1回", "▎ 続けて", "● ユーザーへの全文その7\n  全文その8"} {
 		i := strings.Index(got[last+1:], want)
 		if i < 0 {
 			t.Fatalf("missing/out-of-order %q:\n%s", want, got)

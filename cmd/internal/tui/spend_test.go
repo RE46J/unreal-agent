@@ -1,14 +1,20 @@
 package tui
 
 import (
+	"context"
+	"errors"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 	ledgerusage "github.com/unreallabsai/unreal-agent/harness/usage"
+	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
 
 func TestReportedChargesAndBudgetOverrunInAnalysis(t *testing.T) {
@@ -55,4 +61,91 @@ func TestFooterShowsSpendAfterAllowanceWhenSpacePermits(t *testing.T) {
 	if !strings.Contains(narrow, "ChatGPT") || strings.Contains(narrow, "OpenCode Go") {
 		t.Fatal(narrow)
 	}
+}
+
+func TestRunSpendPollingIsSeparateFromExplicitAnalyze(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		keys := make(chan Key, 2)
+		out := &screenObserver{}
+		done := make(chan error, 1)
+		start := time.Now()
+		var mu sync.Mutex
+		var spendCalls, usageCalls []time.Duration
+		reads := func() ([]time.Duration, []time.Duration) {
+			mu.Lock()
+			defer mu.Unlock()
+			return slices.Clone(spendCalls), slices.Clone(usageCalls)
+		}
+		go func() {
+			done <- Run(t.Context(), Config{
+				Client: newFake(), ID: "s", Keys: keys, Output: out, Theme: &Theme{Plain: true},
+				InitialView: ViewChat, Size: func() (int, int) { return 150, 24 },
+				Spend: func(context.Context) ([]ledgerusage.Spend, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					spendCalls = append(spendCalls, time.Since(start))
+					switch len(spendCalls) {
+					case 1:
+						return []ledgerusage.Spend{{Provider: "opencode-go", Currency: "USD", Today: new(87.8)}}, nil
+					case 2:
+						return nil, errors.New("temporarily unavailable")
+					default:
+						return nil, nil
+					}
+				},
+				AnalysisUsage: func(_ context.Context, since time.Duration, view viewer.AnalysisView) (subagent.UsageReport, error) {
+					if view.View != "Usage" {
+						t.Errorf("unexpected ledger view %q", view.View)
+					}
+					mu.Lock()
+					usageCalls = append(usageCalls, since)
+					mu.Unlock()
+					return subagent.UsageReport{Root: "s", Since: since.String()}, nil
+				},
+			})
+		}()
+		defer func() {
+			keys <- Key{Name: "detach"}
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		const footer = "OpenCode Go 今日 $87.8"
+		synctest.Wait()
+		spendReads, usageReads := reads()
+		if len(spendReads) != 1 || spendReads[0] != 0 || len(usageReads) != 0 || !strings.Contains(out.text(), footer) {
+			t.Fatalf("startup: Spend=%v Usage=%v\n%s", spendReads, usageReads, out.text())
+		}
+		time.Sleep(15*time.Second - time.Nanosecond)
+		synctest.Wait()
+		spendReads, usageReads = reads()
+		if len(spendReads) != 1 || len(usageReads) != 0 {
+			t.Fatalf("early poll: Spend=%v Usage=%v", spendReads, usageReads)
+		}
+		time.Sleep(time.Nanosecond)
+		synctest.Wait()
+		spendReads, usageReads = reads()
+		if len(spendReads) != 2 || spendReads[1] != 15*time.Second || len(usageReads) != 0 || !strings.Contains(out.text(), footer) {
+			t.Fatalf("failed poll should keep the footer: Spend=%v Usage=%v\n%s", spendReads, usageReads, out.text())
+		}
+		time.Sleep(15 * time.Second)
+		synctest.Wait()
+		spendReads, usageReads = reads()
+		if len(spendReads) != 3 || spendReads[2] != 30*time.Second || len(usageReads) != 0 || strings.Contains(out.text(), footer) {
+			t.Fatalf("successful empty poll should clear the footer: Spend=%v Usage=%v\n%s", spendReads, usageReads, out.text())
+		}
+		keys <- Key{Text: "/analyze"}
+		keys <- Key{Name: "enter"}
+		synctest.Wait()
+		if _, usageReads = reads(); len(usageReads) != 0 {
+			t.Fatalf("analysis picker accessed ledger: %v", usageReads)
+		}
+		keys <- Key{Name: "down"}
+		keys <- Key{Name: "enter"}
+		synctest.Wait()
+		spendReads, usageReads = reads()
+		if len(usageReads) != 1 || usageReads[0] != time.Hour || len(spendReads) != 3 {
+			t.Fatalf("explicit /analyze: Spend=%v Usage=%v", spendReads, usageReads)
+		}
+	})
 }

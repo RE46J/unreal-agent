@@ -9,6 +9,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/internal/usertext"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
@@ -41,16 +43,19 @@ type permissionWatchResult struct {
 }
 
 type Config struct {
-	WatchPermissions func(context.Context, string) (permission.ControlConnection, error)
-	Client           Client
-	ID               session.ID
-	Keys             <-chan Key
-	Output           io.Writer
-	Size             func() (int, int)
-	Resize           <-chan os.Signal
-	Theme            *Theme
-	Viewer           func(time.Time) viewer.PanelSnapshot
-	ViewChanged      func(ViewMode) // frontend read-only observation scope
+	WatchPermissions     func(context.Context, string) (permission.ControlConnection, error)
+	Client               Client
+	ID                   session.ID
+	Keys                 <-chan Key
+	Output               io.Writer
+	Size                 func() (int, int)
+	Resize               <-chan os.Signal
+	Theme                *Theme
+	Viewer               func(time.Time) viewer.PanelSnapshot
+	ViewerMemorySnapshot func() viewer.MemorySnapshot
+	// An optional concurrent diagnostic; nil unregisters on detach.
+	RegisterMemorySnapshot func(func() MemorySnapshot)
+	ViewChanged            func(ViewMode) // frontend read-only observation scope
 	// ViewSelected reports the view the person chose with /view, for reuse
 	// when the Session is opened again. Narrow fallbacks and exit do not call it.
 	ViewSelected func(ViewMode)
@@ -66,14 +71,18 @@ type Config struct {
 	ProviderCatalog     func(context.Context, string, bool) (modelcatalog.Catalog, error)
 	RuntimeCapabilities func(context.Context) (map[string]modelcatalog.Capabilities, error)
 	ExportAnalysis      func(context.Context, analysis.Report, string) (string, error)
-	AnalysisInspect     analysis.InspectFunc
-	UsageTree           func(context.Context, time.Duration) (subagent.UsageReport, error)
+	AnalysisRead        func(context.Context, time.Time, []viewer.Row, viewer.AnalysisView) (analysis.TreeData, error)
+	AnalysisExportRead  func(context.Context, time.Time, []viewer.Row) (analysis.TreeData, error)
+	AnalysisUsage       func(context.Context, time.Duration, viewer.AnalysisView) (subagent.UsageReport, error)
+	Spend               func(context.Context) ([]ledgerusage.Spend, error)
 	// Empty uses the standard private state export directory. No subprocess
 	// backend is used for public conversation exports.
 	ExportDirectory string
 	// OpenCodeGoKeyCommand is the shell command /login shows for saving the
 	// OpenCode Go key; empty shows only the guidance.
 	OpenCodeGoKeyCommand string
+	// title is shared with Terminal, which restores it when Run could not.
+	title *terminalTitle
 }
 type commandResult struct {
 	text, kind           string
@@ -89,9 +98,21 @@ type commandResult struct {
 	transcriptTop        bool
 	olderLoaded          bool
 	olderStep            int
-	// clipboard is text for the terminal's clipboard (OSC 52), written by the
-	// render loop so it never interleaves with a frame.
-	clipboard string
+	historyEpoch         *uint64
+	// The render loop owns the clipboard source on receipt, keeping OSC 52
+	// output exclusive with frames and closing discarded sources too.
+	clipboard io.ReadCloser
+}
+
+func clipboardResult(source io.ReadCloser, runes int, err error) commandResult {
+	return commandResult{clipboard: source, text: fmt.Sprintf("クリップボードに %d 文字コピーしました", runes), err: err}
+}
+
+func clipboardTextResult(text string, err error) commandResult {
+	if err != nil {
+		return commandResult{err: err}
+	}
+	return clipboardResult(io.NopCloser(strings.NewReader(text)), utf8.RuneCountInString(text), nil)
 }
 
 func Run(ctx context.Context, c Config) error {
@@ -103,10 +124,53 @@ func Run(ctx context.Context, c Config) error {
 	if c.ViewChanged != nil {
 		defer c.ViewChanged(ViewChat)
 	}
+	title := c.title
+	if title == nil {
+		title = &terminalTitle{}
+	}
+	defer func() { _ = title.restore(c.Output) }()
 	m := NewModel(c.ID)
-	inspectAnalysis := c.AnalysisInspect
-	if inspectAnalysis == nil {
-		inspectAnalysis = rootAnalysisInspector(c.Client, c.ID)
+	var memory *memoryState
+	if register := c.RegisterMemorySnapshot; register != nil {
+		memory = &memoryState{}
+		m.memory = memory
+		viewMemory := c.ViewerMemorySnapshot
+		decoder, _ := c.Client.(interface {
+			EnableDecoderMemory()
+			DecoderMemorySnapshot() gateway.DecoderMemorySnapshot
+		})
+		if decoder != nil {
+			decoder.EnableDecoderMemory()
+		}
+		register(func() MemorySnapshot {
+			s := memory.snapshot()
+			if viewMemory != nil {
+				s.Viewer = viewMemory()
+				s.LongestLockNS = max(s.LongestLockNS, s.Viewer.LockNS)
+			}
+			if decoder != nil {
+				s.Decoder = decoder.DecoderMemorySnapshot()
+				s.LongestLockNS = max(s.LongestLockNS, s.Decoder.LockNS)
+			}
+			return s
+		})
+		defer register(nil)
+	}
+	readEmbeddedAnalysis := func(ctx context.Context, now time.Time, v viewer.PanelSnapshot) (analysis.Report, error) {
+		if err := m.EnsureAnalysis(ctx, c.Client); err != nil {
+			return analysis.Report{}, err
+		}
+		return m.Analysis(now, v.Rows, v.SubscriptionUsage), nil
+	}
+	readAnalysis := func(ctx context.Context, now time.Time, v viewer.PanelSnapshot, view viewer.AnalysisView) (analysis.Report, error) {
+		if c.AnalysisRead != nil {
+			return m.readAnalysisScreen(ctx, c.AnalysisRead, now, v.Rows, v.SubscriptionUsage, view)
+		}
+		// Embedded readers without the Host extension only project the root.
+		r, err := readEmbeddedAnalysis(ctx, now, v)
+		screen := (analysis.TreeData{Report: r}).Screen(view).Report
+		screen.SubscriptionUsage = r.SubscriptionUsage
+		return screen, err
 	}
 	var current Snapshot
 	snapshot := func() Snapshot {
@@ -140,7 +204,7 @@ func Run(ctx context.Context, c Config) error {
 	defer func() { cancel(); <-watchDone }()
 	var editor Editor
 	defer editor.Clear()
-	u := UIState{cache: &bodyCache{}, View: ViewSplit}
+	u := UIState{cache: &bodyCache{measureMemory: memory != nil}, View: ViewSplit}
 	if c.InitialView != "" {
 		u.View = c.InitialView
 	}
@@ -151,7 +215,8 @@ func Run(ctx context.Context, c Config) error {
 		u.Theme = *c.Theme
 	}
 	var retry *inbox.Input
-	results := make(chan commandResult, 1)
+	// Transfer ownership of any clipboard file only when the loop accepts it.
+	results := make(chan commandResult)
 	var cancelJob context.CancelFunc
 	canceledWaiting := false
 	start := func(outbox string, fn func(context.Context) commandResult) {
@@ -167,13 +232,37 @@ func Run(ctx context.Context, c Config) error {
 			select {
 			case results <- r:
 			case <-ctx.Done():
+				if r.clipboard != nil {
+					_ = r.clipboard.Close()
+				}
 			}
 		}()
 	}
+	startHistory := func(outbox string, load func(context.Context, uint64) commandResult) {
+		epoch := m.HistoryEpoch()
+		start(outbox, func(ctx context.Context) commandResult {
+			r := load(ctx, epoch)
+			r.historyEpoch = &epoch
+			return r
+		})
+	}
+	var previousWidth int
+	var frame Frame
+	returnToLatest := func() {
+		var visibleFrom sessionstore.Sequence
+		if u.Transcript == nil {
+			visibleFrom = u.cache.latestVisibleSequence(frame.ConversationHeight)
+		}
+		if u.HistoryLoading && cancelJob != nil {
+			cancelJob()
+		}
+		m.ReturnToLatest(visibleFrom)
+		u.cache.releaseConversation()
+		u.Scroll, u.Transcript, u.HistoryTop, u.HistoryLoading = 0, nil, false, false
+		previousWidth = -1
+	}
 	send := func(input inbox.Input) {
-		u.Scroll = 0
-		u.HistoryTop = false
-		u.Transcript = nil
+		returnToLatest()
 		generation := snapshot().Generation
 		var text string
 		if input.Kind == inbox.InputExternal {
@@ -202,14 +291,25 @@ func Run(ctx context.Context, c Config) error {
 			p.problem = "Analysis export unavailable"
 			return
 		}
-		if p.report == nil {
-			p.exportFormat = format
-			return
+		now := time.Now()
+		v := viewer.PanelSnapshot{Rows: slices.Clone(u.Viewer.Rows), SubscriptionUsage: u.Viewer.SubscriptionUsage.Clone()}
+		var readReport func(context.Context) (analysis.Report, error)
+		if c.AnalysisExportRead != nil {
+			live := m.freezeAnalysisLive()
+			readReport = func(ctx context.Context) (analysis.Report, error) {
+				return live.readExport(ctx, c.AnalysisExportRead, now, v.Rows, v.SubscriptionUsage)
+			}
+		} else {
+			// Embedded readers get their full root report only on export too.
+			readReport = func(ctx context.Context) (analysis.Report, error) { return readEmbeddedAnalysis(ctx, now, v) }
 		}
-		report := *p.report
 		p.cancel()
 		u.analysis = nil
 		start("exporting metadata/statistics only", func(ctx context.Context) commandResult {
+			report, err := readReport(ctx)
+			if err != nil {
+				return commandResult{err: err}
+			}
 			path, err := c.ExportAnalysis(ctx, report, format)
 			return commandResult{text: "Analysis exported: " + path, err: err}
 		})
@@ -251,15 +351,15 @@ func Run(ctx context.Context, c Config) error {
 	viewerSecond := int64(0)
 	analysisUpdates := make(chan analysisUpdate, 1)
 	spendUpdates := make(chan []ledgerusage.Spend, 1)
-	if c.UsageTree != nil {
-		go watchSpend(ctx, c.UsageTree, spendUpdates)
+	if c.Spend != nil {
+		go watchSpend(ctx, c.Spend, spendUpdates)
 	}
 	width, height := 80, 24
-	previousWidth, previousHeight, previousRows := 0, 0, 0
+	previousHeight, previousRows := 0, 0
 	previousConversationHeight := 0
 	previousStreaming := false
+	var previousDraft draftScrollID
 	previousView := ViewChat
-	var frame Frame
 	// queued is a key the loop handles before reading the next real one: a
 	// command picker's choice is typed into the editor and submitted.
 	queued := make(chan Key, 1)
@@ -320,7 +420,7 @@ func Run(ctx context.Context, c Config) error {
 				selectionGeneration, selectionRevision = s.Generation, s.Selection.Revision
 			}
 			if u.analysis != nil {
-				u.analysis.request(m, inspectAnalysis, c.UsageTree, s, u.Viewer, u.Theme, u.Now, makeLayout(width, height).width, analysisUpdates)
+				u.analysis.request(readAnalysis, c.AnalysisUsage, s, u.Viewer, u.Theme, u.Now, makeLayout(width, height).width, analysisUpdates)
 			}
 			if c.WatchPermissions != nil && s.Connected && s.Generation != "" && permissionGeneration != s.Generation {
 				if cancelPermission != nil {
@@ -374,7 +474,21 @@ func Run(ctx context.Context, c Config) error {
 			}
 			files.sync(s, &u, &editor)
 			streaming := s.Progress != nil && s.Progress.Mode == "streaming" && !s.Progress.Done
+			var anchor scrollAnchor
+			if u.analysis == nil && !u.HistoryTop && previousWidth > 0 && previousWidth != width && previousView != ViewOrchestration &&
+				(u.Scroll > 0 || u.Transcript != nil && u.Transcript.Last < s.After) {
+				anchor = topScrollAnchor(&u.cache.conversation, u.Scroll, previousConversationHeight)
+				if anchor.id.ordinal == -1 && previousDraft != scrollDraft(s) {
+					anchor = scrollAnchor{}
+				}
+			}
 			frame = RenderFrame(s, u, width, height)
+			if anchor.height != 0 && frame.View != ViewOrchestration && frame.ConversationHeight > 0 {
+				if scroll, ok := anchor.resized(&u.cache.conversation, frame); ok && scroll != u.Scroll {
+					u.Scroll = scroll
+					frame = RenderFrame(s, u, width, height)
+				}
+			}
 			if u.analysis == nil && u.HistoryTop && frame.View != ViewOrchestration {
 				u.Scroll = frame.ScrollMax
 				frame = RenderFrame(s, u, width, height)
@@ -397,7 +511,6 @@ func Run(ctx context.Context, c Config) error {
 			if u.analysis == nil && !u.HistoryTop && frame.View != ViewOrchestration && previousView == frame.View && u.Scroll > 0 && previousWidth == width && previousHeight == height && (previousRows != frame.ConversationRows || previousStreaming != streaming) {
 				// Preserve the first visible canonical row when incoming data or
 				// the streaming pulse changes the available transcript height.
-				// Resize keeps the user's bottom-relative offset instead.
 				u.Scroll = max(0, u.Scroll+frame.ConversationRows-previousRows-frame.ConversationHeight+previousConversationHeight)
 				frame = RenderFrame(s, u, width, height)
 			}
@@ -419,12 +532,20 @@ func Run(ctx context.Context, c Config) error {
 			} else {
 				previousWidth, previousHeight, previousRows = width, height, frame.ConversationRows
 				previousConversationHeight, previousStreaming = frame.ConversationHeight, streaming
+				previousDraft = scrollDraft(s)
 			}
 			previousView = frame.View
-			if output := renderer.Draw(frame); output != "" {
+			output := renderer.Draw(frame)
+			if memory != nil {
+				memory.measureRender(u, frame, &renderer)
+			}
+			if output != "" {
 				if _, err := io.WriteString(c.Output, output); err != nil {
 					return err
 				}
+			}
+			if err := title.update(c.Output, s, u); err != nil {
+				return err
 			}
 			if deadline := nextRender(s, u, frame.View); deadline.IsZero() {
 				clock.Stop()
@@ -483,11 +604,7 @@ func Run(ctx context.Context, c Config) error {
 			dirty = true
 		case result := <-analysisUpdates:
 			if u.analysis == result.screen {
-				p := u.analysis
-				p.accept(result, time.Now())
-				if p.report != nil && p.exportFormat != "" {
-					exportAnalysis(p.exportFormat)
-				}
+				u.analysis.accept(result, time.Now(), makeLayout(width, height).width)
 				dirty = true
 			}
 		case result := <-results:
@@ -498,6 +615,10 @@ func Run(ctx context.Context, c Config) error {
 			}
 			u.Outbox = ""
 			cancelJob = nil
+			if result.historyEpoch != nil && *result.historyEpoch != m.HistoryEpoch() {
+				dirty = true
+				continue
+			}
 			if result.permissionGeneration != "" && result.permissionGeneration != snapshot().Generation {
 				dirty = true
 				continue
@@ -512,8 +633,15 @@ func Run(ctx context.Context, c Config) error {
 					retry = nil
 				}
 			}
-			if !canceledWaiting {
+			if canceledWaiting {
+				if result.clipboard != nil {
+					_ = result.clipboard.Close()
+				}
+			} else {
 				if result.err != nil {
+					if result.clipboard != nil {
+						_ = result.clipboard.Close()
+					}
 					m.diagnostic(result.err)
 					provider := ""
 					if selected := snapshot().Selection; selected != nil {
@@ -558,8 +686,10 @@ func Run(ctx context.Context, c Config) error {
 				} else if result.sheet != nil {
 					u.Sheet = result.sheet
 					u.Notification = Notification{}
-				} else if result.clipboard != "" {
-					if err := writeClipboard(c.Output, result.clipboard); err != nil {
+				} else if result.clipboard != nil {
+					err := writeClipboardFrom(c.Output, result.clipboard)
+					_ = result.clipboard.Close()
+					if err != nil {
 						return err
 					}
 					notice(result.text, result.kind)
@@ -730,8 +860,10 @@ func Run(ctx context.Context, c Config) error {
 					if p.Kind == "copy" {
 						u.Picker = nil
 						start("copying the selected messages", func(ctx context.Context) commandResult {
-							text, err := copyPickerText(ctx, c.Client, c.ID, p)
-							return commandResult{clipboard: text, text: fmt.Sprintf("クリップボードに %d 文字コピーしました", utf8.RuneCountInString(text)), err: err}
+							if p.copyAll() {
+								return clipboardResult(prepareConversationCopy(ctx, c.Client, c.ID, p.CopyThrough, true))
+							}
+							return clipboardTextResult(CopyMessagesText(ctx, c.Client, c.ID, p.copySelection()))
 						})
 						continue
 					}
@@ -869,9 +1001,6 @@ func Run(ctx context.Context, c Config) error {
 				complete.resetMenu(&u)
 				u.Sheet = nil
 				u.Picker = nil
-				u.Scroll = 0
-				u.HistoryTop = false
-				u.Transcript = nil
 				stopSession(inbox.StopHard)
 				continue
 			}
@@ -885,9 +1014,9 @@ func Run(ctx context.Context, c Config) error {
 				u.HistoryTop = true
 				if s.LazyHistory && s.OlderDropped && !u.Busy {
 					u.HistoryLoading = true
-					start("古い履歴を読み込み中", func(ctx context.Context) commandResult {
+					startHistory("古い履歴を読み込み中", func(ctx context.Context, epoch uint64) commandResult {
 						for {
-							if err := m.LoadOlder(ctx, c.Client.(BackwardReader)); err != nil {
+							if err := m.loadOlder(ctx, c.Client.(BackwardReader), epoch); err != nil {
 								return commandResult{err: err}
 							}
 							m.mu.Lock()
@@ -903,7 +1032,7 @@ func Run(ctx context.Context, c Config) error {
 						return commandResult{olderLoaded: true, transcriptTop: true}
 					})
 				} else if s.OlderDropped && !u.Busy {
-					start("loading first canonical history page", func(ctx context.Context) commandResult {
+					startHistory("loading first canonical history page", func(ctx context.Context, _ uint64) commandResult {
 						page, err := loadTranscriptPage(ctx, c.Client, c.ID, 0, s.After, false)
 						return commandResult{transcript: page, transcriptTop: true, err: err}
 					})
@@ -917,9 +1046,7 @@ func Run(ctx context.Context, c Config) error {
 					u.OrchestrationScroll = frame.OrchestrationMax
 					continue
 				}
-				u.Scroll, u.Transcript = 0, nil
-				u.HistoryTop = false
-				previousWidth = -1
+				returnToLatest()
 				continue
 			}
 			// Some terminals synthesize arrows for a wheel in an alternate screen.
@@ -959,12 +1086,12 @@ func Run(ctx context.Context, c Config) error {
 				if u.Transcript == nil && s.LazyHistory && u.Scroll+step >= frame.ScrollMax && older && !u.Busy {
 					u.Scroll = min(frame.ScrollMax, u.Scroll+step)
 					u.HistoryLoading = true
-					start("古い履歴を読み込み中", func(ctx context.Context) commandResult {
-						err := m.LoadOlder(ctx, c.Client.(BackwardReader))
+					startHistory("古い履歴を読み込み中", func(ctx context.Context, epoch uint64) commandResult {
+						err := m.loadOlder(ctx, c.Client.(BackwardReader), epoch)
 						return commandResult{olderLoaded: true, olderStep: step, err: err}
 					})
 				} else if u.Scroll >= frame.ScrollMax && older && boundary > 1 && !u.Busy {
-					start("loading earlier canonical history", func(ctx context.Context) commandResult {
+					startHistory("loading earlier canonical history", func(ctx context.Context, _ uint64) commandResult {
 						page, err := loadTranscriptPage(ctx, c.Client, c.ID, boundary, s.After, true)
 						return commandResult{transcript: page, err: err}
 					})
@@ -985,15 +1112,15 @@ func Run(ctx context.Context, c Config) error {
 				}
 				if u.Scroll == 0 && u.Transcript != nil && u.Transcript.Last < s.After && !u.Busy {
 					boundary := u.Transcript.Last
-					start("loading later canonical history", func(ctx context.Context) commandResult {
+					startHistory("loading later canonical history", func(ctx context.Context, _ uint64) commandResult {
 						page, err := loadTranscriptPage(ctx, c.Client, c.ID, boundary, s.After, false)
 						return commandResult{transcript: page, transcriptTop: true, err: err}
 					})
 				} else {
+					wasScrolled := u.Scroll > 0
 					u.Scroll = max(0, u.Scroll-scrollStep)
-					if u.Scroll == 0 && u.Transcript != nil && u.Transcript.Last >= s.After {
-						u.Transcript = nil
-						previousWidth = -1
+					if u.Scroll == 0 && (u.Transcript == nil && wasScrolled || u.Transcript != nil && u.Transcript.Last >= s.After) {
+						returnToLatest()
 					}
 				}
 				continue
@@ -1060,8 +1187,6 @@ func Run(ctx context.Context, c Config) error {
 			}
 			command, registered := submittedCommand(line)
 			if !registered {
-				u.Scroll = 0
-				u.Transcript = nil
 				payload, _ := json.Marshal(line)
 				send(inbox.Input{ID: inbox.ID(uuid.New().String()), Kind: inbox.InputExternal, Payload: payload})
 				continue
@@ -1151,16 +1276,10 @@ func Run(ctx context.Context, c Config) error {
 					if err != nil {
 						return commandResult{err: err}
 					}
-					var text string
 					if last {
-						text, err = LastResponseText(ctx, c.Client, c.ID, through)
-					} else {
-						text, err = ConversationText(ctx, c.Client, c.ID, through)
+						return clipboardTextResult(LastResponseText(ctx, c.Client, c.ID, through))
 					}
-					if err != nil {
-						return commandResult{err: err}
-					}
-					return commandResult{clipboard: text, text: fmt.Sprintf("クリップボードに %d 文字コピーしました", utf8.RuneCountInString(text))}
+					return clipboardResult(prepareConversationCopy(ctx, c.Client, c.ID, through, false))
 				})
 			case "/help":
 				u.Sheet = helpSheet(u.Theme, height < 20)

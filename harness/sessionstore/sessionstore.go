@@ -60,6 +60,16 @@ type ModelResponse struct {
 // ObserveSubscriptionSuccess projects a completed Claude response as evidence
 // that requests can proceed. Older responses can use the recorded selection.
 func (r ModelResponse) ObserveSubscriptionSuccess(latest *llm.SubscriptionObservations, active *RuntimeSelection, at time.Time) {
+	var provider string
+	if active != nil {
+		provider = active.Provider
+	}
+	r.ObserveSubscriptionSuccessWithProvider(latest, provider, at)
+}
+
+// ObserveSubscriptionSuccessWithProvider is the same projection for readers
+// retaining only the effective provider, or an empty string if none is set.
+func (r ModelResponse) ObserveSubscriptionSuccessWithProvider(latest *llm.SubscriptionObservations, activeProvider string, at time.Time) {
 	if r.AdapterError || r.Response.Failure != nil || r.Response.Stop != llm.StopComplete {
 		return
 	}
@@ -67,8 +77,8 @@ func (r ModelResponse) ObserveSubscriptionSuccess(latest *llm.SubscriptionObserv
 	if provider == "" {
 		provider = r.Response.Usage.Provider
 	}
-	if provider == "" && active != nil {
-		provider = active.Provider
+	if provider == "" {
+		provider = activeProvider
 	}
 	if provider == "claude" {
 		latest.ObserveClaudeSuccess(at)

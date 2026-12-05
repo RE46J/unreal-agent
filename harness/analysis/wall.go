@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	"maps"
 	"path/filepath"
@@ -84,18 +85,15 @@ func (a *Accumulator) wallSignal(tools []ToolSample) WallSignal {
 		}
 	}
 	for id, times := range a.metrics.times {
-		if !times.end.IsZero() && operationWaitsForChildren(a.operations[id]) {
+		if !times.end.IsZero() && a.operations[id].childWait {
 			w.add(TimeChildren, times.start, times.end)
 		}
 	}
 	for _, call := range a.calls {
-		if call.status == nil {
-			continue
-		}
-		for _, id := range call.status.Status.WaitingFor {
-			if a.operations[id].ToolName == "SubagentStart" {
+		for _, id := range call.waitingFor {
+			if a.operations[id].childStart {
 				wait := a.metrics.times[id]
-				if !wait.end.IsZero() || terminalCall(call, a.operations) == "" {
+				if !wait.end.IsZero() || terminalCall(call, a.operationStatus) == "" {
 					w.add(TimeChildren, wait.start, wait.end)
 				}
 			}
@@ -129,6 +127,12 @@ func toolWaitsForChildren(call llm.ToolCall) bool {
 
 func operationWaitsForChildren(op operation.Operation) bool {
 	if op.Type != operation.TypeShell {
+		return false
+	}
+	// Only a \u escape can encode a letter of these words differently, so a
+	// state without both words and without \u has no matching command.
+	if !bytes.Contains(op.State, []byte(`\u`)) &&
+		(!bytes.Contains(op.State, []byte("subagent")) || !bytes.Contains(op.State, []byte("wait"))) {
 		return false
 	}
 	state, err := operation.DecodeShellState(op)

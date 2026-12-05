@@ -70,6 +70,223 @@ func TestWindowReservesAnotherWOfGrowthAfterRebuild(t *testing.T) {
 	}
 }
 
+func TestWindowKeepsNewestBatchesThatFit(t *testing.T) {
+	const threshold = 10_000
+	for _, tc := range []struct {
+		name, provider string
+		human          bool
+	}{
+		{name: "child", provider: claudeagent.ProviderID},
+		{name: "after-human-input", provider: "openai-codex", human: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newContextFixture(t, tc.provider, contextengine.Config{
+				WindowThresholdTokens: threshold, L2TargetTokens: 1_000, InputBudget: 50_000,
+			})
+			f.b.SetWindowSource("fixture", nil)
+			const brief = "Continue the review from the existing results."
+			if tc.human {
+				f.user(t, "brief", brief)
+			} else {
+				payload, err := json.Marshal(inbox.PeerMessage{Version: 1, Sender: "parent", Target: "fixture",
+					Handle: "parent", Kind: "message", Text: brief})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.item(t, sessionstore.ItemInput, inbox.Input{ID: "brief", Kind: inbox.InputPeer, Payload: payload})
+			}
+			batch := func(id session.TurnID, tokens int) {
+				name := string(id)
+				f.item(t, sessionstore.ItemTurn, session.Turn{ID: id, Type: session.TurnRegular})
+				f.item(t, sessionstore.ItemModelResponse, sessionstore.ModelResponse{TurnID: id, Response: llm.Response{Output: []llm.Item{
+					{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleAssistant, Text: name + ": " + strings.Repeat("work", tokens)}},
+					fixtureCall(name+"-read", "Read", "{}"), fixtureCall(name+"-grep", "Grep", "{}"),
+				}}})
+				for _, call := range []string{name + "-read", name + "-grep"} {
+					f.item(t, sessionstore.ItemToolCallStatus, sessionstore.ToolCallStatus{
+						TurnID: id, CallID: call, Status: tool.CallStatus{Error: "recorded result for " + call},
+					})
+				}
+			}
+			batch("oldest", 5_000)
+			batch("too-old", 1_600)
+			cut, first := f.b.lastUnit, len(f.b.deriveItems())
+			batch("recent-one", 2_000)
+			batch("recent-two", 2_000)
+			batch("in-flight", 100)
+
+			preferred, minimum := f.b.windowCuts(f.b.engine.Units())
+			before := fullTurnEstimate(f.b)
+			if preferred != "" || minimum <= cut || before < threshold {
+				t.Fatalf("fixture must exceed the target at the preferred cut and have recent history before the in-flight cut: %s, %s, %d", preferred, minimum, before)
+			}
+			want := f.b.deriveItems()[first:]
+			var records []sessionstore.ContextRecord
+			if err := f.b.PrepareContext(t.Context(), windowRecorder(t, f, &records), false); err != nil {
+				t.Fatal(err)
+			}
+			if len(records) != 1 || records[0].Kind != sessionstore.ContextWindowBoundary {
+				t.Fatalf("expected a single rebuild, got %d records", len(records))
+			}
+			w := records[0].Window
+			t.Logf("input before rebuild %d, after rebuild %d, target %d; L1 tail %d tokens / %d items (%s)",
+				w.BeforeTokens, w.AfterTokens, w.RebuildTargetTokens, w.Tail.Tokens, w.Tail.Items, w.Estimator)
+			built, err := f.b.Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w.BeforeTokens != before || w.BeforeMeasurement != "estimated" || w.RebuildTargetTokens != threshold/2 ||
+				w.AfterTokens != fullTurnEstimate(f.b) || w.AfterTokens != built.Report.Context.EstimatedInputTokens || w.AfterTokens > w.RebuildTargetTokens {
+				t.Fatalf("incorrect rebuild measurements: %+v", w)
+			}
+			if records[0].Through != cut || !reflect.DeepEqual(built.Request.Input[2:], want) || w.AfterTokens < w.RebuildTargetTokens*9/10 {
+				t.Fatalf("rebuild kept %d items at cut %s, want %d items (whole batches) at %s near the target",
+					len(built.Request.Input[2:]), records[0].Through, len(want), cut)
+			}
+		})
+	}
+}
+
+func TestWindowRecentBatchesKeepLateToolReceiptWithItsCall(t *testing.T) {
+	f := newContextFixture(t, "openai-codex", contextengine.Config{
+		WindowThresholdTokens: 6_000, L2TargetTokens: 1_000,
+	})
+	f.b.SetWindowSource("fixture", nil)
+	respond := func(id session.TurnID, items ...llm.Item) {
+		t.Helper()
+		f.item(t, sessionstore.ItemTurn, session.Turn{ID: id, Type: session.TurnRegular})
+		f.item(t, sessionstore.ItemModelResponse, sessionstore.ModelResponse{TurnID: id, Response: llm.Response{Output: items}})
+	}
+	message := func(text string) llm.Item {
+		return llm.Item{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleAssistant, Text: text}}
+	}
+	respond("old", message(strings.Repeat("obsolete work ", 2_000)))
+	respond("lookup", fixtureCall("late", "Read", "{}"))
+	respond("intervening", message(strings.Repeat("earlier work ", 1_000)))
+	cut := f.b.lastUnit
+	f.item(t, sessionstore.ItemToolCallStatus, sessionstore.ToolCallStatus{
+		TurnID: "lookup", CallID: "late", Status: tool.CallStatus{Error: "late tool result"},
+	})
+	respond("ack", message(strings.Repeat("recent work ", 500)))
+	respond("last", message("latest work"))
+	if f.b.unsettledGroups[f.b.callGroups["late"]] != nil {
+		t.Fatal("fixture's late receipt was not acknowledged")
+	}
+
+	var records []sessionstore.ContextRecord
+	if err := f.b.PrepareContext(t.Context(), windowRecorder(t, f, &records), false); err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || records[0].Through != cut || len(records[0].Retained) != 1 ||
+		records[0].Window.AfterTokens > records[0].Window.RebuildTargetTokens {
+		t.Fatalf("expected one in-budget cut retaining the earlier call: %+v", records)
+	}
+	built, err := f.b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := built.Request.Input[2:]
+	if len(tail) != 4 {
+		t.Fatalf("expected call, receipt and both recent messages, kept %d items", len(tail))
+	}
+	call, callOK := tail[0].Data.(llm.ToolCall)
+	result, resultOK := tail[1].Data.(llm.ToolResult)
+	if !callOK || !resultOK || call.CallID != "late" || result.CallID != call.CallID {
+		t.Fatal("cut split the acknowledged call and its late receipt")
+	}
+}
+
+// A child that loses its task at a rebuild searches the record for it. Every
+// window keeps the task and the parent's later messages to the same handle;
+// messages from the child's own children remain ordinary history.
+func TestWindowKeepsChildTaskAndParentMessages(t *testing.T) {
+	const threshold = 10_000
+	for _, provider := range []string{claudeagent.ProviderID, "openai-codex"} {
+		t.Run(provider, func(t *testing.T) {
+			f := newContextFixture(t, provider, contextengine.Config{
+				WindowThresholdTokens: threshold, L2TargetTokens: 1_000, InputBudget: 50_000,
+			})
+			f.b.SetWindowSource("child-self", nil)
+			peer := func(id, sender, handle, kind, text string) {
+				t.Helper()
+				payload, err := json.Marshal(inbox.PeerMessage{Version: 1, Sender: sender, Target: "child-self", Handle: handle, Kind: kind, Text: text})
+				if err != nil {
+					t.Fatal(err)
+				}
+				f.item(t, sessionstore.ItemInput, inbox.Input{ID: inbox.ID(id), Kind: inbox.InputPeer, Payload: payload})
+			}
+			batch := func(id session.TurnID, tokens int) {
+				t.Helper()
+				name := string(id)
+				f.item(t, sessionstore.ItemTurn, session.Turn{ID: id, Type: session.TurnRegular})
+				f.item(t, sessionstore.ItemModelResponse, sessionstore.ModelResponse{TurnID: id, Response: llm.Response{Output: []llm.Item{
+					{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleAssistant, Text: name + ": " + strings.Repeat("work", tokens)}},
+					fixtureCall(name+"-read", "Read", "{}"),
+				}}})
+				f.item(t, sessionstore.ItemToolCallStatus, sessionstore.ToolCallStatus{
+					TurnID: id, CallID: name + "-read", Status: tool.CallStatus{Error: "recorded result for " + name},
+				})
+			}
+			const (
+				task      = "Task brief: audit the parser and report each failing case."
+				followUp  = "Parent follow-up: also list the fixtures you changed."
+				grandkid  = "Grandchild progress: halfway through the fixtures."
+				grandkidE = "Child start-9 ended: completed"
+			)
+			peer(inbox.TaskInputPrefix+"start-1", "parent-session", "start-1", "message", task)
+			batch("first", 3_000)
+			peer("send:op-2", "parent-session", "start-1", "message", followUp)
+			peer("send:op-3", "child-grandchild", "start-9", "message", grandkid)
+			peer("ended:start-9", "child-grandchild", "start-9", "ended", grandkidE)
+			batch("second", 4_000)
+			batch("third", 3_000)
+			if len(f.b.parentInstructions) != 2 {
+				t.Fatalf("marked %d parent instructions, want the task and one follow-up", len(f.b.parentInstructions))
+			}
+
+			var records []sessionstore.ContextRecord
+			persist := windowRecorder(t, f, &records)
+			check := func(boundaries int) {
+				t.Helper()
+				if err := f.b.PrepareContext(t.Context(), persist, false); err != nil {
+					t.Fatal(err)
+				}
+				var last *sessionstore.ContextRecord
+				n := 0
+				for i := range records {
+					if records[i].Kind == sessionstore.ContextWindowBoundary {
+						last, n = &records[i], n+1
+					}
+				}
+				if n != boundaries || last.Window.AfterTokens > last.Window.RebuildTargetTokens {
+					t.Fatalf("got %d boundaries (want %d) or an over-target window", n, boundaries)
+				}
+				for id := range f.b.parentInstructions {
+					if !slices.Contains(last.Retained, id) {
+						t.Fatalf("boundary %d did not retain parent instruction %s: %v", n, id, last.Retained)
+					}
+				}
+				built, err := f.b.Build()
+				if err != nil {
+					t.Fatal(err)
+				}
+				text := requestText(built)
+				taskAt, followUpAt := strings.Index(text, task), strings.Index(text, followUp)
+				if taskAt < 0 || followUpAt < taskAt {
+					t.Fatalf("window %d lost the task or the parent's follow-up:\n%s", n, text)
+				}
+				if strings.Contains(text, grandkid) || strings.Contains(text, grandkidE) || strings.Contains(text, "first: ") {
+					t.Fatalf("window %d kept history before its cut besides the parent's instructions", n)
+				}
+			}
+			check(1)
+			batch("fourth", 6_000)
+			batch("fifth", 5_000)
+			check(2)
+		})
+	}
+}
+
 func TestWindowRecordsRequiredMinimumWithoutDroppingInput(t *testing.T) {
 	const threshold = 2_000
 	f := newContextFixture(t, "openai-codex", contextengine.Config{

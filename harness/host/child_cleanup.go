@@ -40,8 +40,10 @@ func (s *Session) cancelStoppedChildren(ctx context.Context, interrupted bool) e
 		}
 		if interrupted && s.runtime.InterruptedInput != nil && !s.childReports.Has(op.ID) {
 			input, err := s.runtime.InterruptedInput(op)
-			if err == nil && input != nil && s.submissions[input.ID] == nil {
-				err = s.store.AppendInput(ctx, s.ID, *input)
+			if err == nil && input != nil {
+				if _, exists := s.submissions[input.ID]; !exists {
+					err = s.store.AppendInput(ctx, s.ID, *input)
+				}
 			}
 			result = errors.Join(result, err)
 		}

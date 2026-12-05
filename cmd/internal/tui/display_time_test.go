@@ -26,8 +26,9 @@ func TestResetDisplayUsesLocalZoneAndLabelsClocks(t *testing.T) {
 		window := analysis.SubscriptionWindow{SubscriptionObservation: llm.SubscriptionObservation{
 			Provider: "claude", SubscriptionUsage: llm.SubscriptionUsage{Window: "five_hour", ResetsAt: reset, UsedPercent: new(80.0)},
 		}}
-		if got := subscriptionBar([]analysis.SubscriptionWindow{window}, Theme{}, 90, 30).plain(); !strings.Contains(got, wantFooter) {
-			t.Fatalf("footer clock = %q, want %q", got, wantFooter)
+		// The footer shows only what is left, never the reset clock.
+		if got := subscriptionBar([]analysis.SubscriptionWindow{window}, Theme{}, 90).plain(); strings.Contains(got, wantFooter) || !strings.Contains(got, "残り20%") {
+			t.Fatalf("footer = %q, want 残り20%% without %q", got, wantFooter)
 		}
 		return
 	}

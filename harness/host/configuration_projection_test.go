@@ -115,7 +115,7 @@ func TestConfigurationProjectInstructionsFailClosed(t *testing.T) {
 			check(HistoryItem(canonical)) // Direct construction must not bypass redaction.
 			check(ProjectHistoryItem(sessionstore.Item(ProjectHistoryItem(canonical))))
 			observer := &Session{Generation: "configuration-events", running: true,
-				submissions: map[inbox.ID]*submission{}, operations: map[operation.ID]operation.Operation{},
+				submissions: map[inbox.ID]submissionEntry{}, operations: map[operation.ID]operation.Operation{},
 				subscribers: map[uint64]chan Event{}}
 			observer.rememberItem(canonical, false)
 			view, err := observer.Inspect(0, 1)

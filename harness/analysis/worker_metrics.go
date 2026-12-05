@@ -76,9 +76,11 @@ type RequestMetric struct {
 }
 
 type childStart struct {
-	activity   llm.ActivityRecord
-	recordedAt time.Time
+	layer, provider, model, effort string
+	startedAt, recordedAt          time.Time
 }
+
+type responseIdentity struct{ id, provider, model, effort string }
 type reviewEvidence struct {
 	decision   string
 	rejections int
@@ -103,7 +105,8 @@ type sessionMetrics struct {
 	waitRetryAt     time.Time
 	waitSource      string
 	waitSpans       []workSpan
-	responseRuntime llm.ActivityRecord
+	responseRuntime responseIdentity
+	skipWaitSpans   bool
 }
 
 func newSessionMetrics(id session.ID) *sessionMetrics {
@@ -167,7 +170,7 @@ func (m *sessionMetrics) apply(item host.HistoryItem, active *sessionstore.Runti
 			// A child's own request activity can identify its transport. Starts
 			// of its descendants describe those children, never this Session.
 			if a.Kind != "child_start" && a.Kind != llm.ActivitySubscriptionUsage && a.Provider != "" {
-				m.responseRuntime = *a
+				m.responseRuntime = responseIdentity{a.ID, a.Provider, a.Model, a.Effort}
 			}
 			if a.Kind == "host_start" && m.finish == "" {
 				m.ended = time.Time{}
@@ -176,7 +179,8 @@ func (m *sessionMetrics) apply(item host.HistoryItem, active *sessionstore.Runti
 			if a.Kind == "child_start" {
 				// Restarts may record another launch; retain the first start.
 				if _, ok := m.starts[a.ID]; !ok {
-					m.starts[a.ID] = childStart{*a, item.RecordedAt}
+					m.starts[a.ID] = childStart{layer: a.Layer, provider: a.Provider, model: a.Model, effort: a.Effort,
+						startedAt: a.StartedAt, recordedAt: item.RecordedAt}
 				}
 			}
 			if a.Kind == "usage_limit_wait" {
@@ -227,7 +231,7 @@ func (m *sessionMetrics) apply(item host.HistoryItem, active *sessionstore.Runti
 		m.parent, m.template, m.finish, m.endSource = "", "", "", ""
 		m.layer = ""
 		m.selection = nil
-		m.responseRuntime = llm.ActivityRecord{}
+		m.responseRuntime = responseIdentity{}
 		m.ended = time.Time{}
 	}
 }
@@ -243,9 +247,9 @@ func (m *sessionMetrics) responseModel(response llm.Response, active *sessionsto
 		key.Provider = viewer.SafeText(response.Usage.Provider)
 	}
 	a := m.responseRuntime
-	activityMatches := a.Model == response.Model || a.ID != "" && a.ID == response.ID
+	activityMatches := a.model == response.Model || a.id != "" && a.id == response.ID
 	if key.Provider == "" && activityMatches {
-		key.Provider = viewer.SafeText(a.Provider)
+		key.Provider = viewer.SafeText(a.provider)
 	}
 	if key.Provider == "" && active != nil && response.Model == active.Model {
 		key.Provider = viewer.SafeText(active.Provider)
@@ -256,8 +260,8 @@ func (m *sessionMetrics) responseModel(response llm.Response, active *sessionsto
 		key.Provider = opencodego.ProviderID
 	}
 	key.Effort = ""
-	if activityMatches && a.Provider == key.Provider {
-		key.Effort = viewer.SafeText(a.Effort)
+	if activityMatches && a.provider == key.Provider {
+		key.Effort = viewer.SafeText(a.effort)
 	} else if active != nil && response.Model == active.Model && key.Provider == active.Provider {
 		key.Effort = viewer.SafeText(string(active.Effort))
 	}
@@ -303,7 +307,9 @@ func (m *sessionMetrics) addWait(start, end time.Time, source string) {
 		return
 	}
 	m.wait.add(end.Sub(start).Seconds(), source)
-	m.waitSpans = append(m.waitSpans, workSpan{start, end})
+	if !m.skipWaitSpans {
+		m.waitSpans = append(m.waitSpans, workSpan{start, end})
+	}
 }
 
 func (m *sessionMetrics) waitMetric(complete bool) Metric {

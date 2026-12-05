@@ -158,7 +158,7 @@ func TestDefaultSubagentsLeadAtMaxWorkersUnchanged(t *testing.T) {
 
 func assertProgressGuidance(t *testing.T, prompt string) {
 	t.Helper()
-	for _, rule := range []string{"Send progress, acknowledgements and completion estimates with SendParent progress: true", "without waking it", "For questions, decisions or approvals, omit progress (false by default) to wake the parent", "Do not repeat the same content across messages, progress updates and Finish"} {
+	for _, rule := range []string{"Report once, with Finish. Before that, use SendParent progress: true only for a result the brief asks for early", "without waking it", "For questions, decisions or approvals, omit progress (false by default) to wake the parent", "Do not repeat the same content across messages, progress updates and Finish"} {
 		if !strings.Contains(prompt, rule) {
 			t.Fatalf("child prompt lacks %q: %s", rule, prompt)
 		}
@@ -183,7 +183,7 @@ func TestDefaultPromptsUseFinishFieldsAndCollectorContract(t *testing.T) {
 			}
 		})
 	}
-	for _, want := range []string{"Do not ask collectors to save files; use a worker or save them yourself", "Batch these questions per collector", "precise, self-contained tasks"} {
+	for _, want := range []string{"Do not ask collectors to save files; use a worker or save them yourself", "all such questions of the moment in one task, not one collector per question", "Assign outcomes, not steps", "Children report once when done"} {
 		if !strings.Contains(leadPrompt, want) {
 			t.Fatal("lead lacks", want)
 		}

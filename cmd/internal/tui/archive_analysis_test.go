@@ -70,12 +70,11 @@ func TestAnalysisRestoresEndFromArchiveIndexWhenChildHasNoEndRecord(t *testing.T
 	if _, err := h.Resume(t.Context(), host.Options{ID: "main"}); err != nil {
 		t.Fatal(err)
 	}
-	reader := viewer.ParentReader{Host: h, ParentID: "main", Directory: dir}
-	tree, err := analysis.ReadTree(t.Context(), "main", reader.InspectTree)
+	data, err := analysis.NewTreeReader(dir).Read(t.Context(), "main", entry.EndedAt.Add(time.Minute), nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	report := tree.Report(entry.EndedAt.Add(time.Minute), nil)
+	report := data.Report
 	for _, child := range report.Dashboard.Children {
 		if child.ID == id && child.End.Equal(entry.EndedAt) && child.Result == "canceled" {
 			return
@@ -113,6 +112,11 @@ func TestAnalyzeExportAndParentProjectionIdenticalAfterChildArchive(t *testing.T
 	}
 	reader := viewer.ParentReader{Host: h, ParentID: "main", Directory: dir}
 	now := time.Unix(1800000000, 0).UTC()
+	treeReader := analysis.NewTreeReader(dir)
+	readExport := func(ctx context.Context, now time.Time, rows []viewer.Row) (analysis.TreeData, error) {
+		data, err := treeReader.Read(ctx, owner.ID, now, rows, owner.ChildModelProgress)
+		return data.Export(), err
+	}
 	project := func() ([]byte, []viewer.Row, host.View) {
 		t.Helper()
 		v, err := owner.Inspect(0, 10000)
@@ -133,7 +137,10 @@ func TestAnalyzeExportAndParentProjectionIdenticalAfterChildArchive(t *testing.T
 			}
 		}
 		rows := client.Model.Rows(now)
-		report := m.Analysis(now, rows)
+		report, err := m.freezeAnalysisLive().readExport(t.Context(), readExport, now, rows, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
 		if report.AgentCounts.Discovered != 6 || report.AgentCounts.Observed != 6 || report.AgentCounts.Success != 2 || report.AgentCounts.Failed != 2 || report.AgentCounts.Canceled != 2 {
 			t.Fatal("analysis lost child results", report.AgentCounts)
 		}

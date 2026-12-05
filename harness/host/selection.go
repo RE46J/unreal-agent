@@ -7,10 +7,10 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 )
 
-func (s *Session) verifyRuntimeSelections() error {
+func verifyRuntimeSelections(items []sessionstore.Item) error {
 	var revision, active uint64
 	var pending *sessionstore.RuntimeSelection
-	for _, item := range s.items {
+	for _, item := range items {
 		if item.Kind == sessionstore.ItemFork {
 			revision, active, pending = 0, 0, nil
 		}
@@ -87,13 +87,18 @@ func (s *Session) SelectRuntime(ctx context.Context, generation string, expected
 	if choice.Validate() != nil || choice.RequestID == "" {
 		return errors.New("invalid runtime selection")
 	}
-	if s.runtime.ValidateSelection != nil {
-		if err := s.runtime.ValidateSelection(choice); err != nil {
+	if s.validateSelection != nil {
+		if err := s.validateSelection(choice); err != nil {
 			return err
 		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	unload, err := s.loadStopped(ctx)
+	if err != nil {
+		return err
+	}
+	defer unload()
 	if !s.running {
 		// The executing runtime has released its writer. A stopped selection
 		// owns that same lease for its one append; it must not write alongside
@@ -103,29 +108,37 @@ func (s *Session) SelectRuntime(ctx context.Context, generation string, expected
 			return err
 		}
 		defer writer.Close()
-		page, err := s.store.Items(ctx, s.ID, sessionstore.Sequence(len(s.items)), 1)
+		if s.stoppedSize != 0 {
+			if err = s.verifyStoppedWrite(ctx); err != nil {
+				return err
+			}
+			defer s.finishStoppedWrite(ctx)
+		} else {
+			page, err := s.store.Items(ctx, s.ID, s.lastItem, 1)
+			if err != nil {
+				return err
+			}
+			if len(page.Items) > 0 || page.NextAfter != s.lastItem {
+				return ErrConflict
+			}
+		}
+	}
+	if !s.canSelect || s.selection == nil || s.validateSelection == nil && choice.Provider != s.selection.Provider {
+		return errors.New("runtime switching unavailable")
+	}
+	if seq := s.selectionRequests[choice.RequestID]; seq != 0 {
+		history := sessionHistory{Session: s}
+		defer history.close()
+		item, err := history.itemAt(ctx, seq)
 		if err != nil {
 			return err
 		}
-		if len(page.Items) > 0 || page.NextAfter != sessionstore.Sequence(len(s.items)) {
-			return ErrConflict
+		old := *item.Data.(sessionstore.HostRecord).Selection
+		choice.Revision = old.Revision
+		if choice == old {
+			return nil
 		}
-	}
-	if s.runtime.ApplySelection == nil || s.selection == nil || s.runtime.ValidateSelection == nil && choice.Provider != s.selection.Provider {
-		return errors.New("runtime switching unavailable")
-	}
-	for i := len(s.items) - 1; i >= 0; i-- {
-		if s.items[i].Kind == sessionstore.ItemFork {
-			break
-		}
-		if r, ok := s.items[i].Data.(sessionstore.HostRecord); ok && r.Kind == sessionstore.HostRuntimeSelection && r.Selection.RequestID == choice.RequestID {
-			old := *r.Selection
-			choice.Revision = old.Revision
-			if choice == old {
-				return nil
-			}
-			return ErrConflict
-		}
+		return ErrConflict
 	}
 	revision := s.selection.Revision
 	if s.pendingSelection != nil {

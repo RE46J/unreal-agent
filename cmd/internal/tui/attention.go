@@ -2,21 +2,25 @@ package tui
 
 import (
 	"fmt"
+	"strings"
+
+	"github.com/unreallabsai/unreal-agent/cmd/internal/tui/markdown"
+	"github.com/unreallabsai/unreal-agent/cmd/internal/tui/terminaltext"
 	"github.com/unreallabsai/unreal-agent/internal/buildfeatures"
 	"github.com/unreallabsai/unreal-agent/internal/usertext"
-	"strings"
 )
 
 // attentionBand is drawn across both panes, directly above the keybar. It uses
 // the current conversation, independent of a scrolled transcript page.
 func attentionBand(s Snapshot, u UIState, l layout) []line {
 	type notice struct {
-		text string
-		role colorRole
+		text     string
+		role     colorRole
+		question bool
 	}
 	var notices []notice
 	if s.Selection != nil && buildfeatures.Disabled(s.Selection.Provider) || s.PendingSelection != nil && buildfeatures.Disabled(s.PendingSelection.Provider) {
-		notices = append(notices, notice{"▲ " + buildfeatures.OpenCodeGoDisabledMessage, bandBad})
+		notices = append(notices, notice{text: "▲ " + buildfeatures.OpenCodeGoDisabledMessage, role: bandBad})
 	}
 	if s.Failure != "" || strings.Contains(s.Status, "failed") {
 		reason := s.Failure
@@ -27,11 +31,11 @@ func attentionBand(s Snapshot, u UIState, l layout) []line {
 		if s.Selection != nil {
 			provider = s.Selection.Provider
 		}
-		notices = append(notices, notice{"✗ " + usertext.Failure("", reason, provider), bandBad})
+		notices = append(notices, notice{text: "✗ " + usertext.Failure("", reason, provider), role: bandBad})
 	}
 	approvalOpen := u.Picker != nil && (u.Picker.Kind == "permissions" || u.Picker.Kind == "permission-once")
 	if n := len(s.Permissions.Pending); n > 0 && !approvalOpen {
-		notices = append(notices, notice{fmt.Sprintf("▲ 承認待ち %d件  /permissions", n), bandWarn})
+		notices = append(notices, notice{text: fmt.Sprintf("▲ 承認待ち %d件  /permissions", n), role: bandWarn})
 	}
 	messages := s.Attention
 	if !s.LazyHistory {
@@ -46,7 +50,7 @@ func attentionBand(s Snapshot, u UIState, l layout) []line {
 		}
 	}
 	for _, message := range messages {
-		notices = append(notices, notice{"▲ 要確認  " + message + "  ↑ 会話で確認", bandWarn})
+		notices = append(notices, notice{text: message, role: bandWarn, question: true})
 	}
 	if len(notices) == 0 {
 		return nil
@@ -57,11 +61,19 @@ func attentionBand(s Snapshot, u UIState, l layout) []line {
 	}
 	n := notices[0]
 	// Measure the actual fallback delimiters as well as the reserved count.
-	overhead := u.Theme.roleLine(extra, n.role).width()
-	text := tail(u.Theme.chrome(n.text), max(0, l.width-overhead), u.Theme) + extra
+	width := max(0, l.width-u.Theme.roleLine(extra, n.role).width())
+	if n.question {
+		const prefix = "▲ 要確認  "
+		if !u.Theme.Plain {
+			n.text = markdown.Preview(terminaltext.Clean(n.text), max(0, width-textLine(prefix, normal).width()), false)
+		}
+		n.text = prefix + n.text + "  ↑ 会話で確認"
+	}
+	text := tail(u.Theme.chrome(n.text), width, u.Theme) + extra
 	return []line{u.Theme.roleLine(text, n.role).clip(l.width)}
 }
 
 func firstLine(text string) string {
-	return strings.SplitN(SafeText(text), "\n", 2)[0]
+	first, _, _ := strings.Cut(text, "\n")
+	return SafeText(first)
 }

@@ -227,7 +227,7 @@ func TestFullAccessEditRunsAndIsRecorded(t *testing.T) {
 			t.Fatalf("generation statistics = %+v", g)
 		}
 	}
-	if !strings.Contains(h.progress.String(), "Editing") || !strings.Contains(h.progress.String(), "Claude Code Edit: "+path) {
+	if !strings.Contains(h.progress.String(), "Editing") || strings.Contains(h.progress.String(), "Claude Code Edit") {
 		t.Fatalf("progress = %q", h.progress.String())
 	}
 	args, _ := os.ReadFile(h.args)

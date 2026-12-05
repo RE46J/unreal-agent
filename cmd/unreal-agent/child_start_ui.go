@@ -37,7 +37,7 @@ func childStartCommand(client *gateway.Client, id session.ID, next func(context.
 		} else {
 			return next(ctx, line)
 		}
-		v, e := client.Inspect(ctx, id, 0, 1)
+		v, e := client.Version(ctx, id)
 		if e != nil {
 			return "child start unavailable; /children retry-start reuses its input ID", true
 		}

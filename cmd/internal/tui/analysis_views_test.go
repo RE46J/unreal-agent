@@ -10,9 +10,7 @@ import (
 	"github.com/rivo/uniseg"
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/contextengine"
-	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
-	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
@@ -400,7 +398,7 @@ func TestAnalysisTimeRawExpansionAndArrowPageScroll(t *testing.T) {
 		t.Fatal("raw events leaked into default Time")
 	}
 	p.key(Key{Text: "e"}, f)
-	p.rendered.raw = true
+	p.rendered = analysisTarget{view: "Time", width: 79, raw: true}
 	p.rows = analysisRows(r, p.rendered, ui.Theme)
 	text := strings.Join(RenderFrame(Snapshot{}, ui, 80, 14).Lines, "\n")
 	if !p.raw || !strings.Contains(text, "Bash completed") || strings.Contains(text, "Per hour") {
@@ -421,11 +419,11 @@ func TestAnalyzeReturnsToChatDuringBlockedHistoryRead(t *testing.T) {
 	defer cancel()
 	go func() {
 		done <- Run(ctx, Config{ID: "s", Client: f, Keys: keys, Output: out, Theme: &Theme{Plain: true},
-			AnalysisInspect: func(ctx context.Context, _ session.ID, _ sessionstore.Sequence, _ int) (host.View, error) {
+			AnalysisRead: func(ctx context.Context, _ time.Time, _ []viewer.Row, _ viewer.AnalysisView) (analysis.TreeData, error) {
 				entered <- struct{}{}
 				<-ctx.Done()
 				ended <- struct{}{}
-				return host.View{}, ctx.Err()
+				return analysis.TreeData{}, ctx.Err()
 			},
 		})
 	}()
@@ -435,10 +433,15 @@ func TestAnalyzeReturnsToChatDuringBlockedHistoryRead(t *testing.T) {
 	waitFor(t, func() bool { return strings.Contains(out.text(), "Overview") })
 	select {
 	case <-entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("analysis did not start reading")
+		t.Fatal("picker requested a sheet")
+	default:
 	}
 	keys <- Key{Name: "enter"}
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("analysis did not start reading after selecting a sheet")
+	}
 	waitFor(t, func() bool {
 		return strings.Contains(out.text(), "Reading analysis") && strings.Contains(out.text(), "Is this Session healthy") && !strings.Contains(out.text(), "Ask")
 	})

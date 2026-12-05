@@ -13,39 +13,77 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
+	"github.com/unreallabsai/unreal-agent/harness/tool"
 )
 
-func TestObservePagesKeepsFixedCursorAndLeavesOperationsForSubscribe(t *testing.T) {
-	items := make([]sessionstore.Item, 2050)
-	for i := range items {
-		items[i] = sessionstore.Item{Sequence: sessionstore.Sequence(i + 1), Kind: sessionstore.ItemInput,
-			Data: input(fmt.Sprint(i), strings.Repeat("long text ", 100))}
-	}
-	op := operation.Operation{ID: "work", Status: operation.StatusCompleted, State: []byte("{}")}
-	s := &Session{
-		ID: "s", Generation: "generation", revision: 7, items: items,
-		snapshot:   sessionstore.Snapshot{Session: session.Session{ID: "s"}},
-		operations: map[operation.ID]operation.Operation{op.ID: op},
-	}
-	pages, cursor := 0, sessionstore.BeforeFirst
-	err := s.ObservePages(t.Context(), 2, func(v View) error {
-		pages++
-		if len(v.Operations) != 0 || v.Generation != s.Generation || v.Revision != 7 ||
-			v.History.More != (pages < 3) || len(v.History.Items) > 1024 {
-			t.Fatal("observation did not keep the original prefix or included Operations", pages)
+func TestObservePagesKeepsFixedCursorAndPageOperations(t *testing.T) {
+	ctx := t.Context()
+	store, err := localfile.New(t.TempDir())
+	mustHistory(t, err)
+	const id session.ID = "observation-prefix"
+	lease, err := store.AcquireWriter(id)
+	mustHistory(t, err)
+	defer lease.Close()
+	snapshot, err := store.Create(ctx, id)
+	mustHistory(t, err)
+	op := operation.Operation{ID: "work", Type: "fixture", Version: 1, Status: operation.StatusReady, State: []byte(`{"step":1}`)}
+	pending := operation.Operation{ID: "pending", ToolName: "Fixture", Type: "fixture", Version: 1, Status: operation.StatusAwaiting, State: []byte(`{"step":2}`)}
+	mustHistory(t, store.AppendTurn(ctx, id, session.Turn{ID: "turn", Type: session.TurnRegular}))
+	for i := 2; i <= 2050; i++ {
+		if i == 2 {
+			mustHistory(t, appendHistoryIntent(ctx, store, id, "pending-intent", pending))
+			continue
 		}
+		if i == 1025 {
+			mustHistory(t, store.AppendToolCallStatus(ctx, id, sessionstore.ToolCallStatus{TurnID: "turn", CallID: "call", Status: tool.CallStatus{WaitingFor: []operation.ID{op.ID}}, Operations: []operation.Operation{op}}))
+			continue
+		}
+		mustHistory(t, store.AppendInput(ctx, id, input(fmt.Sprint(i), strings.Repeat("long text ", 100))))
+	}
+	op.Status, op.State = operation.StatusCompleted, []byte(`{"step":2}`)
+	mustHistory(t, store.SaveOperation(ctx, id, op))
+	mustHistory(t, store.SaveOperation(ctx, id, pending))
+	items, err := store.OpenRestoreView(ctx, id)
+	mustHistory(t, err)
+	transcript, ops, err := items.Take(ctx, id)
+	mustHistory(t, err)
+	s := &Session{ID: id, store: store, snapshot: snapshot, Generation: "generation", revision: 7}
+	s.restoreItems(transcript)
+	for _, op := range ops {
+		s.setOperation(op)
+	}
+	store.AddObserver(func(_ session.ID, item sessionstore.Item) { s.rememberItem(item, true) })
+	w := &serializedStore{s}
+	pages, cursor := 0, sessionstore.BeforeFirst
+	err = s.ObservePages(ctx, 2, func(v View) error {
+		pages++
+		want := []operation.Operation{pending}
+		if pages == 2 {
+			want = append(want, op)
+		}
+		if !reflect.DeepEqual(v.Operations, want) || v.Generation != s.Generation || v.Revision != 7 ||
+			v.History.More != (pages < 3) || len(v.History.Items) > 1024 {
+			t.Fatal("observation changed the original prefix or page Operations", pages, v.Operations)
+		}
+		v.Operations[0].State[0] = '['
 		if pages == 1 {
 			if !s.mu.TryLock() {
 				t.Fatal("stream retained the Session lock while sending")
 			}
-			s.items = append(s.items, sessionstore.Item{Sequence: 2051, Kind: sessionstore.ItemInput, Data: input("during", "during observation")})
-			s.revision++
 			s.mu.Unlock()
+			mustHistory(t, w.AppendInput(ctx, id, input("during", "during observation")))
+			late := op
+			late.State = []byte(`{"step":3}`)
+			mustHistory(t, w.SaveOperation(ctx, id, late))
 		}
 		for _, item := range v.History.Items {
 			cursor++
 			if item.Sequence != cursor {
 				t.Fatal("observation lost a sequence", cursor, item.Sequence)
+			}
+			if cursor == 1 || cursor == 2 || cursor == 1025 {
+				continue
 			}
 			body := item.Data.(inbox.Input).Payload
 			long := len(body) > 500
@@ -67,9 +105,12 @@ func TestObservePagesKeepsFixedCursorAndLeavesOperationsForSubscribe(t *testing.
 	}
 	defer sub.Cancel()
 	v := sub.Initial
-	if v.Revision != 8 || len(v.History.Items) != 1 || v.History.Items[0].Sequence != 2051 ||
-		len(v.Operations) != 1 || v.Operations[0].ID != op.ID {
+	if v.Revision != 9 || len(v.History.Items) != 1 || v.History.Items[0].Sequence != 2051 ||
+		len(v.Operations) != 1 || !reflect.DeepEqual(v.Operations[0], pending) {
 		t.Fatal("subscribe lost operations or concurrent append", v)
+	}
+	if got, ok := s.Operation(op.ID); !ok || string(got.State) != `{"step":3}` {
+		t.Fatal("new observation did not advance the Operation checkpoint", got, ok)
 	}
 }
 
@@ -93,7 +134,7 @@ func TestObservationRetainsMetadataRecentHistoryAndCanonicalBodies(t *testing.T)
 	data := items[1].Data.(sessionstore.ModelResponse)
 	data.Response.Generation = timing
 	items[1].Data = data
-	s.items = items
+	s.items, s.lastItem = items, sessionstore.Sequence(len(items))
 	before, err := json.Marshal(s.items)
 	if err != nil {
 		t.Fatal(err)

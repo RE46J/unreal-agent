@@ -19,7 +19,7 @@ func (m idleModel) Idle(ctx context.Context, request llm.Request, opt llm.Reques
 
 func TestIdleProgressIsIndependentAndLeavesModelAvailable(t *testing.T) {
 	s := progressSession()
-	s.items = append(s.items, sessionstore.Item{Kind: sessionstore.ItemHostRecord, Data: sessionstore.HostRecord{
+	rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemHostRecord, Data: sessionstore.HostRecord{
 		Version: 1, Kind: sessionstore.HostContext, Context: &sessionstore.ContextRecord{Kind: "provider_conversation", Conversation: &llm.ConversationRecord{Provider: "claude", InputKnown: true, InputTokens: 250_000}},
 	}})
 	var late func(llm.Progress)

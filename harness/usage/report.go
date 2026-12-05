@@ -20,7 +20,7 @@ type Allowance struct {
 
 func Allowances(now time.Time, latest llm.SubscriptionObservations, history []llm.SubscriptionObservation) []Allowance {
 	var out []Allowance
-	for _, o := range latest {
+	for _, o := range latest.Clone() {
 		if !validPercent(o.UsedPercent) || !o.HasWindow() || o.ResetPassed(now) {
 			continue
 		}
@@ -105,9 +105,7 @@ func (b *SpendBuilder) Add(s Sample) {
 	if s.At.IsZero() || s.At.After(b.now) {
 		return
 	}
-	if b.start.IsZero() || s.At.Before(b.start) {
-		b.start = s.At
-	}
+	b.observeTime(s.At)
 	today := !s.At.Before(b.today)
 	age := b.now.Sub(s.At)
 	recent := age < BurnLookback
@@ -121,17 +119,28 @@ func (b *SpendBuilder) Add(s Sample) {
 		return
 	}
 	key := spendKey{s.Provider, s.Charge.Currency}
-	v := b.known[key]
-	if v == nil {
-		v = &spendBuckets{}
-		b.known[key] = v
-	}
+	v := b.buckets(key)
 	if today {
 		v.today.add(s.Charge.Charged, s.Calls)
 	}
 	if recent {
 		v.usage[rateBuckets-1-int(age/rateBucket)] += *s.Charge.Charged
 		v.observed = true
+	}
+}
+
+func (b *SpendBuilder) buckets(key spendKey) *spendBuckets {
+	v := b.known[key]
+	if v == nil {
+		v = &spendBuckets{}
+		b.known[key] = v
+	}
+	return v
+}
+
+func (b *SpendBuilder) observeTime(at time.Time) {
+	if !at.IsZero() && !at.After(b.now) {
+		b.start = earlier(b.start, at)
 	}
 }
 

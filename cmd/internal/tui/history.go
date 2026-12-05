@@ -3,13 +3,14 @@ package tui
 import (
 	"context"
 	"errors"
-	"reflect"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
+	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
@@ -24,6 +25,10 @@ type transcriptPage struct {
 }
 
 func readHistory(ctx context.Context, r Reader, id session.ID, after, through sessionstore.Sequence, visit func(host.HistoryItem) bool) error {
+	return readHistoryPages(ctx, r, id, after, through, visit, nil)
+}
+
+func readHistoryPages(ctx context.Context, r Reader, id session.ID, after, through sessionstore.Sequence, visit func(host.HistoryItem) bool, page func(host.View)) error {
 	for after < through {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -44,7 +49,7 @@ func readHistory(ctx context.Context, r Reader, id session.ID, after, through se
 				if after < through {
 					return errors.New("canonical history incomplete; reconnect and retry")
 				}
-				return nil
+				break
 			}
 			if item.Sequence != after+1 {
 				return errors.New("canonical history incomplete; reconnect and retry")
@@ -54,6 +59,9 @@ func readHistory(ctx context.Context, r Reader, id session.ID, after, through se
 			if !visit(item) {
 				return nil
 			}
+		}
+		if page != nil && progress {
+			page(v)
 		}
 		if after == through {
 			return nil
@@ -131,11 +139,12 @@ func (m *Model) seedTail(v host.View) error {
 	}
 	s := &m.state
 	s.LazyHistory = true
-	s.HistoryBackground, s.TailBackground = v.History.Background, v.History.Background
+	s.TailBackground = v.History.Background
 	if len(v.History.Items) > 0 {
 		s.HistoryFirst = v.History.Items[0].Sequence
 		s.After = s.HistoryFirst - 1
 	}
+	m.historyPages = append(m.historyPages, pageStart(v.History, s.HistoryFirst))
 	s.OlderDropped = v.History.Older
 	s.HistoryWorkPrefix = v.History.WorkPrefix
 	m.analysisFull = !v.History.Older
@@ -145,7 +154,6 @@ func (m *Model) seedTail(v host.View) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	applyHistoryReceipts(s.Entries, v.HistoryReceipts)
 	if h := v.HistoryState; h != nil {
 		s.Selection, s.PendingSelection = h.Selection, h.PendingSelection
 		s.Workspace = fileWorkspace(h.Configuration)
@@ -171,12 +179,106 @@ func (m *Model) seedTail(v host.View) error {
 	return nil
 }
 
+// historyPageStart keeps the metadata needed to restore a page boundary,
+// without keeping another copy of the page or its projected entries.
+type historyPageStart struct {
+	first  sessionstore.Sequence
+	prefix *host.HistoryWork
+	older  bool
+}
+
+func pageStart(page host.HistoryPage, first sessionstore.Sequence) historyPageStart {
+	return historyPageStart{first: first, prefix: page.WorkPrefix, older: page.Older}
+}
+
+func (m *Model) HistoryEpoch() uint64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.historyEpoch
+}
+
+// ReturnToLatest drops predecessors of the attach tail except for pages that
+// still contribute to the latest viewport. It neither reads from the Host nor
+// changes the live history cursor. Zero means that only the tail is needed.
+func (m *Model) ReturnToLatest(visibleFrom sessionstore.Sequence) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.historyEpoch++ // Also invalidate in-flight legacy (non-lazy) history reads.
+	pages := m.historyPages
+	if len(pages) < 2 {
+		return
+	}
+	keep := 0
+	if visibleFrom != 0 {
+		for keep+1 < len(pages) && pages[keep].first > visibleFrom {
+			keep++
+		}
+	}
+	if keep == len(pages)-1 {
+		return
+	}
+	s, page := &m.state, pages[keep]
+	from := sort.Search(len(s.Entries), func(i int) bool { return s.Entries[i].Sequence >= page.first })
+	// A subslice would keep the discarded entries and their receipt backing.
+	s.Entries = slices.Clone(s.Entries[from:])
+	m.historyPages = slices.Clone(pages[:keep+1])
+	s.HistoryFirst, s.OlderDropped = page.first, page.older
+	s.HistoryWorkPrefix = page.prefix
+	m.releaseHistoryOperations()
+	s.Version++
+	m.measureRoot()
+}
+
+// Retain operation checkpoints for remaining receipts and unfinished work.
+// Backward reads restore the latest checkpoint and historical receipt when
+// the corresponding older page is requested again.
+func (m *Model) releaseHistoryOperations() {
+	s := &m.state
+	if len(s.Operations) == 0 {
+		return
+	}
+	retained := make(map[operation.ID]struct{}, len(m.unfinishedOperations))
+	for _, e := range s.Entries {
+		for _, call := range e.Calls {
+			for _, id := range call.Operations {
+				retained[id] = struct{}{}
+			}
+		}
+	}
+	var ops []operation.Operation
+	positions := make(map[operation.ID]operationPosition, len(retained))
+	reasons := make(map[operation.ID]string)
+	for _, op := range s.Operations {
+		pos := m.operationPositions[op.ID]
+		if _, referenced := retained[op.ID]; !referenced && terminalStatus(op.Status) && pos.historyReference < s.HistoryFirst {
+			continue
+		}
+		pos.index = len(ops)
+		positions[op.ID] = pos
+		if reason, ok := s.operationReasons[op.ID]; ok {
+			reasons[op.ID] = reason
+		}
+		ops = append(ops, op)
+	}
+	s.Operations, m.operationPositions, s.operationReasons = ops, positions, reasons
+}
+
 // LoadOlder only extends the terminal projection; the live After/Revision and
 // analysis accumulator remain owned by the forward synchronization path.
 func (m *Model) LoadOlder(ctx context.Context, r BackwardReader) error {
+	return m.loadOlder(ctx, r, m.HistoryEpoch())
+}
+
+// An epoch belongs to the whole Home/PgUp action, not to one request. End can
+// invalidate it while a backward read is in flight, without waiting for I/O.
+func (m *Model) loadOlder(ctx context.Context, r BackwardReader, epoch uint64) error {
 	m.olderMu.Lock()
 	defer m.olderMu.Unlock()
 	m.mu.Lock()
+	if epoch != m.historyEpoch {
+		m.mu.Unlock()
+		return context.Canceled
+	}
 	first, id, generation := m.state.HistoryFirst, m.state.ID, m.state.Generation
 	older := m.state.OlderDropped
 	m.mu.Unlock()
@@ -184,11 +286,14 @@ func (m *Model) LoadOlder(ctx context.Context, r BackwardReader) error {
 		return nil
 	}
 	v, err := r.InspectBefore(ctx, id, first, historyPageItems)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if epoch != m.historyEpoch {
+		return context.Canceled
+	}
 	if err != nil {
 		return err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	if m.state.Generation != generation || m.state.HistoryFirst != first {
 		return nil
 	}
@@ -203,14 +308,19 @@ func (m *Model) LoadOlder(ctx context.Context, r BackwardReader) error {
 		entries = append(entries, projectEntries(item, &m.toolScopes)...)
 	}
 	applyHistoryReceipts(entries, v.HistoryReceipts)
-	m.state.Entries = updateToolScopes(append(entries, m.state.Entries...), &m.toolScopes)
-	if len(v.History.Items) > 0 {
-		m.state.HistoryFirst = v.History.Items[0].Sequence
+	if v.Generation == generation {
+		m.mergeOperations(v.Revision, v.Operations, nil)
+		m.markHistoryOperations(v.History.Items, 0, first)
 	}
-	m.state.HistoryBackground = v.History.Background
+	m.state.Entries = updateToolScopes(append(entries, m.state.Entries...), &m.toolScopes)
+	if len(v.History.Items) > 0 && v.History.Items[0].Sequence < first {
+		m.state.HistoryFirst = v.History.Items[0].Sequence
+		m.historyPages = append(m.historyPages, pageStart(v.History, m.state.HistoryFirst))
+	}
 	m.state.HistoryWorkPrefix = v.History.WorkPrefix
 	m.state.OlderDropped = v.History.Older
 	m.state.Version++
+	m.measureRoot()
 	return nil
 }
 
@@ -224,17 +334,67 @@ func (m *Model) EnsureAnalysis(ctx context.Context, r Reader) error {
 		return nil
 	}
 	accumulator := analysis.New(id)
+	checkpoints := analysis.New(id)
+	type observedOperation struct {
+		generation string
+		revision   uint64
+		terminal   bool
+	}
+	observed := make(map[operation.ID]observedOperation)
 	var after sessionstore.Sequence
 	for {
 		m.mu.Lock()
 		through := m.state.After
 		m.mu.Unlock()
-		if err := readHistory(ctx, r, id, after, through, func(item host.HistoryItem) bool { accumulator.Apply(item); after = item.Sequence; return true }); err != nil {
+		if err := readHistoryPages(ctx, r, id, after, through, func(item host.HistoryItem) bool {
+			accumulator.Apply(item)
+			after = item.Sequence
+			if item.Kind == sessionstore.ItemFork {
+				checkpoints = analysis.New(id)
+				clear(observed)
+			}
+			return true
+		}, func(v host.View) {
+			for _, op := range v.Operations {
+				terminal := terminalStatus(op.Status)
+				if old, ok := observed[op.ID]; ok && old.generation == v.Generation && (v.Revision < old.revision || old.terminal && !terminal) {
+					continue
+				}
+				checkpoints.ObserveOperation(op)
+				observed[op.ID] = observedOperation{v.Generation, v.Revision, terminal}
+			}
+		}); err != nil {
 			return err
 		}
 		m.mu.Lock()
+		if m.analysisFull {
+			m.mu.Unlock()
+			return nil
+		}
 		if m.state.After == after {
 			accumulator.Created(m.createdAt)
+			accumulator.ObserveOperationsFrom(checkpoints, nil)
+			if m.operationAnalysis != nil {
+				accumulator.ObserveOperationsFrom(m.operationAnalysis, func(id operation.ID) bool {
+					pos, present := m.operationPositions[id]
+					if !present {
+						return false
+					}
+					page, known := observed[id]
+					if !known {
+						return true
+					}
+					if pos.priorGeneration || page.generation != m.state.Generation {
+						return !pos.priorGeneration
+					}
+					liveTerminal := terminalStatus(m.state.Operations[pos.index].Status)
+					if liveTerminal != page.terminal {
+						return liveTerminal
+					}
+					return pos.revision >= page.revision
+				})
+				m.operationAnalysis = nil
+			}
 			m.analysis, m.analysisFull = accumulator, true
 			m.state.Version++
 			m.mu.Unlock()
@@ -244,54 +404,16 @@ func (m *Model) EnsureAnalysis(ctx context.Context, r Reader) error {
 	}
 }
 
-// Readers without the lineage extension can still provide their own public
-// history. Forward-only readers may return an overlapping prefix.
-func rootAnalysisInspector(r Reader, root session.ID) analysis.InspectFunc {
-	return func(ctx context.Context, id session.ID, after sessionstore.Sequence, limit int) (host.View, error) {
-		if id != root {
-			return host.View{}, viewer.ErrUnavailable
-		}
-		v, err := r.Inspect(ctx, id, after, limit)
-		if err != nil {
-			return v, err
-		}
-		page := &v.History
-		for len(page.Items) > 0 && page.Items[0].Sequence <= after {
-			page.Items = page.Items[1:]
-		}
-		if page.NextAfter == 0 {
-			page.NextAfter = after
-			if n := len(page.Items); n > 0 {
-				page.NextAfter = page.Items[n-1].Sequence
-			}
-		}
-		return v, nil
-	}
-}
-
-func (m *Model) readAnalysisTree(ctx context.Context, inspect analysis.InspectFunc, now time.Time, rows []viewer.Row, observations llm.SubscriptionObservations) (analysis.Report, error) {
-	m.mu.Lock()
-	id := m.state.ID
-	m.mu.Unlock()
-	m.analysisMu.Lock()
-	defer m.analysisMu.Unlock()
-	if m.analysisTree == nil {
-		m.analysisTree = &analysis.Tree{}
-	}
-	if err := m.analysisTree.Refresh(ctx, id, inspect); err != nil {
+func (live analysisLive) readExport(ctx context.Context, read func(context.Context, time.Time, []viewer.Row) (analysis.TreeData, error), now time.Time, rows []viewer.Row, observations llm.SubscriptionObservations) (analysis.Report, error) {
+	data, err := read(ctx, now, rows)
+	if err != nil {
 		return analysis.Report{}, err
 	}
-	r := m.analysisTree.Report(now, rows)
-	windows := m.analysisTree.SubscriptionObservations()
-	m.mu.Lock()
-	latest := slices.Clone(m.state.SubscriptionUsage)
-	latest.Merge(windows)
-	if !reflect.DeepEqual(latest, m.state.SubscriptionUsage) {
-		m.state.SubscriptionUsage = latest
-		m.state.Version++
-	}
-	m.enrichAnalysis(&r, observations)
-	m.mu.Unlock()
+	// Keep the same observation precedence as the screen without mutating the
+	// live footer from an export job.
+	live.subscription.Merge(data.Subscription)
+	r := data.Report
+	live.apply(&r, observations)
 	return r, nil
 }
 
@@ -301,7 +423,7 @@ func applyHistoryReceipts(entries []Entry, receipts []host.HistoryReceipt) {
 		for i := range entries {
 			for j := range entries[i].Calls {
 				call := &entries[i].Calls[j]
-				if call.CallID == receipt.Status.CallID && call.StartedAt.IsZero() {
+				if call.CallID == receipt.Status.CallID && !receipt.StartedAt.IsZero() && (call.StartedAt.IsZero() || receipt.StartedAt.Before(call.StartedAt)) {
 					call.StartedAt = receipt.StartedAt
 				}
 			}

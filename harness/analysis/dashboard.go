@@ -72,16 +72,25 @@ type ContextSignal struct {
 }
 
 func (a *Accumulator) dashboard(r *Report, tree *Tree, rows []viewer.Row) *Dashboard {
-	d := &Dashboard{Context: a.context.dashboard(a.pruning.Epochs)}
+	var root *TreeNode
+	if tree != nil && len(tree.nodes) > 0 && tree.nodes[0].acc == a {
+		root = tree.nodes[0]
+	}
+	d := &Dashboard{}
+	var rootTools []ToolSample
+	if root != nil {
+		d.Context, rootTools = root.contextSignal(a.pruning.Epochs), root.toolSamples()
+	} else {
+		d.Context, rootTools = a.context.dashboard(a.pruning.Epochs), a.toolSamples()
+	}
 	d.BoundaryWrites, d.OtherWrites = d.Context.FirstWrites, d.Context.OtherWrites
-	rootTools := a.toolSamples()
 	d.Wall = a.wallSignal(rootTools)
 	if tree == nil {
 		role := a.sessionRole()
 		var calls modelCallUsage
 		calls.add(a, !r.Partial)
 		r.RoleUsage = []RoleUsage{calls.report(role)}
-		d.add(a, role, rootTools)
+		d.add(a.errors, a.providerOK, a.usageSamples(role), rootTools)
 		for _, row := range rows {
 			if row.ParentID != a.id {
 				continue
@@ -115,16 +124,20 @@ func (a *Accumulator) dashboard(r *Report, tree *Tree, rows []viewer.Row) *Dashb
 	for i, n := range tree.nodes {
 		s := r.Tree.Sessions[i]
 		if i == 0 {
-			d.add(a, s.Layer, rootTools)
+			usage := a.usageSamples
+			if root != nil {
+				usage = root.usageSamples
+			}
+			d.add(a.errors, a.providerOK, usage(s.Layer), rootTools)
 			continue
 		}
-		d.add(n.acc, s.Layer, n.acc.toolSamples())
-		context := n.acc.context.dashboard(0)
+		d.add(n.failures(), n.providerSuccesses(), n.usageSamples(s.Layer), n.toolSamples())
+		context := n.contextSignal(0)
 		d.BoundaryWrites.merge(context.FirstWrites)
 		d.OtherWrites.merge(context.OtherWrites)
 		row := live[s.ID]
 		child := ChildSignal{ID: s.ID, Title: s.title, Role: s.Layer, ModelKey: s.ModelKey,
-			Start: s.StartedAt, End: s.EndedAt, LastActivity: n.acc.lastActivity}
+			Start: s.StartedAt, End: s.EndedAt, LastActivity: n.lastActivity()}
 		if row.LastActivityAt.After(child.LastActivity) {
 			child.LastActivity = row.LastActivityAt
 		}
@@ -187,10 +200,10 @@ func (d *Dashboard) addChild(child ChildSignal) {
 	}
 }
 
-func (d *Dashboard) add(a *Accumulator, role string, tools []ToolSample) {
-	d.Usage = append(d.Usage, a.usageSamples(role)...)
-	d.Failures = append(d.Failures, a.errors...)
-	d.ProviderOK = append(d.ProviderOK, a.providerOK...)
+func (d *Dashboard) add(failures []Event, providerOK []time.Time, usage []UsageSample, tools []ToolSample) {
+	d.Usage = append(d.Usage, usage...)
+	d.Failures = append(d.Failures, failures...)
+	d.ProviderOK = append(d.ProviderOK, providerOK...)
 	for _, tool := range tools {
 		d.Tools = append(d.Tools, tool)
 		if tool.Result == "failed" {
@@ -348,11 +361,11 @@ func (a *Accumulator) toolSamples() []ToolSample {
 		if sample.Name == "" {
 			sample.Name = call.name
 		}
-		sample.Result = terminalCall(call, a.operations)
+		sample.Result = terminalCall(call, a.operationStatus)
 		sample.ChildWait = call.childWait
-		if call.status != nil && !sample.ChildWait {
-			for _, id := range call.status.Status.WaitingFor {
-				if operationWaitsForChildren(a.operations[id]) {
+		if !sample.ChildWait {
+			for _, id := range call.waitingFor {
+				if a.operations[id].childWait {
 					sample.ChildWait = true
 					break
 				}

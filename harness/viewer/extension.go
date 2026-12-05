@@ -11,32 +11,58 @@ import (
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
+	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
+	"github.com/unreallabsai/unreal-agent/harness/usage"
 )
 
 const maxExtensionRequest = 128 << 10
 const maxExtensionReply = 32 << 20
 
 type extensionRequest struct {
-	Action   string
-	ParentID session.ID
-	ID       session.ID
-	After    sessionstore.Sequence
-	Limit    int
-	Control  ControlRequest
-	Since    string `json:",omitzero"`
-	Display  string `json:",omitzero"` // view.set: chat, orchestration or split
+	AnalysisView
+	Action            string
+	ParentID          session.ID
+	ID                session.ID
+	After             sessionstore.Sequence
+	Limit             int
+	Control           ControlRequest
+	Since             string                   `json:",omitzero"`
+	Display           string                   `json:",omitzero"` // view.set: chat, orchestration or split
+	SubscriptionAfter *host.ObservationVersion `json:",omitzero"`
+	Now               time.Time                `json:",omitzero"`
+	Rows              []analysisRow            `json:",omitzero"`
+	OperationID       operation.ID             `json:",omitzero"`
+	Scope             string                   `json:",omitzero"`
+	Visible           []session.ID             `json:",omitzero"`
+}
+
+// Only live row fields consulted by analysis cross the gateway. Short names
+// keep large visible trees within the existing request cap.
+type analysisRow struct {
+	ID             session.ID `json:"i"`
+	Runtime        Liveness   `json:"r"`
+	LastActivityAt time.Time  `json:"a,omitzero"`
 }
 type extensionReply struct {
-	Usage             *subagent.UsageReport        `json:",omitzero"`
-	View              *host.View                   `json:",omitzero"`
-	Receipt           *host.Receipt                `json:",omitzero"`
-	SubscriptionUsage llm.SubscriptionObservations `json:",omitzero"`
-	Display           string                       `json:",omitzero"` // view.get
-	Error             string                       `json:",omitzero"`
+	ScopeReady          bool                         `json:",omitzero"`
+	Child               *childDisplay                `json:",omitzero"`
+	History             *host.HistoryPage            `json:",omitzero"`
+	AnalysisLedger      *analysisLedger              `json:",omitzero"`
+	Analysis            jsontext.Value               `json:",omitzero"`
+	Usage               *subagent.UsageReport        `json:",omitzero"`
+	Spend               *[]usage.Spend               `json:",omitzero"`
+	Operation           *operation.Operation         `json:",omitzero"`
+	View                *host.View                   `json:",omitzero"`
+	Receipt             *host.Receipt                `json:",omitzero"`
+	SubscriptionVersion *host.ObservationVersion     `json:",omitzero"`
+	SubscriptionUsage   llm.SubscriptionObservations `json:",omitzero"`
+	Display             string                       `json:",omitzero"` // view.get
+	Error               string                       `json:",omitzero"`
 }
 type ExtensionError struct{ Code string }
 
@@ -82,17 +108,23 @@ func extensionError(err error) string {
 // ExtensionHandler is mounted only on the authenticated private local gateway.
 // It revalidates parent/child identity at the owning Host for every action.
 type ExtensionHandler struct {
-	cache     *parentReadCache
-	usage     *subagent.UsageReader
-	Host      *host.Host
-	Directory string
+	cache          *parentReadCache
+	usage          *subagent.UsageReader
+	Host           *host.Host
+	Directory      string
+	AnalysisRead   func(context.Context, *host.Session, time.Time, []Row, AnalysisView) (jsontext.Value, error)
+	AnalysisExport func(context.Context, *host.Session, time.Time, []Row) (jsontext.Value, error)
 }
 
 // NewExtensionHandler shares immutable read projections across the scoped
 // child polls of this Host. Direct struct construction remains supported.
 func NewExtensionHandler(owner *host.Host, directory string) ExtensionHandler {
 	reader, _ := subagent.OpenUsageReader(directory)
-	return ExtensionHandler{Host: owner, Directory: directory, cache: newParentReadCache(), usage: reader}
+	cache := newParentReadCache()
+	if owner != nil {
+		cache.metrics = owner.ChildReadCacheMetrics()
+	}
+	return ExtensionHandler{Host: owner, Directory: directory, cache: cache, usage: reader}
 }
 
 func (h ExtensionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -113,14 +145,18 @@ func (h ExtensionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		out.Error = "invalid_request"
 	} else {
 		switch q.Action {
-		case "usage":
+		case "usage", "spend":
 			if _, err = (HostControls{Host: h.Host}).owner(r.Context(), ControlRequest{ParentID: q.ParentID}); err != nil {
 				break
 			}
-			since, parseErr := time.ParseDuration(q.Since)
-			if parseErr != nil || since <= 0 {
-				out.Error = "invalid_duration"
-				break
+			var since time.Duration
+			if q.Action == "usage" {
+				var parseErr error
+				since, parseErr = time.ParseDuration(q.Since)
+				if parseErr != nil || since <= 0 {
+					out.Error = "invalid_duration"
+					break
+				}
 			}
 			reader := h.usage
 			if reader == nil {
@@ -129,22 +165,97 @@ func (h ExtensionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					break
 				}
 			}
+			if q.Action == "spend" {
+				var rows []usage.Spend
+				rows, err = reader.ReadSpend(r.Context(), q.ParentID, time.Now())
+				if err == nil {
+					out.Spend = &rows
+				}
+				break
+			}
 			var report subagent.UsageReport
 			report, err = reader.Read(r.Context(), q.ParentID, time.Now(), since)
 			if err == nil {
-				out.Usage = &report
+				switch q.View {
+				case "Usage", "Agents":
+					out.AnalysisLedger = projectAnalysisLedger(report, q.View)
+				default:
+					out.Usage = &report
+				}
 			}
-		case "subscription_usage":
+		case "analyze_tree", "analyze_export":
+			export := q.Action == "analyze_export"
+			if export && h.AnalysisExport == nil || !export && h.AnalysisRead == nil {
+				out.Error = "unsupported_action"
+				break
+			}
+			var owner *host.Session
+			owner, err = (HostControls{Host: h.Host}).owner(r.Context(), ControlRequest{ParentID: q.ParentID})
+			if err != nil {
+				break
+			}
+			rows := make([]Row, len(q.Rows))
+			for i, row := range q.Rows {
+				rows[i] = Row{ID: row.ID, Runtime: row.Runtime, LastActivityAt: row.LastActivityAt}
+			}
+			var report jsontext.Value
+			if export {
+				report, err = h.AnalysisExport(r.Context(), owner, q.Now, rows)
+			} else {
+				report, err = h.AnalysisRead(r.Context(), owner, q.Now, rows, q.AnalysisView)
+			}
+			if err != nil {
+				break
+			}
+			if len(report) > maxExtensionReply-len(`{"Analysis":}`) && report.IsValid() {
+				writeAnalysisPages(w, report)
+				return
+			}
+			out.Analysis = report
+		case "watch_subscription":
+			reader := ParentReader{Host: h.Host, ParentID: q.ParentID}
+			var version, after host.ObservationVersion
+			if q.SubscriptionAfter != nil {
+				after = *q.SubscriptionAfter
+			}
+			version, out.SubscriptionUsage, err = reader.watchSubscription(r.Context(), after)
+			if err == nil {
+				out.SubscriptionVersion = &version
+			}
+		case "child_scope":
+			h.serveChildScope(w, r, q)
+			return
+		case "child_scope.set":
+			if h.cache == nil {
+				err = ErrUnavailable
+			} else {
+				err = h.cache.updateScope(q.Scope, q.ParentID, q.Visible)
+			}
+		case "child_view":
 			reader := ParentReader{Host: h.Host, ParentID: q.ParentID, Directory: h.Directory, cache: h.cache}
-			out.SubscriptionUsage, err = reader.DescendantSubscriptionUsage(r.Context())
-		case "inspect_tree", "inspect_topology":
+			var child childDisplay
+			child, err = reader.visibleChild(r.Context(), q.ID, q.Scope)
+			if err == nil {
+				out.Child = &child
+			}
+		case "child_history":
 			reader := ParentReader{Host: h.Host, ParentID: q.ParentID, Directory: h.Directory, cache: h.cache}
 			var v host.View
-			if q.Action == "inspect_topology" {
-				v, err = reader.InspectTopology(r.Context(), q.ID, q.After, q.Limit)
-			} else {
-				v, err = reader.inspectTree(r.Context(), q.ID, q.After, q.Limit, true)
+			v, err = reader.childPage(r.Context(), q.ID, q.After, q.Limit, true, false)
+			if err == nil {
+				out.History = &v.History
 			}
+		case "child_operation":
+			reader := ParentReader{Host: h.Host, ParentID: q.ParentID, Directory: h.Directory, cache: h.cache}
+			var value operation.Operation
+			value, err = reader.childOperation(r.Context(), q.ID, q.Scope, q.OperationID)
+			if err == nil {
+				out.Operation = &value
+			}
+		case "inspect_topology":
+			reader := ParentReader{Host: h.Host, ParentID: q.ParentID, Directory: h.Directory, cache: h.cache}
+			var v host.View
+			v, err = reader.InspectTopology(r.Context(), q.ID, q.After, q.Limit)
 			if err == nil {
 				out.View = &v
 			}
@@ -199,6 +310,7 @@ func (h ExtensionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil || len(encoded) > maxExtensionReply {
 		encoded = []byte(`{"Error":"reply_too_large"}`)
 	}
+	gateway.ObserveExtensionFrame(int64(len(encoded)))
 	_, _ = w.Write(encoded)
 }
 
@@ -207,9 +319,10 @@ type ExtensionCall func(context.Context, jsontext.Value) (jsontext.Value, error)
 // Remote uses a gateway's existing private-socket transport. Parent subscription
 // stays on the normal Host API; scoped child reads and controls use Extension.
 type Remote struct {
-	ParentID session.ID
-	Parent   Reader
-	Call     ExtensionCall
+	ParentID  session.ID
+	Parent    Reader
+	Call      ExtensionCall
+	CallPages func(context.Context, jsontext.Value, func(jsontext.Value) error) error
 }
 
 func (r Remote) Version(ctx context.Context, id session.ID) (host.ObservationVersion, error) {
@@ -260,6 +373,23 @@ func (r Remote) Inspect(ctx context.Context, id session.ID, after sessionstore.S
 		return host.View{}, &ExtensionError{Code: "invalid_reply"}
 	}
 	return *reply.View, nil
+}
+
+func (r Remote) Operation(ctx context.Context, id session.ID, oid operation.ID) (operation.Operation, error) {
+	if id == r.ParentID {
+		if reader, ok := r.Parent.(OperationReader); ok {
+			return reader.Operation(ctx, id, oid)
+		}
+		return operation.Operation{}, ErrUnavailable
+	}
+	reply, err := r.exchange(ctx, extensionRequest{Action: "child_operation", ParentID: r.ParentID, ID: id, OperationID: oid})
+	if err != nil {
+		return operation.Operation{}, err
+	}
+	if reply.Operation == nil || reply.Operation.ID != oid {
+		return operation.Operation{}, &ExtensionError{Code: "invalid_reply"}
+	}
+	return *reply.Operation, nil
 }
 
 func (r Remote) Observe(ctx context.Context, id session.ID, recent int) (host.View, error) {
@@ -346,6 +476,14 @@ func (r Remote) ResumeChild(ctx context.Context, q ControlRequest) error {
 var _ Reader = Remote{}
 var _ Controls = Remote{}
 
+func (r Remote) analysisRequest(action string, now time.Time, rows []Row) extensionRequest {
+	projected := make([]analysisRow, len(rows))
+	for i, row := range rows {
+		projected[i] = analysisRow{ID: row.ID, Runtime: row.Runtime, LastActivityAt: row.LastActivityAt}
+	}
+	return extensionRequest{Action: action, ParentID: r.ParentID, Now: now, Rows: projected}
+}
+
 // UsageTree reads the ledger rooted at this authenticated Session.
 func (r Remote) UsageTree(ctx context.Context, since time.Duration) (subagent.UsageReport, error) {
 	reply, err := r.exchange(ctx, extensionRequest{Action: "usage", ParentID: r.ParentID, Since: since.String()})
@@ -356,4 +494,16 @@ func (r Remote) UsageTree(ctx context.Context, since time.Duration) (subagent.Us
 		return subagent.UsageReport{}, ErrInvalidPage
 	}
 	return *reply.Usage, nil
+}
+
+// Spend reads only the footer's charge totals and rates for this Session tree.
+func (r Remote) Spend(ctx context.Context) ([]usage.Spend, error) {
+	reply, err := r.exchange(ctx, extensionRequest{Action: "spend", ParentID: r.ParentID})
+	if err != nil {
+		return nil, err
+	}
+	if reply.Spend == nil {
+		return nil, ErrInvalidPage
+	}
+	return *reply.Spend, nil
 }

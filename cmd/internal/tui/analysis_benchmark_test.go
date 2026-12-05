@@ -46,14 +46,14 @@ func BenchmarkAnalysisHistory(b *testing.B) {
 	}
 	defer os.RemoveAll(socketDir)
 	socket := filepath.Join(socketDir, "host.sock")
-	server, err := gateway.StartSessionCommands(b.Context(), socket, gateway.Config{Host: h, Extension: viewer.NewExtensionHandler(h, dir)})
+	server, err := gateway.StartSessionCommands(b.Context(), socket, gateway.Config{Host: h, Extension: analysisTestExtension(h, dir)})
 	if err != nil {
 		b.Fatal(err)
 	}
 	defer server.Close()
 	client := gateway.NewClient(socket)
 	defer client.Close()
-	remote := viewer.Remote{ParentID: owner.ID, Parent: client, Call: client.Extension}
+	remote := viewer.Remote{ParentID: owner.ID, Parent: client, Call: client.Extension, CallPages: client.ExtensionPages}
 	panel := viewer.NewPanel(b.Context(), owner.ID, viewer.NewClient(remote, viewer.New(viewer.SubagentOptions()), remote))
 	defer panel.Close()
 	tail, err := owner.InspectBefore(0, historyPageItems)
@@ -64,17 +64,18 @@ func BenchmarkAnalysisHistory(b *testing.B) {
 	if err := m.seedTail(tail); err != nil {
 		b.Fatal(err)
 	}
+	readAnalysis := analysisTestScreen(remote.ReadAnalysis)
 	var cold, warm time.Duration
 	for b.Loop() {
 		start := time.Now()
 		now := time.Now()
 		v := panel.Snapshot(now)
-		report, err := m.readAnalysisTree(b.Context(), remote.InspectTree, now, v.Rows, v.SubscriptionUsage)
+		report, err := m.readAnalysisScreen(b.Context(), readAnalysis, now, v.Rows, v.SubscriptionUsage, viewer.AnalysisView{View: "Overview"})
 		if err != nil {
 			b.Fatal(err)
 		}
-		if report.Tree.Partial || len(report.Tree.Sessions) != 201 || len(report.Turns) != 2001 || report.AgentCounts.Observed != 200 {
-			b.Fatal("incomplete analysis", report.Tree.Partial, len(report.Tree.Sessions), len(report.Turns), report.AgentCounts)
+		if report.Tree == nil || report.Tree.Partial || report.Dashboard == nil || len(report.Dashboard.Usage) != 12001 || len(report.Turns) != 0 {
+			b.Fatal("incomplete Overview", report.Tree)
 		}
 		if cold == 0 {
 			cold = time.Since(start)

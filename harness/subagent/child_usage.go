@@ -28,13 +28,13 @@ func (m *Manager) inspectChildren(ctx context.Context, p Plan) (string, error) {
 	defer ticker.Stop()
 	var watched map[operation.ID]bool
 	for {
-		report, err := m.usage.Read(ctx, p.ParentID, time.Now(), time.Hour)
+		children, err := m.usage.topChildren(ctx, p.ParentID)
 		if err != nil {
 			return "", err
 		}
 		if p.Action == "wait" && p.Handle == "" && watched == nil {
 			watched = make(map[operation.ID]bool)
-			for _, row := range report.TopChildren {
+			for _, row := range children {
 				if !terminalStatus(operation.Status(row.State)) {
 					watched[row.Handle] = true
 				}
@@ -42,18 +42,7 @@ func (m *Manager) inspectChildren(ctx context.Context, p Plan) (string, error) {
 		}
 		var lines []string
 		var ready bool
-		var ops map[operation.ID]operation.Operation
-		if p.Action != "list" {
-			view, err := m.config.Owner.Inspect(0, 1)
-			if err != nil {
-				return "", err
-			}
-			ops = make(map[operation.ID]operation.Operation, len(view.Operations))
-			for _, op := range view.Operations {
-				ops[op.ID] = op
-			}
-		}
-		for _, row := range report.TopChildren {
+		for _, row := range children {
 			if p.Handle != "" && p.Handle != row.Handle ||
 				p.Template != "" && p.Template != "*" && p.Template != row.Template ||
 				len(watched) > 0 && !watched[row.Handle] {
@@ -64,14 +53,16 @@ func (m *Manager) inspectChildren(ctx context.Context, p Plan) (string, error) {
 				continue
 			}
 			line := fmt.Sprintf("%s · %s · %s · %s", row.Handle, row.State, row.UsageText(), row.Title)
-			if op, ok := ops[row.Handle]; ok {
-				if handle, err := DecodeHandle(op); err == nil {
-					if handle.Finish != nil {
-						line += "\n" + handle.Finish.Result.Summary
-					}
-					for _, a := range handle.Approvals {
-						line += fmt.Sprintf("\nApproval needed: %s %s %s", a.ID, a.Tool, a.Scope)
-						ready = true
+			if p.Action != "list" {
+				if op, ok := m.config.Owner.Operation(row.Handle); ok {
+					if handle, err := DecodeHandle(op); err == nil {
+						if handle.Finish != nil {
+							line += "\n" + handle.Finish.Result.Summary
+						}
+						for _, a := range handle.Approvals {
+							line += fmt.Sprintf("\nApproval needed: %s %s %s", a.ID, a.Tool, a.Scope)
+							ready = true
+						}
 					}
 				}
 			}

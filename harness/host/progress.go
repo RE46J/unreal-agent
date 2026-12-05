@@ -8,7 +8,6 @@ import (
 
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/session"
-	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 )
 
 // Progress is an ephemeral snapshot. Generation is carried by View/Event;
@@ -98,12 +97,7 @@ func (s *Session) withProgress(next llm.Adapter) llm.Adapter {
 	return &progressAdapter{session: s, next: next}
 }
 func (s *Session) currentTurn() session.TurnID {
-	for i := len(s.items) - 1; i >= 0; i-- {
-		if s.items[i].Kind == sessionstore.ItemTurn {
-			return s.items[i].Data.(session.Turn).ID
-		}
-	}
-	return ""
+	return s.historyState.TurnID
 }
 func (a *progressAdapter) Respond(ctx context.Context, r llm.Request, o llm.RequestOptions) (llm.Response, error) {
 	s := a.session
@@ -157,17 +151,12 @@ func (a *progressAdapter) Respond(ctx context.Context, r llm.Request, o llm.Requ
 	// Its progress follows that new canonical turn. Caller holds s.mu.
 	resumeProgress := func() {
 		if !done && ctx.Err() == nil && s.running && s.progressEpoch == epoch {
-			for i := len(s.items) - 1; i >= 0; i-- {
-				if next, ok := s.items[i].Data.(session.Turn); ok {
-					if next.ToolContinuation == origin && next.ID != turn {
-						s.progressEpoch++
-						epoch, turn = s.progressEpoch, next.ID
-						pendingUTF8 = ""
-						s.progress = &Progress{TurnID: turn, Epoch: epoch, Mode: "completed_response"}
-						s.broadcast(Event{Kind: "progress"})
-					}
-					break
-				}
+			if next := s.currentTurn(); s.turnContinuation == origin && next != "" && next != turn {
+				s.progressEpoch++
+				epoch, turn = s.progressEpoch, next
+				pendingUTF8 = ""
+				s.progress = &Progress{TurnID: turn, Epoch: epoch, Mode: "completed_response"}
+				s.broadcast(Event{Kind: "progress"})
 			}
 		}
 	}

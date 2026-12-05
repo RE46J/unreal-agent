@@ -37,5 +37,5 @@
 When `HostControls` is attached, the TUI exposes child commands over the existing private Unix domain socket:
 - `/child <ID>` — Focuses a child agent and refreshes its persisted snapshot once per second.
 - `/child-history [after] [limit]` and `/child-next` — Pages through the child's persisted transcript.
-- `/child-send <TEXT>`, `/child-cancel`, `/child-resume` — Forwards control requests to the owning parent Host with a stable `InputID`.
+- `/child-cancel`, `/child-resume` — Forwards control requests to the owning parent Host with a stable `InputID`. Only the parent agent instructs a child; there is no command for people to steer a child directly.
 - `/child-retry` — Safely retries an uncertain child control request using its original `InputID`.

@@ -26,7 +26,7 @@ func decodeResponse(body []byte) (llm.Response, error) {
 	if err != nil {
 		return llm.Response{}, err
 	}
-	converted.Usage.Raw = envelope.Usage
+	converted.Usage.Raw = summarizeAttribution(envelope.Usage)
 	// Preserve absence/null independently of the generated required numeric
 	// fields. An omitted counter is not a measured zero in the status bar.
 	var counters struct {

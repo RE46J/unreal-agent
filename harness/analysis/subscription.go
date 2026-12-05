@@ -2,6 +2,8 @@ package analysis
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -23,10 +25,18 @@ func SubscriptionWindows(observations llm.SubscriptionObservations, now time.Tim
 		{Provider: "openai-codex", SubscriptionUsage: llm.SubscriptionUsage{Window: "secondary"}},
 		{Provider: "claude", SubscriptionUsage: llm.SubscriptionUsage{Window: "five_hour"}},
 		{Provider: "claude", SubscriptionUsage: llm.SubscriptionUsage{Window: "seven_day"}},
-		{Provider: "claude", SubscriptionUsage: llm.SubscriptionUsage{Window: "seven_day_opus"}},
-		{Provider: "claude", SubscriptionUsage: llm.SubscriptionUsage{Window: "seven_day_sonnet"}},
-		{Provider: "claude", SubscriptionUsage: llm.SubscriptionUsage{Window: "overage"}},
 	}
+	// Keep known but unobserved model windows in the same group as reported ones.
+	modelWindows := map[string]struct{}{"seven_day_opus": {}, "seven_day_sonnet": {}}
+	for _, o := range observations {
+		if o.Provider == "claude" && llm.ClaudeWeeklyModel(o.Window) != "" {
+			modelWindows[o.Window] = struct{}{}
+		}
+	}
+	for _, window := range slices.Sorted(maps.Keys(modelWindows)) {
+		latest = append(latest, llm.SubscriptionObservation{Provider: "claude", SubscriptionUsage: llm.SubscriptionUsage{Window: window}})
+	}
+	latest = append(latest, llm.SubscriptionObservation{Provider: "claude", SubscriptionUsage: llm.SubscriptionUsage{Window: "overage"}})
 	latest.Merge(observations)
 	windows := make([]SubscriptionWindow, 0, len(latest))
 	for _, o := range latest.Clone() {

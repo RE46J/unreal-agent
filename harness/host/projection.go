@@ -24,8 +24,10 @@ type HistoryPage struct {
 	More        bool
 }
 
-// HistoryCopyContext preserves the public-copy filters when a page starts
-// after the input or compaction turn that established them.
+// HistoryCopyContext preserves the public-copy filter when a page starts after
+// the compaction turn that established it. Background is no longer set: copy
+// keeps the main agent's text in every turn. The field stays because the
+// viewer decodes pages strictly, also from a Host started by an older build.
 type HistoryCopyContext struct {
 	Background    bool
 	InternalTurns []session.TurnID `json:",omitzero"`

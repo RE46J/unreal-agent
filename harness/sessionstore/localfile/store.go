@@ -2,6 +2,7 @@
 package localfile
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -128,10 +129,29 @@ func (store *Store) ReadSnapshot(ctx context.Context, id session.ID) (sessionsto
 	return state.Snapshot, state.Items, state.Operations, nil
 }
 
-func (store *Store) ReadAnalysisSnapshot(ctx context.Context, id session.ID) (sessionstore.Snapshot, []sessionstore.Item, []operation.Operation, *sessionstore.ContextFacts, error) {
-	facts := &sessionstore.ContextFacts{}
-	state, _, err := store.readStateIndexed(ctx, id, &restoreIndex{contextFacts: facts})
-	return state.Snapshot, state.Items, state.Operations, facts, err
+// ReadSnapshotPrefix reads the committed byte boundary captured by a stopped
+// owner. Later appends, including a concurrent resume, are not part of it.
+// Like ReadSnapshot it does not acquire a writer or seed a write cache.
+func (store *Store) ReadSnapshotPrefix(ctx context.Context, snapshot sessionstore.Snapshot, size int64) ([]sessionstore.Item, []operation.Operation, error) {
+	state, f, err := store.replayStoppedPrefix(ctx, snapshot, size, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = f.Close()
+	return state.Items, state.Operations, nil
+}
+
+// SnapshotReadStats is populated during the ordinary replay. ReadBytes
+// includes an incomplete tail and bytes read before a read/decode failure.
+// ItemRecordBytes is a disk-size proxy for history payload, not a heap size.
+type SnapshotReadStats struct {
+	ReadBytes, ItemRecordBytes, StateBytes int64
+}
+
+func (store *Store) ReadSnapshotMeasured(ctx context.Context, id session.ID) (sessionstore.Snapshot, []sessionstore.Item, []operation.Operation, SnapshotReadStats, error) {
+	var stats SnapshotReadStats
+	state, _, err := store.readStateMeasured(ctx, id, &stats)
+	return state.Snapshot, state.Items, state.Operations, stats, err
 }
 
 func (store *Store) Items(
@@ -333,10 +353,14 @@ func (store *Store) readState(
 	ctx context.Context,
 	id session.ID,
 ) (storedState, int64, error) {
-	return store.readStateIndexed(ctx, id, nil)
+	return store.readStateMeasured(ctx, id, nil)
 }
 
-func (store *Store) readStateIndexed(ctx context.Context, id session.ID, index *restoreIndex) (storedState, int64, error) {
+func (store *Store) readStateMeasured(ctx context.Context, id session.ID, stats *SnapshotReadStats) (storedState, int64, error) {
+	return store.readStateIndexed(ctx, id, stats, nil)
+}
+
+func (store *Store) readStateIndexed(ctx context.Context, id session.ID, stats *SnapshotReadStats, index *restoreIndex) (storedState, int64, error) {
 	if err := validateSessionID(id); err != nil {
 		return storedState{}, 0, err
 	}
@@ -344,10 +368,13 @@ func (store *Store) readStateIndexed(ctx context.Context, id session.ID, index *
 		return storedState{}, 0, err
 	}
 	encoded, err := store.readRecord(id)
+	if stats != nil {
+		stats.ReadBytes = int64(len(encoded))
+	}
 	if err != nil {
 		return storedState{}, 0, fmt.Errorf("read session %q: %w", id, err)
 	}
-	state, committedSize, err := replayLog(encoded, storedState{}, 0, index)
+	state, committedSize, err := replayMeasuredLog(encoded, storedState{}, 0, index, stats)
 	if err != nil {
 		return storedState{}, 0, fmt.Errorf("read session %q: %w", id, err)
 	}
@@ -374,11 +401,15 @@ func (store *Store) loadWriteState(
 	if head, committedSize, ok := store.getCachedWriteState(id); ok {
 		return head, committedSize, nil
 	}
-	state, committedSize, err := store.readState(ctx, id)
+	index := &restoreIndex{}
+	state, committedSize, err := store.readStateIndexed(ctx, id, nil, index)
 	if err != nil {
 		return sessionHead{}, 0, err
 	}
-	store.putCachedWriteState(id, state.sessionHead, committedSize)
+	for pos, op := range state.Operations {
+		state.Operations[pos] = writeHeadOperation(op)
+	}
+	store.setCachedWriteState(id, cachedWriteState{head: state.sessionHead, committedSize: committedSize, restoreIndex: index})
 	return state.sessionHead, committedSize, nil
 }
 
@@ -399,7 +430,18 @@ func (store *Store) publishInitialState(state storedState) error {
 		store.evictCachedWriteState(state.Snapshot.Session.ID)
 		return err
 	}
-	store.putCachedWriteState(state.Snapshot.Session.ID, state.sessionHead, int64(len(encoded)))
+	// Initial logs have only the header and items. Fork creation writes no
+	// owned operations: inherited statuses and intents are history only.
+	index := &restoreIndex{items: make([]int64, 0, len(state.Items))}
+	offset := int64(bytes.IndexByte(encoded, '\n') + 1)
+	for _, item := range state.Items {
+		index.items = append(index.items, offset)
+		if item.Kind == sessionstore.ItemFork {
+			index.inherited = item.Sequence
+		}
+		offset += int64(bytes.IndexByte(encoded[offset:], '\n') + 1)
+	}
+	store.setCachedWriteState(state.Snapshot.Session.ID, cachedWriteState{head: state.sessionHead, committedSize: int64(len(encoded)), restoreIndex: index})
 	return nil
 }
 
@@ -410,12 +452,19 @@ func (store *Store) append(
 	kind recordType,
 	value any,
 ) error {
+	cached, _ := store.cachedWriteState(id)
+	index := cached.restoreIndex
 	var projectErr error
 	switch r := value.(type) {
 	case itemRecord:
-		projectErr = head.observeItem(r, nil)
+		o := head.contextObserver(r.Item.RecordedAt)
+		o.readOperation = func(id operation.ID) (operation.Operation, error) {
+			return store.readIndexedOperation(head.Snapshot.Session.ID, id, committedSize, index, head.operationPositions[id])
+		}
+		o.observeItem(r)
+		projectErr = o.err
 	case operationRecord:
-		projectErr = head.applyOperationRecord(r, committedSize, nil)
+		projectErr = head.applyOperationRecord(r, committedSize)
 	}
 	if projectErr != nil {
 		store.evictCachedWriteState(id)
@@ -439,17 +488,19 @@ func (store *Store) append(
 		store.evictCachedWriteState(id)
 		return err
 	}
-	store.writeStateCacheMutex.Lock()
-	index := store.writeStateCache[id].restoreIndex
-	store.writeStateCache[id] = cachedWriteState{head: head, committedSize: committedSize + int64(len(encoded)), restoreIndex: index}
-	store.writeStateCacheMutex.Unlock()
-	if index != nil {
-		switch r := value.(type) {
-		case itemRecord:
-			index.addItem(committedSize, r.Item.Sequence, len(head.Operations))
-		case operationRecord:
-			index.operations[head.operationPositions[r.Operation.ID]] = operationLocation{Offset: committedSize}
+	switch r := value.(type) {
+	case itemRecord:
+		for pos := len(index.operations); pos < len(head.Operations); pos++ {
+			head.Operations[pos] = writeHeadOperation(head.Operations[pos])
 		}
+		index.addItem(committedSize, r.Item.Sequence, len(head.Operations))
+	case operationRecord:
+		pos := head.operationPositions[r.Operation.ID]
+		head.Operations[pos] = writeHeadOperation(r.Operation)
+		index.operations[pos] = operationLocation{Offset: committedSize}
+	}
+	store.setCachedWriteState(id, cachedWriteState{head: head, committedSize: committedSize + int64(len(encoded)), restoreIndex: index})
+	if index.prefix != nil {
 		index.prefix.Write(encoded)
 		index.appends++
 		if index.appends >= restoreCheckpointInterval {
@@ -462,17 +513,15 @@ func (store *Store) append(
 }
 
 func (store *Store) getCachedWriteState(id session.ID) (sessionHead, int64, bool) {
-	store.writeStateCacheMutex.Lock()
-	cached, ok := store.writeStateCache[id]
-	store.writeStateCacheMutex.Unlock()
-	if !ok {
-		return sessionHead{}, 0, false
-	}
-	return cached.head, cached.committedSize, true
+	cached, ok := store.cachedWriteState(id)
+	return cached.head, cached.committedSize, ok
 }
 
-func (store *Store) putCachedWriteState(id session.ID, head sessionHead, committedSize int64) {
-	store.setCachedWriteState(id, cachedWriteState{head: head, committedSize: committedSize})
+func (store *Store) cachedWriteState(id session.ID) (cachedWriteState, bool) {
+	store.writeStateCacheMutex.Lock()
+	defer store.writeStateCacheMutex.Unlock()
+	cached, ok := store.writeStateCache[id]
+	return cached, ok
 }
 
 func (store *Store) setCachedWriteState(id session.ID, cached cachedWriteState) {

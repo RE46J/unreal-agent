@@ -3,6 +3,7 @@ package viewer
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"strings"
 
 	"github.com/unreallabsai/unreal-agent/harness/host"
@@ -37,7 +38,7 @@ func DecodeSubagent(parent session.ID, op operation.Operation) (Child, bool, err
 	if plan.Action != "start" {
 		return Child{}, false, nil
 	}
-	return Child{ID: plan.ChildID, Label: short(taskTitle(plan.Title())), Selection: sessionstore.SelectionFromConfiguration(plan.Configuration.Runtime)}, true, nil
+	return Child{ID: plan.ChildID, Label: strings.Clone(short(taskTitle(plan.Title()))), Selection: sessionstore.SelectionFromConfiguration(plan.Configuration.Runtime)}, true, nil
 }
 func DecodeFinish(item host.HistoryItem) (*Finish, error) {
 	if item.Kind != sessionstore.ItemHostRecord {
@@ -113,44 +114,24 @@ func (r ParentReader) Inspect(ctx context.Context, id session.ID, after sessions
 	if id == r.ParentID {
 		return owner.Inspect(after, limit)
 	}
-	if r.cache != nil {
-		v, err := r.cache.inspect(ctx, owner, r.ParentID, r.Directory, id, after, min(limit, 256))
-		if err == nil {
-			observeModelProgress(&v, owner, []session.ID{id})
-		}
-		return v, err
-	}
-	latest, err := owner.Inspect(0, 1)
-	if err != nil {
-		return host.View{}, err
-	}
-	var identity operation.ID
-	for _, op := range latest.Operations {
-		child, ok, err := DecodeSubagent(r.ParentID, op)
-		if err != nil {
-			return host.View{}, err
-		}
-		if ok && child.ID == id {
-			if identity != "" {
-				return host.View{}, fmt.Errorf("ambiguous child identity")
-			}
-			identity = op.ID
-		}
-	}
-	if identity == "" {
-		return host.View{}, ErrUnavailable
-	}
-	child, err := subagent.ReadChild(ctx, r.Directory, id, after, min(limit, 256))
-	if err != nil {
-		return host.View{}, err
-	}
-	config := child.Configuration
-	if config == nil || config.ParentID != r.ParentID || config.ChildID != id || config.OperationID != identity {
-		return host.View{}, fmt.Errorf("child canonical configuration does not match parent")
-	}
-	observeModelProgress(&child.View, owner, []session.ID{id})
-	return child.View, nil
+	return r.childPage(ctx, id, after, limit, false, true)
 }
+
+// Operation reads a single canonical value without loading a history page.
+func (r ParentReader) Operation(ctx context.Context, id session.ID, oid operation.ID) (operation.Operation, error) {
+	if id != r.ParentID {
+		return r.childOperation(ctx, id, "", oid)
+	}
+	owner, err := r.owner(ctx)
+	if err != nil {
+		return operation.Operation{}, err
+	}
+	if op, ok := owner.Operation(oid); ok {
+		return op, nil
+	}
+	return operation.Operation{}, fs.ErrNotExist
+}
+
 func (r ParentReader) Subscribe(ctx context.Context, id session.ID, after sessionstore.Sequence, limit, capacity int) (host.Subscription, error) {
 	if capacity < 1 || capacity > 4096 {
 		return host.Subscription{}, ErrInvalidPage

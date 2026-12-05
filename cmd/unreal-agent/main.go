@@ -15,6 +15,9 @@ import (
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	// All Unreal roles write a heap profile and counters on SIGUSR1.
+	ctx = withHeapProfileDiagnostics(ctx)
+	watchHeapProfileSignal(ctx)
 	if err := runExecutableWithStreams(ctx, filepath.Base(os.Args[0]), os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

@@ -20,11 +20,15 @@ import (
 // the live write head and replay run these transitions, so a crash cannot
 // leave a committed source without its L2 update.
 type contextFacts struct {
+	contextFactInputs
+	Reports reporting.Index `json:",omitzero"`
+}
+
+type contextFactInputs struct {
 	Parent          session.ID
 	ParentHandle    string
 	Replies         map[operation.ID][]record.Locator  `json:",omitempty"`
 	Cancels         map[operation.ID]childCancellation `json:",omitempty"`
-	Reports         reporting.Index                    `json:",omitzero"`
 	DeferredReports map[operation.ID]record.Locator    `json:",omitempty"`
 	PendingReports  map[operation.ID]reportOffer       `json:",omitempty"`
 	OfferedReports  map[operation.ID]record.Locator    `json:",omitempty"`
@@ -36,12 +40,32 @@ type reportOffer struct {
 	Peer   bool
 }
 
+type childReportObserver interface {
+	ObserveItem(sessionstore.Item) []operation.ID
+	ObserveOperation(operation.Operation) []operation.ID
+	ObservePeer(inbox.PeerMessage) []operation.ID
+}
+
+// The same observer derives facts for the live L2 reducer and analysis. Only
+// the latter uses the compact set of fields that influence later observations.
 type contextObserver struct {
-	head    *sessionHead
-	at      time.Time
-	source  record.Locator
-	err     error
-	metrics *sessionstore.ContextFacts
+	head     *sessionHead
+	analysis *analysisProjection
+	facts    *contextFactInputs
+	reports  childReportObserver
+	session  session.ID
+	after    sessionstore.Sequence
+	at       time.Time
+	source   record.Locator
+	err      error
+	metrics  *sessionstore.ContextFacts
+	// The live head drops terminal State; replay already has the canonical value.
+	readOperation func(operation.ID) (operation.Operation, error)
+}
+
+func (head *sessionHead) contextObserver(at time.Time) contextObserver {
+	return contextObserver{head: head, facts: &head.ContextFacts.contextFactInputs, reports: &head.ContextFacts.Reports,
+		session: head.Snapshot.Session.ID, after: head.itemSequence, at: at}
 }
 
 func (o *contextObserver) add(kind contextstate.EventKind, key string, value any, sources ...record.Locator) {
@@ -49,38 +73,54 @@ func (o *contextObserver) add(kind contextstate.EventKind, key string, value any
 		return
 	}
 	id := fmt.Sprintf("fact:%s:%s:%s", o.source, kind, key)
+	if o.analysis != nil {
+		if !o.analysis.seen(id) {
+			o.count(kind)
+			o.analysis.apply(id, value)
+		}
+		return
+	}
 	ev, err := contextstate.NewEvent(id, kind, value, sources...)
 	if err == nil {
 		ev.Record = o.source
-		if o.metrics != nil {
-			if _, seen := o.head.ContextProjection.Applied[id]; !seen {
-				row := contextFactRow(o.metrics, o.head.itemSequence)
-				if row.Events == nil {
-					row.Events = make(map[contextstate.EventKind]int64)
-				}
-				row.Events[kind]++
-			}
-		}
 		err = o.head.ContextProjection.Apply(ev)
 	}
 	o.err = err
 }
 
+func (o *contextObserver) count(kind contextstate.EventKind) {
+	if o.metrics == nil {
+		return
+	}
+	row := contextFactRow(o.metrics, o.after)
+	if row.Events == nil {
+		row.Events = make(map[contextstate.EventKind]int64)
+	}
+	row.Events[kind]++
+}
+
 func (o *contextObserver) state() *contextstate.State { return &o.head.ContextProjection.State }
-func (o *contextObserver) id() string                 { return string(o.head.Snapshot.Session.ID) }
+func (o *contextObserver) id() string                 { return string(o.session) }
+
+func (o *contextObserver) waitOpen(key string) bool {
+	if o.analysis != nil {
+		_, open := o.analysis.waiting[key]
+		return open
+	}
+	_, open := o.state().Waiting.Current[key]
+	return open
+}
 
 func (o *contextObserver) recent(kind, text, handle, rule string, sources ...record.Locator) {
 	o.add(contextstate.RecentObserved, kind+":"+handle+":"+rule, contextstate.RecentEvent{
 		TS: o.at, Kind: kind, FirstLine: firstContextLine(text), Locator: o.source, Handle: handle, RuleID: rule,
-		After: uint64(o.head.itemSequence),
+		After: uint64(o.after),
 	}, sources...)
 }
 
 func (o *contextObserver) wait(kind contextstate.WaitKind, id, handle, text string, retryAt time.Time, resolved bool) {
-	if resolved {
-		if _, open := o.state().Waiting.Current[string(kind)+":"+id]; !open {
-			return
-		}
+	if resolved && !o.waitOpen(string(kind)+":"+id) {
+		return
 	}
 	o.add(contextstate.WaitChanged, string(kind)+":"+id, contextstate.WaitUpdate{
 		Wait: contextstate.Wait{ID: id, Kind: kind, TS: o.at, Handle: handle, Text: text, RetryAt: retryAt}, Resolved: resolved,
@@ -90,7 +130,7 @@ func (o *contextObserver) wait(kind contextstate.WaitKind, id, handle, text stri
 func (o *contextObserver) artifact(path, writer string, source record.Locator) {
 	if path != "" {
 		o.add(contextstate.ArtifactChanged, path, contextstate.Artifact{
-			Path: path, LastWriter: writer, TS: o.at, Locator: source, After: uint64(o.head.itemSequence),
+			Path: path, LastWriter: writer, TS: o.at, Locator: source, After: uint64(o.after),
 		}, source)
 	}
 }
@@ -103,9 +143,15 @@ func firstContextLine(text string) string {
 	return line
 }
 
-func (head *sessionHead) observeItem(r itemRecord, metrics *sessionstore.ContextFacts) error {
+func (head *sessionHead) observeItem(r itemRecord) error {
+	o := head.contextObserver(r.Item.RecordedAt)
+	o.observeItem(r)
+	return o.err
+}
+
+func (o *contextObserver) observeItem(r itemRecord) {
 	item := r.Item
-	o := contextObserver{head: head, at: item.RecordedAt, source: record.Item(string(head.Snapshot.Session.ID), uint64(item.Sequence)), metrics: metrics}
+	o.source = record.Item(o.id(), uint64(item.Sequence))
 	switch v := item.Data.(type) {
 	case inbox.Input:
 		o.input(item.Sequence, v)
@@ -119,19 +165,18 @@ func (head *sessionHead) observeItem(r itemRecord, metrics *sessionstore.Context
 			o.wait(contextstate.WaitParentFailure, "parent", "", failure.Code, time.Time{}, false)
 		}
 	case sessionstore.HostRecord:
-		if metrics != nil && v.Context != nil && v.Context.IsBoundary() {
-			contextFactRow(metrics, item.Sequence).Pending = new(o.state().PendingCounts())
+		if o.metrics != nil && v.Context != nil && v.Context.IsBoundary() {
+			contextFactRow(o.metrics, item.Sequence).Pending = new(o.analysis.pending())
 		}
 		o.hostRecord(item.Sequence, v)
 	case sessionstore.ToolCallStatus:
 		v.Operations = r.Operations
 		item.Data = v
-		o.queueChildReports(head.ContextFacts.Reports.ObserveItem(item), false, false)
+		o.queueChildReports(o.reports.ObserveItem(item), false, false)
 		for _, op := range r.Operations {
 			o.operationIntent(op)
 		}
 	}
-	return o.err
 }
 
 func contextFactRow(metrics *sessionstore.ContextFacts, after sessionstore.Sequence) *sessionstore.ContextFactCounts {
@@ -175,12 +220,10 @@ func (o *contextObserver) input(seq sessionstore.Sequence, v inbox.Input) {
 			o.cancelChild(operation.ID(cancel.OperationID), cancel.By)
 		case inbox.CancelChildren, inbox.StopHard:
 			by := "user"
-			if o.head.ContextFacts.Parent != "" {
+			if o.facts.Parent != "" {
 				by = "coordinator"
 			}
-			for _, op := range o.head.Operations {
-				o.cancelChild(op.ID, by)
-			}
+			o.cancelChildren(by)
 		}
 	}
 }
@@ -214,8 +257,8 @@ func (o *contextObserver) hostRecord(seq sessionstore.Sequence, r sessionstore.H
 			OperationID       operation.ID
 		}
 		if json.Unmarshal(r.Configuration, &lineage) == nil && string(lineage.ChildID) == o.id() {
-			o.head.ContextFacts.Parent = lineage.ParentID
-			o.head.ContextFacts.ParentHandle = string(lineage.OperationID)
+			o.facts.Parent = lineage.ParentID
+			o.facts.ParentHandle = string(lineage.OperationID)
 		}
 	case sessionstore.HostActivity:
 		if a := r.Activity; a != nil {
@@ -236,11 +279,11 @@ func (o *contextObserver) hostRecord(seq sessionstore.Sequence, r sessionstore.H
 		o.reviewChild(*r.ChildReview)
 	case sessionstore.HostArtifact:
 		if r.Artifact != nil {
-			o.artifact(r.Artifact.Path, "", r.Artifact.Locator(o.head.Snapshot.Session.ID, seq))
+			o.artifact(r.Artifact.Path, "", r.Artifact.Locator(o.session, seq))
 		}
 	case "finish":
 		loc := o.source
-		if handle := o.head.ContextFacts.ParentHandle; handle != "" {
+		if handle := o.facts.ParentHandle; handle != "" {
 			loc = record.Address{Session: o.id(), Sequence: uint64(seq), Kind: record.ChildReport, Handle: handle, Section: "changed-files"}.Locator()
 		}
 		for _, path := range r.Finish.Result.ChangedFiles {

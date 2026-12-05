@@ -96,19 +96,19 @@ func TestParentReplyWaitUsesMessageKindAndRequestOrder(t *testing.T) {
 				t.Fatal(err)
 			}
 			op := operation.Operation{ID: "question", Type: spec.Type, Version: spec.Version, State: spec.State, MaxOutputLength: spec.MaxOutputLength, Status: operation.StatusReady}
-			s := &Session{operations: map[operation.ID]operation.Operation{}, historyState: HistoryState{Configuration: []byte(`{"ParentID":"parent"}`)}}
-			s.items = append(s.items, sessionstore.Item{Kind: sessionstore.ItemToolCallStatus, Data: sessionstore.ToolCallStatus{Operations: []operation.Operation{op}}})
+			s := &Session{lifecycle: "child", historyState: HistoryState{Configuration: []byte(`{"ParentID":"parent"}`)}}
+			rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemToolCallStatus, Data: sessionstore.ToolCallStatus{Operations: []operation.Operation{op}}})
 			if tc.reply != "" {
 				payload, _ := json.Marshal(inbox.PeerMessage{Version: 1, Sender: tc.reply, Target: "child", Handle: "start", Kind: "message", Text: "answer"})
-				s.items = append(s.items, sessionstore.Item{Kind: sessionstore.ItemInput, Data: inbox.Input{ID: "reply", Kind: inbox.InputPeer, Payload: payload}})
+				rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemInput, Data: inbox.Input{ID: "reply", Kind: inbox.InputPeer, Payload: payload}})
 			}
 			state, _ := operation.DecodeRemoteJobState(op)
 			step, err := operation.UpdateRemoteJob(op, state, tc.status)
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.operations[op.ID] = *step.Operation
-			s.items = append(s.items, sessionstore.Item{Kind: sessionstore.ItemToolCallStatus, Data: sessionstore.ToolCallStatus{Operations: []operation.Operation{*step.Operation}}})
+			s.setOperation(*step.Operation)
+			rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemToolCallStatus, Data: sessionstore.ToolCallStatus{Operations: []operation.Operation{*step.Operation}}})
 			if waiting := s.awaitingParentReply(); waiting != tc.wait {
 				t.Fatal("incorrect reply wait", waiting)
 			}

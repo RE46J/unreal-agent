@@ -1,10 +1,6 @@
 package host
 
-import (
-	"context"
-
-	"github.com/unreallabsai/unreal-agent/harness/operation"
-)
+import "context"
 
 // Workload counts active Sessions and their nonterminal work. Child starts
 // count as children; Operations counts the other work owned by this Host.
@@ -28,6 +24,9 @@ func (h *Host) Workload() Workload {
 
 // Stopping reports whether the Host has closed admission and is draining.
 func (h *Host) Stopping() bool { return h.ctx.Err() != nil }
+
+// Done closes when the Host starts draining its owners.
+func (h *Host) Done() <-chan struct{} { return h.ctx.Done() }
 
 // PrepareRestart closes admission and cancels the Host in the same critical
 // section as the workload check. With no confirmed counts, only an idle Host
@@ -55,17 +54,14 @@ func (h *Host) workload(ctx context.Context, restart bool, confirmed *Workload) 
 		if s.running && (!s.coordinatorIdle || s.pendingSubmissions != 0 || s.responding > 0) {
 			work.ActiveSessions++
 		}
-		for _, op := range s.operations {
-			switch op.Status {
-			case operation.StatusCompleted, operation.StatusFailed, operation.StatusCanceled:
-				continue
-			}
-			if unfinishedChild(op) {
-				work.Children++
-			} else {
-				work.Operations++
-			}
-		}
+		counts := s.operationWork()
+		work.Children += counts.Children
+		work.Operations += counts.Operations
+	}
+	// The stopped work summary is captured when h.mu removes the owner.
+	for _, s := range h.stopped {
+		work.Children += s.stoppedWork.Children
+		work.Operations += s.stoppedWork.Operations
 	}
 	wanted := Workload{}
 	if confirmed != nil {

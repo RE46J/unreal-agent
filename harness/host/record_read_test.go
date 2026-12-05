@@ -199,11 +199,22 @@ func TestRecordShowAndFindAcrossCheckpointAndArchive(t *testing.T) {
 	}
 	verify := func(s *Session) {
 		t.Helper()
-		assertRecord(s, itemLocator, userLine, 0)
+		assertRecord(s, itemLocator, userLine, 7)
 		assertRecord(s, userLocator, []byte(user), 2)
 		assertRecord(s, callAddress.Locator(), callJSON, 0)
 		assertRecord(s, assistantAddress.Locator(), []byte("assistant original\n"), 0)
-		assertRecord(s, opLocator, opLine, 0)
+		assertRecord(s, opLocator, opLine, 11)
+		checkpointHits, err := s.RecordFind(ctx, record.Query{Kind: record.OperationCheckpoint, Handle: "shell", Text: `"OutTruncated":true`})
+		checkHostRestore(t, err)
+		if len(checkpointHits) != 1 || checkpointHits[0].Locator != opLocator || checkpointHits[0].Handle != "start" ||
+			string(checkpointHits[0].Excerpt) != `"OutTruncated":true` || checkpointHits[0].At.IsZero() {
+			t.Fatalf("raw checkpoint evidence changed: %+v", checkpointHits)
+		}
+		wrong := address
+		wrong.Operation = "wrong"
+		if _, err := s.RecordShow(ctx, wrong.Locator(), 0); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("record locator borrowed another operation's offset: %v", err)
+		}
 		assertRecord(s, outLocator, stdout, 7001)
 		assertRecord(s, record.Output(string(child), "shell", record.Stderr), stderr, 1)
 		assertRecord(s, lineAddress.Locator(), []byte("second\n"), 3)
@@ -293,6 +304,16 @@ func TestRecordReadsUseCurrentPermission(t *testing.T) {
 	checkHostRestore(t, os.WriteFile(blocked, []byte("blocked needle"), 0600))
 	blockedLoc, err := s.RecordArtifact(ctx, blocked)
 	checkHostRestore(t, err)
+	// The raw-item fast path must still use the recorded workspace and
+	// enforce the instruction-source permission for a configuration record.
+	const instructions = "record-only instructions"
+	rawConfig, err := json.Marshal(map[string]any{"Workspace": outside, "ProjectInstructions": instructions})
+	checkHostRestore(t, err)
+	s.mu.Lock()
+	config, err := s.store.AppendHostRecordRecorded(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "configuration", Configuration: rawConfig})
+	s.mu.Unlock()
+	checkHostRestore(t, err)
+	configLoc := record.Item(string(s.ID), uint64(config.Sequence))
 	for _, mode := range []permission.Mode{permission.ReadOnly, permission.Ask, permission.FullAccess} {
 		checkHostRestore(t, controller.Follow(mode))
 		allowedLoc, err := s.RecordArtifact(ctx, "allowed")
@@ -313,6 +334,19 @@ func TestRecordReadsUseCurrentPermission(t *testing.T) {
 			if _, err := s.RecordArtifact(ctx, blocked); permission.Failure(err) == nil {
 				t.Fatal("captured a path ordinary reads would deny", err)
 			}
+		}
+		page, err = s.RecordShow(ctx, configLoc, 0)
+		if mode == permission.FullAccess {
+			if err != nil || !bytes.Contains(page.Bytes, []byte(instructions)) {
+				t.Fatal("authorized raw configuration changed", err)
+			}
+		} else if permission.Failure(err) == nil || len(page.Bytes) != 0 {
+			t.Fatal("raw configuration bypassed instruction permission", mode, err)
+		}
+		configs, err := s.RecordFind(ctx, record.Query{Kind: record.SessionItem, Text: instructions})
+		checkHostRestore(t, err)
+		if mode == permission.FullAccess && (len(configs) != 1 || configs[0].Locator != configLoc) || mode != permission.FullAccess && len(configs) != 0 {
+			t.Fatalf("mode %s returned wrong instruction evidence: %+v", mode, configs)
 		}
 		results, err := s.RecordFind(ctx, record.Query{Kind: record.Artifact, Text: "blocked needle"})
 		checkHostRestore(t, err)

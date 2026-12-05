@@ -46,7 +46,9 @@ func TestCopyPickerCanonicalStatementsAndSafety(t *testing.T) {
 	for _, c := range choices {
 		labels = append(labels, c.Role+": "+c.Preview)
 	}
-	want := []string{"Agent: another statement", "Agent: latest agent", "You: latest user", "Agent: 【報告】public report", "Agent: first agent", "You: public user input"}
+	// The main agent's text in a turn that a child's message started is part
+	// of the conversation, with or without a marker.
+	want := []string{"Agent: another statement", "Agent: latest agent", "You: latest user", "Agent: 【報告】public report", "Agent: background work", "Agent: first agent", "You: public user input"}
 	if !reflect.DeepEqual(labels, want) {
 		t.Fatalf("choices=%q", labels)
 	}
@@ -60,7 +62,7 @@ func TestCopyPickerCanonicalStatementsAndSafety(t *testing.T) {
 		t.Fatal("single copy", text, err)
 	}
 	p.toggleCopy()
-	p.move(5)
+	p.move(6)
 	p.toggleCopy()
 	text, err = CopyMessagesText(t.Context(), f, "s", p.copySelection())
 	if err != nil || text != "## You\n\npublic user input\n\n## Agent\n\nanother statement" {
@@ -72,12 +74,12 @@ func TestCopyPickerCanonicalStatementsAndSafety(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, hidden := range []string{"background work", "private peer", "private compaction", "protected-user", "sk-protected", "private tool", "hidden private reasoning"} {
+	for _, hidden := range []string{"private peer", "private compaction", "protected-user", "sk-protected", "private tool", "hidden private reasoning"} {
 		if strings.Contains(all, hidden) || strings.Contains(strings.Join(p.Options, "\n"), hidden) {
 			t.Fatal("private content copied", hidden)
 		}
 	}
-	for _, body := range []string{"first agent\nsecond line", "latest user\nsecond user line", "another statement", "【報告】public report\nmore report"} {
+	for _, body := range []string{"first agent\nsecond line", "latest user\nsecond user line", "another statement", "background work", "【報告】public report\nmore report"} {
 		if !strings.Contains(all, body) {
 			t.Fatal("all lost message", body)
 		}
@@ -335,13 +337,12 @@ func TestCopyPagesAndDirectBodiesMatchFullHistoryFilters(t *testing.T) {
 				hiddenSequences = append(hiddenSequences, seq)
 			}
 		}
+		// The main agent's text stays copyable in a turn that a child's
+		// message started.
 		startTurn("background", session.TurnRegular)
 		input(inbox.InputPeer, "ended")
 		for range responsesAcrossPage {
-			seq := response("private background")
-			if len(hiddenSequences) == 1 {
-				hiddenSequences = append(hiddenSequences, seq)
-			}
+			response("public background statement")
 		}
 		response("【報告】public report\nfull report")
 		input(inbox.InputExternal, "latest question")
@@ -367,10 +368,13 @@ func TestCopyPagesAndDirectBodiesMatchFullHistoryFilters(t *testing.T) {
 	if err != nil || got != want {
 		t.Fatal("all changed across omitted context", err)
 	}
-	for _, hidden := range []string{"private compaction", "private background", "visible part must also", "sk-protected"} {
+	for _, hidden := range []string{"private compaction", "visible part must also", "sk-protected"} {
 		if strings.Contains(got, hidden) {
 			t.Fatal("hidden text copied", hidden)
 		}
+	}
+	if strings.Count(got, "public background statement") != historyPageItems/2+1 {
+		t.Fatal("background statements missing from the copy")
 	}
 	for p.CopyOlder {
 		p, err = loadOlderCopyPicker(t.Context(), client, client.owner.ID, p, 1)

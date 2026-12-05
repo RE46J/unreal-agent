@@ -132,7 +132,7 @@ func TestFinishedSessionCleanupCancelsAbandonedChild(t *testing.T) {
 	if err = s.cancelStoppedChildren(t.Context(), false); err != nil {
 		t.Fatal(err)
 	}
-	if s.operations[op.ID].Status != operation.StatusCanceled || s.Finish().Result.Summary != "finished" {
+	if canceled, ok := s.Operation(op.ID); !ok || canceled.Status != operation.StatusCanceled || len(s.operations) != 0 || s.Finish().Result.Summary != "finished" {
 		t.Fatal("finished Session kept an unfinished child or lost its report")
 	}
 	ops, err := s.store.Operations(t.Context(), s.ID)

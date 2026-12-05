@@ -60,7 +60,7 @@ func TestStoppedChildCleanupUsesCanonicalParentDelivery(t *testing.T) {
 				if offline {
 					err = reconcileStoppedChildren(t.Context(), store, "stopped-parent", notice, retain)
 				} else {
-					s := &Session{ID: "stopped-parent", store: store, operations: map[operation.ID]operation.Operation{}, submissions: map[inbox.ID]*submission{}}
+					s := &Session{ID: "stopped-parent", store: store, operations: map[operation.ID]operation.Operation{}, submissions: map[inbox.ID]submissionEntry{}}
 					s.runtime.RetainOperation, s.runtime.InterruptedInput = retain, notice
 					_, items, ops, readErr := store.ReadSnapshot(t.Context(), s.ID)
 					if readErr != nil {

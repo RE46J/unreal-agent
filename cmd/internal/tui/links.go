@@ -67,28 +67,3 @@ func clearLinks(l line) {
 		l[i].link = terminaltext.URL{}
 	}
 }
-
-func linkedText(text string, s style, target terminaltext.URL) line {
-	l := textLine(text, s)
-	for i := range l {
-		l[i].link = target
-	}
-	return l
-}
-
-// Find the closing delimiter without truncating parentheses inside a URL.
-func linkEnd(s string) int {
-	depth := 1
-	for i, r := range s {
-		switch r {
-		case '(':
-			depth++
-		case ')':
-			depth--
-			if depth == 0 {
-				return i
-			}
-		}
-	}
-	return -1
-}

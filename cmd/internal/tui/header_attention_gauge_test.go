@@ -146,6 +146,40 @@ func TestAttentionBandPriorityCountAndZeroRows(t *testing.T) {
 	}
 }
 
+func TestAttentionBandMarkdownSummary(t *testing.T) {
+	const raw = "# **太字**。 `code` \\# [t](u) snake_case_name | <b>  https://example.com"
+	const rendered = "太字。 code # t snake_case_name | <b>  https://example.com"
+	for _, tc := range []struct {
+		name  string
+		theme Theme
+		want  string
+	}{
+		{"color", Theme{}, "▲ 要確認  " + rendered + "  ↑ 会話で確認"},
+		{"no color", Theme{NoColor: true}, "[▲ 要確認  " + rendered + "  ↑ 会話で確認]"},
+		{"ASCII", Theme{ASCII: true}, "▲ 要確認  " + rendered + "  ↑ 会話で確認"},
+		{"plain", Theme{Plain: true}, "[▲ 要確認  " + raw + "  ↑ 会話で確認]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := idleSnapshot()
+			s.Entries = []Entry{{Role: "agent", Text: "【要確認】 " + raw + "\nsecond line"}}
+			u := UIState{Theme: tc.theme}
+			for _, lazy := range []bool{false, true} {
+				s.LazyHistory, s.Attention = lazy, []string{raw}
+				got := plainRows(attentionBand(s, u, layout{width: 120}))
+				if got != tc.want {
+					t.Fatalf("lazy %t: band = %q, want %q", lazy, got, tc.want)
+				}
+			}
+		})
+	}
+	s := idleSnapshot()
+	s.Entries = []Entry{{Role: "agent", Text: "【要確認】 [確認](" + strings.Repeat("u", 1000) + ")"}}
+	width := textLine("▲ 要確認  確認  ↑ 会話で確認", normal).width()
+	if got := plainRows(attentionBand(s, UIState{}, layout{width: width})); got != "▲ 要確認  確認  ↑ 会話で確認" {
+		t.Fatalf("width was applied before removing the link destination: %q", got)
+	}
+}
+
 func TestGaugeContextRateColorsAndOmission(t *testing.T) {
 	s, u := statsFixture("claude-code"), plainUI()
 	s.LastGeneration.Tokens.Input = 394_000
@@ -196,7 +230,7 @@ func TestGaugeContextRateColorsAndOmission(t *testing.T) {
 			if g.text == "▕" {
 				found = true
 				if g.style.fg != tc.role {
-					t.Fatalf("context %d uses %s, want %s", tc.input, g.style.fg, tc.role)
+					t.Fatalf("context %d uses %d, want %d", tc.input, g.style.fg, tc.role)
 				}
 				break
 			}

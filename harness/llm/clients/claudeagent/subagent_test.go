@@ -49,6 +49,63 @@ func TestContextCLIUsesLiteralHostPathInReadOnly(t *testing.T) {
 	}
 }
 
+// A child's Claude Code reaches its parent and its own Session through one
+// executable. Its prompt names both command families, and the Host approves
+// them itself in every mode, while any other Bash call still follows the mode.
+func TestChildPromptAndApprovalCoverSendParentAndSessionCommands(t *testing.T) {
+	const cli = "/opt/unreal/bin/unreal"
+	for name, config := range map[string]SubagentCLI{
+		"with templates":    {ChildCommand: cli, ContextCommand: cli, Binary: cli, Socket: "/run/child/host.sock", Templates: []string{"worker-low"}},
+		"without templates": {ChildCommand: cli, ContextCommand: cli, Socket: "/run/child/host.sock"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			prompt := subagentPrompt(config)
+			for _, want := range []string{
+				cli + " subagent send-parent --text 'MESSAGE'",
+				"Use these Session commands through literal Bash in every permission mode. Read current state with " + cli + " state show",
+				cli + " record find 'QUERY'",
+				cli + " record show 'LOCATOR'",
+			} {
+				if !strings.Contains(prompt, want) {
+					t.Errorf("the child's prompt lacks %q:\n%s", want, prompt)
+				}
+			}
+			client, err := NewClient(Config{Binary: "/opt/claude/claude", Directory: t.TempDir(), Results: observed.NewResults(), Subagents: config})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// decide and gate ask hostCommand first, so the Host approves a Session
+			// command before the mode applies, in Ask as in Read Only.
+			session := []string{cli + " state show", cli + " record find 'earlier work'", cli + " record show 'rec:child-one/1'", cli + " subagent send-parent --text 'Done.'"}
+			const write = "printf written > notes.txt"
+			for _, command := range session {
+				if !client.approver.hostCommand(command) {
+					t.Errorf("%q would wait for approval", command)
+				}
+			}
+			if client.approver.hostCommand(write) {
+				t.Error("an ordinary command counts as a Session command")
+			}
+			// Read Only answers at once, so decide and gate run for real here.
+			ctx, _, _ := withMode(t, permission.ReadOnly)
+			for _, command := range session {
+				raw, _ := json.Marshal(map[string]string{"command": command})
+				if ok, reason := client.approver.decide(ctx, "Bash", raw, "fixture"); !ok {
+					t.Errorf("Read Only: %q was not approved by the Host: %s", command, reason)
+				}
+			}
+			raw, _ := json.Marshal(map[string]string{"command": write})
+			if ok, _ := client.approver.decide(ctx, "Bash", raw, "fixture"); ok {
+				t.Error("Read Only approved an ordinary command")
+			}
+			denied, _ := client.approver.gate(ctx, hookInput{ToolName: "Bash", ToolInput: raw})["hookSpecificOutput"].(map[string]any)
+			if denied["permissionDecision"] != "deny" {
+				t.Error("Read Only let an ordinary command through:", denied)
+			}
+		})
+	}
+}
+
 // Only the Host's own subagent command with literal words and a quoted
 // heredoc skips approval; anything that could run something else does not.
 func TestSubagentCommandAcceptsOnlyTheHostCommand(t *testing.T) {

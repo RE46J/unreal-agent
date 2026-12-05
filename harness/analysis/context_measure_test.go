@@ -83,7 +83,7 @@ func TestContextMeasurementsWindowFallback(t *testing.T) {
 		Tail: &sessionstore.WindowTail{Tokens: 5_000}, AfterTokens: 203_000, InputBudgetTokens: 200_000,
 	}})
 	f.turn(2, "summary", "summary")
-	r := (&Tree{nodes: []*treeNode{{acc: f.Accumulator, observed: true}}}).Snapshot(nil).ContextMeasurements
+	r := (&Tree{nodes: []*TreeNode{{acc: f.Accumulator, observed: true}}}).Snapshot(nil).ContextMeasurements
 	fallbacks := r.Sessions[0].Fallbacks
 	if len(fallbacks) != 1 || fallbacks[0].Reason != sessionstore.WindowFallbackL2OverBudget || fallbacks[0].Strategy != historicalSummaryStrategy {
 		t.Fatalf("fallback observation = %+v", fallbacks)
@@ -294,7 +294,7 @@ func TestContextMeasurementsWindowsAndExport(t *testing.T) {
 	facts := &sessionstore.ContextFacts{Through: f.seq, Rows: []sessionstore.ContextFactCounts{
 		{After: firstBoundary, Events: map[contextstate.EventKind]int64{contextstate.WindowRebuilt: 1}},
 	}}
-	project := (&Tree{nodes: []*treeNode{{acc: f.Accumulator, observed: true, facts: facts}}}).Snapshot(nil)
+	project := (&Tree{nodes: []*TreeNode{{acc: f.Accumulator, observed: true, facts: facts}}}).Snapshot(nil)
 	metrics := project.ContextMeasurements
 	s := metrics.Sessions[0]
 	if metrics.Partial || len(s.Windows) != 3 || len(s.Subscription) != 1 {

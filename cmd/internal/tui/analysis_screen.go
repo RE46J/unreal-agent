@@ -3,9 +3,12 @@ package tui
 import (
 	"context"
 	"os"
+	"reflect"
+	"slices"
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
+	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
@@ -24,23 +27,25 @@ type analysisScreen struct {
 	offset  int
 	ja, raw bool
 
-	report       *analysis.Report
-	rendered     analysisTarget
-	rows         []line
-	problem      string
-	loading      bool
-	exportFormat string
+	report   *analysis.Report
+	rendered analysisTarget
+	rows     []line
+	problem  string
 
+	selection              uint64
+	cancelRead             context.CancelFunc
 	version, viewerVersion uint64
 	nextRead, refreshAt    time.Time
 }
 
 type analysisUpdate struct {
-	screen *analysisScreen
-	report *analysis.Report
-	target analysisTarget
-	rows   []line
-	err    error
+	screen    *analysisScreen
+	selection uint64
+	report    *analysis.Report
+	target    analysisTarget
+	rows      []line
+	refreshAt time.Time
+	err       error
 }
 
 func openAnalysis(ctx context.Context) *analysisScreen {
@@ -48,40 +53,72 @@ func openAnalysis(ctx context.Context) *analysisScreen {
 	return &analysisScreen{ctx: ctx, cancel: cancel, picker: analyzePicker(""), ja: analysisJapanese(os.Getenv)}
 }
 
-func (p *analysisScreen) request(m *Model, inspect analysis.InspectFunc, readUsage func(context.Context, time.Duration) (subagent.UsageReport, error), s Snapshot, v viewer.PanelSnapshot, theme Theme, now time.Time, width int, updates chan<- analysisUpdate) {
-	if p.loading {
+func (p *analysisScreen) clearSheet() {
+	if p.cancelRead != nil {
+		p.cancelRead()
+		p.cancelRead = nil
+	}
+	p.selection++
+	p.report, p.rows, p.problem = nil, nil, ""
+	p.rendered = analysisTarget{}
+	p.nextRead, p.refreshAt = time.Time{}, time.Time{}
+}
+
+func (p *analysisScreen) request(readReport func(context.Context, time.Time, viewer.PanelSnapshot, viewer.AnalysisView) (analysis.Report, error), readUsage func(context.Context, time.Duration, viewer.AnalysisView) (subagent.UsageReport, error), s Snapshot, v viewer.PanelSnapshot, theme Theme, now time.Time, width int, updates chan<- analysisUpdate) {
+	if p.picker != nil || p.view == "" {
 		return
 	}
 	target := analysisTarget{view: p.view, width: width, ja: p.ja, raw: p.raw}
+	if p.rendered != target {
+		p.rendered, p.rows = analysisTarget{}, nil
+	}
+	if p.cancelRead != nil {
+		return
+	}
 	expired := !p.refreshAt.IsZero() && !now.Before(p.refreshAt)
 	read := !now.Before(p.nextRead) && (p.report == nil || p.version != s.Version || p.viewerVersion != v.Version || expired)
-	render := p.view != "" && p.report != nil && p.rendered != target
+	render := p.report != nil && p.rendered != target
 	if !read && !render {
 		return
 	}
-	p.loading = true
-	report := p.report
-	ctx := p.ctx
+	ctx, cancel := context.WithCancel(p.ctx)
+	p.cancelRead = cancel
+	report, selection := p.report, p.selection
 	if read {
 		p.version, p.viewerVersion = s.Version, v.Version
 		p.nextRead = now.Add(time.Second)
 	}
 	go func() {
-		result := analysisUpdate{screen: p, target: target}
+		view := viewer.AnalysisView{View: target.view, Raw: target.raw}
+		result := analysisUpdate{screen: p, selection: selection, target: target}
 		if read {
-			r, err := m.readAnalysisTree(ctx, inspect, now, v.Rows, v.SubscriptionUsage)
+			r, err := readReport(ctx, now, v, view)
 			result.err = err
-			if err == nil {
-				if readUsage != nil {
-					if ledger, err := readUsage(ctx, time.Hour); err == nil {
+			if err == nil && ctx.Err() == nil {
+				if readUsage != nil && (view.View == "Usage" || view.View == "Agents") {
+					if ledger, err := readUsage(ctx, time.Hour, view); err == nil {
 						r.Ledger = &ledger
 					}
+				}
+				for _, w := range r.SubscriptionUsage {
+					if w.ResetsAt.After(now) && (result.refreshAt.IsZero() || w.ResetsAt.Before(result.refreshAt)) {
+						result.refreshAt = w.ResetsAt
+					}
+				}
+				if view.View != "Overview" && view.View != analysis.SubscriptionUsageView {
+					r.SubscriptionUsage = nil
 				}
 				report, result.report = &r, &r
 			}
 		}
-		if target.view != "" && report != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if report != nil {
 			result.rows = analysisRows(*report, target, theme)
+		}
+		if ctx.Err() != nil {
+			return
 		}
 		select {
 		case updates <- result:
@@ -90,8 +127,12 @@ func (p *analysisScreen) request(m *Model, inspect analysis.InspectFunc, readUsa
 	}()
 }
 
-func (p *analysisScreen) accept(result analysisUpdate, now time.Time) {
-	p.loading = false
+func (p *analysisScreen) accept(result analysisUpdate, now time.Time, width int) {
+	if result.selection != p.selection {
+		return
+	}
+	p.cancelRead()
+	p.cancelRead = nil
 	if result.err != nil {
 		p.problem = safeDiagnostic(result.err.Error())
 		p.refreshAt = now.Add(30 * time.Second)
@@ -99,18 +140,59 @@ func (p *analysisScreen) accept(result analysisUpdate, now time.Time) {
 	if result.report != nil {
 		p.problem = ""
 		p.refreshAt = now.Add(30 * time.Second)
+		if result.refreshAt.After(now) && result.refreshAt.Before(p.refreshAt) {
+			p.refreshAt = result.refreshAt
+		}
 		p.report = result.report
-		for _, w := range p.report.SubscriptionUsage {
-			if w.ResetsAt.After(now) && w.ResetsAt.Before(p.refreshAt) {
-				p.refreshAt = w.ResetsAt
-			}
+	}
+	if result.target.width == width {
+		p.rendered, p.rows = result.target, result.rows
+	}
+}
+
+func (m *Model) readAnalysisScreen(ctx context.Context, read func(context.Context, time.Time, []viewer.Row, viewer.AnalysisView) (analysis.TreeData, error), now time.Time, rows []viewer.Row, observations llm.SubscriptionObservations, view viewer.AnalysisView) (analysis.Report, error) {
+	data, err := read(ctx, now, rows, view)
+	if err != nil {
+		return analysis.Report{}, err
+	}
+	r := data.Report
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return analysis.Report{}, err
+	}
+	latest := slices.Clone(m.state.SubscriptionUsage)
+	latest.Merge(data.Subscription)
+	if !reflect.DeepEqual(latest, m.state.SubscriptionUsage) {
+		m.state.SubscriptionUsage = latest
+		m.state.Version++
+	}
+	live := m.analysisLive()
+	if view.View != "Context" {
+		live.contextPackage = nil
+	}
+	if view.View != "Errors" {
+		live.diagnostics, live.failure = nil, analysis.Event{}
+	}
+	if view.View != "Time" && view.View != "Overview" {
+		live.pending, live.running, live.waiting = nil, false, false
+	}
+	live.apply(&r, observations)
+	// apply serves Export as well. Keep only live additions read by this sheet.
+	r.Elapsed, r.Errors, r.Usage, r.Resync = viewer.Duration{}, analysis.Errors{}, viewer.Usage{}, false
+	if view.View != "Overview" {
+		r.UsageRetryAt = time.Time{}
+	}
+	if view.View != "Time" || !view.Raw {
+		r.Timeline = nil
+	}
+	if d := r.Dashboard; d != nil && view.View != "Overview" {
+		d.Approval = false
+		if view.View != "Time" || view.Raw {
+			d.State = ""
 		}
 	}
-	if result.target.view != "" {
-		p.rendered, p.rows = result.target, result.rows
-	} else if result.report != nil {
-		p.rendered, p.rows = analysisTarget{}, nil
-	}
+	return r, nil
 }
 
 func renderAnalysisScreen(u UIState, l layout, view ViewMode) Frame {
@@ -160,7 +242,7 @@ func renderAnalysisScreen(u UIState, l layout, view ViewMode) Frame {
 	}
 	if p.problem != "" && len(rows) < l.height-1 {
 		rows = append(rows, textLine(p.problem, warningStyle))
-	} else if (p.report == nil || p.picker == nil && len(rows) <= 1) && len(rows) < l.height-1 {
+	} else if (p.picker == nil && len(rows) <= 1) && len(rows) < l.height-1 {
 		rows = append(rows, textLine(labels.tr("Reading analysis…", "分析を読み込み中…"), meta))
 	}
 	for _, row := range rows[:min(len(rows), l.height)] {
@@ -186,7 +268,6 @@ func (p *analysisScreen) key(key Key, frame Frame) (export string, close bool) {
 			if p.picker.Kind != "export" {
 				return "", true
 			}
-			p.exportFormat = ""
 			p.picker = analyzePicker("Export")
 		case "up":
 			p.picker.move(-1)
@@ -204,16 +285,19 @@ func (p *analysisScreen) key(key Key, frame Frame) (export string, close bool) {
 			if option == "Export" {
 				p.picker = &Picker{Kind: "export", Title: "Export · metadata/statistics only", Options: []string{"JSON", "Markdown"}}
 			} else {
+				p.clearSheet()
 				p.view, p.picker, p.offset, p.raw = option, nil, 0, false
 			}
 		}
 		return "", false
 	}
 	if key.Name == "escape" || key.Name == "enter" {
+		p.clearSheet()
 		p.picker, p.view = analyzePicker(p.view), ""
 		return "", false
 	}
 	if p.view == "Time" && (key.Text == "e" || key.Text == "E") {
+		p.clearSheet()
 		p.raw, p.offset = !p.raw, 0
 		return "", false
 	}

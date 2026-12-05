@@ -20,10 +20,68 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
+	"github.com/unreallabsai/unreal-agent/harness/subagent"
 	"github.com/unreallabsai/unreal-agent/harness/tool"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 	"github.com/unreallabsai/unreal-agent/internal/testsession"
 )
+
+func TestSubscriptionFooterClaudeWeeklyModels(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	reset := now.Add(48 * time.Hour)
+	var s Snapshot
+	s.SubscriptionUsage.Observe(llm.ActivityRecord{Kind: llm.ActivitySubscriptionUsage, Provider: "claude", Subscription: []llm.SubscriptionUsage{
+		{Window: "seven_day_sonnet", UsedPercent: new(53.0), ResetsAt: reset},
+		{Window: "seven_day", UsedPercent: new(44.0), ResetsAt: reset},
+		{Window: "seven_day_opus", UsedPercent: new(32.0), ResetsAt: reset},
+		{Window: "seven_day_fable", UsedPercent: new(18.0), ResetsAt: reset},
+	}}, now)
+	windows := subscriptionWindows(s, UIState{Now: now})
+	for _, tc := range []struct {
+		name  string
+		ascii bool
+		want  string
+	}{
+		{"UTF-8", false, " · Claude 週 残り56% · Fable週 残り82% · Opus週 残り68% · Sonnet週 残り47%"},
+		{"ASCII", true, " / Claude 7d left 56% / Fable7d left 82% / Opus7d left 68% / Sonnet7d left 47%"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := subscriptionBar(windows, Theme{ASCII: tc.ascii}, 160).plain(); got != tc.want {
+				t.Fatalf("subscription footer:\ngot  %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSubscriptionFooterKeepsClaudeUsagePercent(t *testing.T) {
+	now := time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC)
+	minuteReset := now.Add(10 * time.Minute)
+	exactReset := minuteReset.Add(43 * time.Second)
+	var s Snapshot
+	s.SubscriptionUsage.Observe(llm.ActivityRecord{Kind: llm.ActivitySubscriptionUsage, Provider: "claude", Subscription: []llm.SubscriptionUsage{
+		{Window: "five_hour", UsedPercent: new(15.0), ResetsAt: minuteReset, PercentFromClaudeUsage: true},
+	}}, now)
+	u := UIState{Now: now, Theme: Theme{Plain: true}}
+	observeEvent := func(at, resetsAt time.Time, used *float64) {
+		u.Now = at
+		u.Viewer.SubscriptionUsage.Observe(llm.ActivityRecord{Kind: llm.ActivitySubscriptionUsage, Provider: "claude", Subscription: []llm.SubscriptionUsage{
+			{Window: "five_hour", Status: "allowed", ResetsAt: resetsAt, UsedPercent: used},
+		}}, at)
+	}
+	assertFooter := func(want string) {
+		t.Helper()
+		if got := subscriptionBar(subscriptionWindows(s, u), u.Theme, 160).plain(); got != want {
+			t.Fatalf("footer = %q, want %q", got, want)
+		}
+	}
+	assertFooter(" · Claude 5h 残り85%")
+	observeEvent(minuteReset.Add(time.Second), exactReset, nil)
+	assertFooter(" · Claude 5h 残り85%")
+	observeEvent(minuteReset.Add(2*time.Second), exactReset, new(31.0))
+	assertFooter(" · Claude 5h 残り69%")
+	observeEvent(exactReset, exactReset.Add(5*time.Hour), nil)
+	assertFooter(" · Claude 5h —")
+}
 
 func TestSubscriptionUsageAcrossSessionTree(t *testing.T) {
 	dir := t.TempDir()
@@ -85,12 +143,19 @@ func TestSubscriptionUsageAcrossSessionTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	reader := viewer.ParentReader{Host: h, ParentID: "main", Directory: dir}
-	handler := viewer.NewExtensionHandler(h, dir)
-	remote := viewer.Remote{ParentID: "main", Parent: reader, Call: func(ctx context.Context, raw jsontext.Value) (jsontext.Value, error) {
+	handler := analysisTestExtension(h, dir)
+	call := func(ctx context.Context, raw jsontext.Value) (jsontext.Value, error) {
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "http://localhost/v1/extension", bytes.NewReader(raw))
 		out := httptest.NewRecorder()
 		handler.ServeHTTP(out, req)
 		return jsontext.Value(out.Body.Bytes()), nil
+	}
+	remote := viewer.Remote{ParentID: "main", Parent: reader, Call: call, CallPages: func(ctx context.Context, raw jsontext.Value, consume func(jsontext.Value) error) error {
+		reply, err := call(ctx, raw)
+		if err != nil {
+			return err
+		}
+		return consume(reply)
 	}}
 	panel := viewer.NewPanel(t.Context(), "main", viewer.NewClient(remote, viewer.New(viewer.SubagentOptions()), nil))
 	defer panel.Close()
@@ -100,6 +165,13 @@ func TestSubscriptionUsageAcrossSessionTree(t *testing.T) {
 		return len(u.Viewer.SubscriptionUsage) == 3
 	})
 	bar := statisticsBar(m.Snapshot(), u, makeLayout(160, 40)).plain()
+	// Freeze display time and compare the entire footer, not a set of
+	// substrings, against the former full-replay breadth-first path.
+	oldUI := u
+	oldUI.Viewer.SubscriptionUsage = replaySubscriptionForFooter(t, owner, dir)
+	if want := statisticsBar(m.Snapshot(), oldUI, makeLayout(160, 40)).plain(); bar != want {
+		t.Fatalf("projected vs full-replay footer:\nnew: %s\nold: %s", bar, want)
+	}
 	for _, want := range []string{"ChatGPT 週 残り26%", "5h 残り100%", "Claude 5h 残り29%", "週 残り69%"} {
 		if !strings.Contains(bar, want) {
 			t.Fatalf("footer missing %q: %s", want, bar)
@@ -111,7 +183,7 @@ func TestSubscriptionUsageAcrossSessionTree(t *testing.T) {
 	if err := m.EnsureAnalysis(t.Context(), reader); err != nil {
 		t.Fatal(err)
 	}
-	report, err := m.readAnalysisTree(t.Context(), remote.InspectTree, u.Now, u.Viewer.Rows, nil)
+	report, err := m.readAnalysisScreen(t.Context(), analysisTestScreen(remote.ReadAnalysis), u.Now, u.Viewer.Rows, nil, viewer.AnalysisView{View: analysis.SubscriptionUsageView})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,7 +263,7 @@ func TestSubscriptionUsageAcrossSessionTree(t *testing.T) {
 	checkStaleWeekly := func(status string) {
 		t.Helper()
 		awaitWeekly("—")
-		report, err := m.readAnalysisTree(t.Context(), remote.InspectTree, u.Now, u.Viewer.Rows, nil)
+		report, err := m.readAnalysisScreen(t.Context(), analysisTestScreen(remote.ReadAnalysis), u.Now, u.Viewer.Rows, nil, viewer.AnalysisView{View: analysis.SubscriptionUsageView})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -226,6 +298,49 @@ func TestSubscriptionUsageAcrossSessionTree(t *testing.T) {
 	checkStaleWeekly("")
 	appendUsage(f.Lead, "claude", llm.SubscriptionUsage{Window: rejection.Window, Status: "allowed", UsedPercent: new(2.0), ResetsAt: weekReset})
 	awaitWeekly("残り98%")
+}
+
+// Test oracle of the old descendant path; production must not use this replay.
+func replaySubscriptionForFooter(t *testing.T, owner *host.Session, dir string) llm.SubscriptionObservations {
+	t.Helper()
+	// This comparison deliberately replays the complete tree, not just the
+	// Operations referenced by the first page of the root transcript.
+	var rootOperations []operation.Operation
+	owner.VisitRemoteOperations(func(op operation.Operation) {
+		copy := op
+		copy.State = op.State.Clone()
+		rootOperations = append(rootOperations, copy)
+	})
+	slices.SortFunc(rootOperations, func(a, b operation.Operation) int { return strings.Compare(string(a.ID), string(b.ID)) })
+	type node struct {
+		id  session.ID
+		ops []operation.Operation
+	}
+	queue := []node{{owner.ID, rootOperations}}
+	seen := map[session.ID]bool{owner.ID: true}
+	var latest llm.SubscriptionObservations
+	for len(queue) != 0 {
+		n := queue[0]
+		queue = queue[1:]
+		for _, op := range n.ops {
+			plan, err := subagent.DecodePlan(op)
+			if err != nil || plan.Action != "start" || plan.ParentID != n.id || seen[plan.ChildID] {
+				continue
+			}
+			child, err := subagent.ReadChildSnapshot(t.Context(), dir, plan.ChildID)
+			if err != nil {
+				continue
+			}
+			c := child.Configuration
+			if c == nil || c.ParentID != n.id || c.OperationID != op.ID || c.ChildID != plan.ChildID {
+				continue
+			}
+			seen[plan.ChildID] = true
+			latest.Merge(child.SubscriptionUsage)
+			queue = append(queue, node{plan.ChildID, child.View.Operations})
+		}
+	}
+	return latest
 }
 
 func TestSubscriptionUsesLastPercentageFromSameCycle(t *testing.T) {
@@ -342,8 +457,9 @@ func TestSubscriptionFooterWidthAndReset(t *testing.T) {
 		if width == 44 && (!strings.Contains(bar, "10.0 tok/s") || strings.Contains(bar, "ChatGPT") || strings.Contains(bar, "Claude")) {
 			t.Fatal("narrow footer did not drop complete subscription windows", bar)
 		}
-		if width == 160 && (!strings.Contains(bar, "(11/24 20:50)") || !strings.Contains(bar, "(00:50)") || !strings.Contains(bar, "週 残り69%")) {
-			t.Fatal("missing reset times or weekly observation", bar)
+		// Only what is left is shown; reset clocks stay in the analysis view.
+		if width == 160 && (strings.Contains(bar, "(11/24 20:50)") || strings.Contains(bar, "(00:50)") || !strings.Contains(bar, "週 残り69%")) {
+			t.Fatal("reset times shown or weekly observation missing", bar)
 		}
 	}
 	if deadline := nextRender(s, u, ViewChat); !deadline.Equal(reset) {

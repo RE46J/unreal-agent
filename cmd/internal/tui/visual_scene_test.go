@@ -144,13 +144,13 @@ func TestVisualWorkPaneFrames(t *testing.T) {
 		t.Fatalf("scene failed=%d stalled=%d grandchildren=%d", failed, stalled, grandchildren)
 	}
 	chat := chatText(s, u, visualSceneMaxWidth)
-	for _, want := range []string{"✓ Read AGENTS.md", "✓ Write AGENTS.md", "✓ Bash ×3", "▸ Bash go test ./... 12s", "✗ Edit render.go 失敗", "old_string not found in file", "! Bash rm -rf build-cache 承認待ち", "▸ [A] T1", "┄ 裏の作業  2ターン · ツール3回 · 報告 [A][C]", "【要確認】", "ほかの作業は継続しています。"} {
+	for _, want := range []string{"┄ 裏の作業  1ターン · ツール8回", "▸ [A] T1", "┄ 裏の作業  1ターン · ツール2回 · 報告 [A]", "作業を継続します。", "┄ 裏の作業  1ターン · ツール1回 · 報告 [C]", "結果を整理しています。", "【要確認】", "ほかの作業は継続しています。"} {
 		if !strings.Contains(chat, want) {
 			t.Fatalf("chat scene missing %q:\n%s", want, chat)
 		}
 	}
-	if len(s.Permissions.Pending) != 1 || strings.Count(chat, "【要確認】") != 1 || strings.Count(chat, "裏の作業") != 1 {
-		t.Fatal("scene must contain one approval, one attention report and one background group")
+	if len(s.Permissions.Pending) != 1 || strings.Count(chat, "【要確認】") != 1 || strings.Count(chat, "裏の作業") != 3 || strings.Contains(chat, "Bash") || strings.Contains(chat, "裏の詳細は表示しない") {
+		t.Fatal("scene must contain one approval, one attention report, the folded main-agent tools, two background groups and the main agent's text")
 	}
 	for _, size := range [][2]int{{visualSceneMaxWidth, 50}, {160, 40}, {120, 30}, {80, 24}, {45, 20}} {
 		f := RenderFrame(s, u, size[0], size[1])

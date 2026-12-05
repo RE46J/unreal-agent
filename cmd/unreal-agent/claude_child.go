@@ -28,7 +28,11 @@ func configureClaudeChildCommands(runtime *agentrunner.RuntimeConfig, c subagent
 	if err != nil {
 		return err
 	}
-	cli.ChildCommand, cli.ContextCommand = cli.ContextCommand, ""
+	// The same executable serves the child's two command families on its
+	// socket: send-parent, and the state and record commands for its own
+	// Session. The Host approves both in every mode, as it does the native
+	// State and Record tools of the other children.
+	cli.ChildCommand = cli.ContextCommand
 	if len(c.Subagents) > 0 && modelFile != "" {
 		scope := subagentModelScope{defaultFile: modelFile, sessionDirectory: c.SessionDirectory, parent: c.ParentID}
 		cli.Roles = subagentRoles(*runtime, scope, c.Subagents)
