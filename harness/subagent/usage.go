@@ -123,15 +123,30 @@ type usageNode struct {
 	history           usage.AllowanceHistory
 	chargeRevision    uint64
 	allowanceRevision uint64
+	// spend is set for an archived child projected from the spend summary
+	// beside its record. Such a node only serves spend: it has no samples,
+	// totals, notices or allowance history.
+	spend *spendNode
+	// summarized is set once a spend summary of the archived record matched
+	// or was written. Reading any bytes of the record clears it.
+	summarized bool
 }
 
 type usageStart struct {
+	attempt                     operation.ID
 	ID                          session.ID
 	Handle                      operation.ID
 	Status                      operation.Status
 	Template, Layer, usageTitle string
 	budgetSteps                 int
 	usageReceipt                bool
+}
+
+func (s usageStart) attemptID() operation.ID {
+	if s.attempt != "" {
+		return s.attempt
+	}
+	return s.Handle
 }
 
 type usageChildStarts struct{ starts map[operation.ID]usageStart }
@@ -155,6 +170,14 @@ func (n *usageNode) update(id session.ID, op operation.Operation) {
 		return
 	}
 	p, _, _ := childStartPlan(id, op)
+	if p.Action == "continue" {
+		if child, ok := n.children.starts[p.Handle]; ok {
+			child.attempt = op.ID
+			child.Status = op.Status
+			n.children.starts[p.Handle] = child
+		}
+		return
+	}
 	if p.ChildID == "" {
 		return
 	}
@@ -239,17 +262,38 @@ func (r *UsageReader) readNode(ctx context.Context, id session.ID, purpose usage
 }
 
 func (r *UsageReader) readNodeAt(ctx context.Context, id session.ID, purpose usagePurpose, cutoff time.Time) (*usageNode, error) {
+	return r.readNodeFor(ctx, id, purpose, cutoff, false)
+}
+
+// readNodeFor reads id for purpose. A child read for spend for the first
+// time may be projected from the summary beside its archived record instead.
+func (r *UsageReader) readNodeFor(ctx context.Context, id session.ID, purpose usagePurpose, cutoff time.Time, child bool) (*usageNode, error) {
 	n := r.nodes[id]
 	newNode := n == nil
 	if newNode {
 		n = new(usageNode)
 		r.nodes[id] = n
+		if child && purpose == usageSpend && r.thawSpend(id, n, cutoff) {
+			r.observeUsageRead(purpose, true, 0, 0)
+			r.observeUsageSummaries(1, 0)
+			return n, nil
+		}
+	} else if s := n.spend; s != nil && (purpose != usageSpend || !s.last.Before(cutoff)) {
+		// Any other use, or a sample in the current windows, needs the
+		// projection of the record itself.
+		*n = usageNode{}
 	}
 	before := n.SampleCount()
 	n.Prune(cutoff)
 	next, bytesRead, err := r.store.ReadUsage(ctx, id, n.cursor, func() { n.reset(cutoff) }, func(row localfile.UsageRecord) { n.apply(id, row, cutoff) })
 	n.cursor = next
 	r.observeUsageRead(purpose, newNode, n.SampleCount()-before, bytesRead)
+	if bytesRead > 0 {
+		n.summarized = false
+	}
+	if err == nil && n.spend == nil && !n.summarized && next.Archived() && r.keepSpendSummary(id, n) {
+		r.observeUsageSummaries(0, 1)
+	}
 	return n, err
 }
 
@@ -268,7 +312,7 @@ func (r *UsageReader) readTreeAt(ctx context.Context, root session.ID, activeOnl
 	seen := map[session.ID]bool{root: true}
 	for i := 0; i < len(entries); i++ {
 		entry := &entries[i]
-		n, err := r.readNodeAt(ctx, entry.ID, purpose, cutoff)
+		n, err := r.readNodeFor(ctx, entry.ID, purpose, cutoff, i > 0)
 		if err != nil {
 			if i == 0 || ctx.Err() != nil {
 				return nil, err
@@ -305,8 +349,9 @@ func (r *UsageReader) readTreeAt(ctx context.Context, root session.ID, activeOnl
 				layer = ResolveLayer(c.Template, entry.Role)
 			}
 			state := string(c.Status)
-			started := n.started[id] || c.Status == operation.StatusCompleted || c.Status == operation.StatusAwaiting && n.queued[id] == 0
-			if n.queued[id] > 0 && !started && !terminalStatus(c.Status) && c.Status != operation.StatusCanceling {
+			attempt := c.attemptID()
+			started := n.started[attempt] || c.Status == operation.StatusCompleted || c.Status == operation.StatusAwaiting && n.queued[attempt] == 0
+			if n.queued[attempt] > 0 && !started && !terminalStatus(c.Status) && c.Status != operation.StatusCanceling {
 				state = "queued"
 			}
 			next = append(next, usageEntry{SessionUsage: SessionUsage{ID: c.ID, Parent: entry.ID, Handle: id,
@@ -331,6 +376,18 @@ func (p Plan) SelectionText() string {
 		}
 	}
 	return "unknown / unknown / unknown"
+}
+
+// VersionNoteLines returns the one-line model-version notices recorded for
+// this start (Job 4, sections 4-a/5), in recording order.
+func (p Plan) VersionNoteLines() []string {
+	lines := make([]string, 0, len(p.VersionNotes))
+	for _, n := range p.VersionNotes {
+		if n.Text != "" {
+			lines = append(lines, n.Text)
+		}
+	}
+	return lines
 }
 
 func childUsageTitle(p Plan) string {

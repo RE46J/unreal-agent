@@ -323,3 +323,40 @@ func BenchmarkBoundedRead(b *testing.B) {
 		}
 	}
 }
+
+// grep's path names one file as well as a directory, and the file's matches
+// carry the path as given, in the same bounded shape a directory's do.
+func TestGrepSearchesOneFileByPath(t *testing.T) {
+	e, _ := executor(t)
+	for _, path := range []string{"a.go", "sub/b.go", "notes.txt"} {
+		full := filepath.Join(e.Files.Root(), path)
+		if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte("first\nneedle\n語needle\nlast\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := execute(e, t, Request{Action: "grep", Path: "a.go", Pattern: "needle"})
+	want := []Match{{Path: "a.go", Line: 2, Text: "needle"}, {Path: "a.go", Line: 3, Text: "語needle"}}
+	if got.Code != "ok" || got.Truncated || !reflect.DeepEqual(got.Matches, want) {
+		t.Fatalf("one file: %+v", got)
+	}
+	got = execute(e, t, Request{Action: "grep", Path: "notes.txt", Pattern: "needle", ContextLines: 1, Limit: 1})
+	if got.Code != "ok" || !got.Truncated || len(got.Matches) != 1 || !reflect.DeepEqual(got.Matches[0].Before, []string{"first"}) {
+		t.Fatalf("bounded one file: %+v", got)
+	}
+	if got := execute(e, t, Request{Action: "grep", Path: "missing.go", Pattern: "needle"}); got.Code != "read_failed" || got.Truncated || got.Denial != nil || len(got.Matches) != 0 {
+		t.Fatalf("missing file: %+v", got)
+	}
+	// A path that names no file answers as a directory that does not exist
+	// does: the same code and denial, and nothing marked truncated.
+	if got, want := execute(e, t, Request{Action: "grep", Path: "sub/missing.go", Pattern: "needle"}),
+		execute(e, t, Request{Action: "grep", Path: "missing-dir", Pattern: "needle"}); !reflect.DeepEqual(got, want) {
+		t.Fatalf("missing file %+v, missing directory %+v", got, want)
+	}
+	// Only grep reads a file path: glob still lists a directory.
+	if got := execute(e, t, Request{Action: "glob", Path: "a.go", Glob: "**"}); got.Code != "read_failed" || len(got.Matches) != 0 {
+		t.Fatalf("glob takes a directory: %+v", got)
+	}
+}

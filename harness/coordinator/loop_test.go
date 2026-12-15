@@ -1276,60 +1276,53 @@ func TestCoordinatorRunBatchesCompletedToolCallsIntoOneTurn(t *testing.T) {
 	}
 }
 
-func TestCoordinatorRunSteersActiveModelRequest(t *testing.T) {
-	started := make(chan llm.Request, 2)
-	firstCanceled := make(chan struct{}, 1)
-	adapter := &fakeAdapter{respond: func(
-		ctx context.Context,
-		request llm.Request,
-	) (llm.Response, error) {
-		started <- request
-		<-ctx.Done()
-		if len(request.Input) == 2 {
-			firstCanceled <- struct{}{}
-		}
-		return llm.Response{}, ctx.Err()
-	}}
-	store := emptyFakeStore()
-	inputs := newTestInbox(t)
-	ctx, cancel := context.WithCancel(t.Context())
-	current := newTestCoordinatorWithAdapter(
-		store,
-		inputs,
-		newFakeOperationManager(),
-		contextbuilder.NewBuilder(),
-		tool.NewRegistry(tool.StaticTranslators{}),
-		adapter,
-	)
-	done := make(chan error, 1)
-	go func() {
-		done <- current.Run(ctx)
-	}()
-
-	submitTestInput(t, inputs, externalEvent(t, 1, "input-1", "first"))
-	firstRequest := receiveTestValue(t, started)
-	submitTestInput(t, inputs, externalEvent(t, 2, "input-2", "second"))
-	secondRequest := receiveTestValue(t, started)
-	_ = receiveTestValue(t, firstCanceled)
-	select {
-	case err := <-done:
-		t.Fatalf("Run stopped after superseded cancellation: %v", err)
-	case <-time.After(20 * time.Millisecond):
-	}
-	if len(firstRequest.Input) != 2 || len(secondRequest.Input) != 3 {
-		t.Fatalf("steered requests = %#v", []llm.Request{firstRequest, secondRequest})
-	}
-	if len(store.appendedTurns) != 2 ||
-		store.appendedTurns[1].PreviousTurnID != store.appendedTurns[0].ID {
-		t.Fatalf("appended turns = %#v", store.appendedTurns)
-	}
-	if len(store.appendedResponses) != 0 {
-		t.Fatalf("appended responses = %#v", store.appendedResponses)
-	}
-
-	cancel()
-	if err := receiveTestValue(t, done); !errors.Is(err, context.Canceled) {
-		t.Fatalf("Run error = %v, want context cancellation", err)
+func TestCoordinatorQueuesInputUntilActiveResponseIsCommitted(t *testing.T) {
+	for _, mode := range []string{"legacy", "responses-window"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				run := newStopTestRun(t, 0)
+				if mode == "responses-window" {
+					run.current.dependencies.ContextBuilder = appendOnlyTestBuilder(t)
+				}
+				run.start(t)
+				run.input(t, externalEvent(t, 1, "input-1", "first"))
+				if len(run.calls) != 1 || len(run.store.appendedInputs) != 1 || run.store.appendedInputs[0].Deferred {
+					t.Fatal("idle input did not start a request immediately")
+				}
+				first := run.calls[0]
+				run.input(t, externalEvent(t, 2, "input-2", "second"), externalEvent(t, 3, "input-3", "third"))
+				if first.ctx.Err() != nil || len(run.calls) != 1 || len(run.store.appendedTurns) != 1 || len(run.store.appendedResponses) != 0 {
+					t.Fatal("more input interrupted or replaced the active call")
+				}
+				if inputs := run.store.appendedInputs; len(inputs) != 3 || !inputs[1].Deferred || !inputs[2].Deferred || inputs[1].ID != "input-2" || inputs[2].ID != "input-3" {
+					t.Fatalf("inputs not recorded on arrival: %+v", inputs)
+				}
+				response := textResponse("first answer")
+				run.respond(t, 0, response)
+				turns, replies := run.store.appendedTurns, run.store.appendedResponses
+				if len(turns) != 2 || turns[1].PreviousTurnID != turns[0].ID || len(replies) != 1 || replies[0].TurnID != turns[0].ID || !reflect.DeepEqual(replies[0].Response, response) {
+					t.Fatalf("turns = %+v, responses = %+v", turns, replies)
+				}
+				if len(run.calls) != 2 || run.current.pendingInputs() != 2 {
+					t.Fatal("previous response acknowledged or lost the queued inputs")
+				}
+				var messages []string
+				for _, item := range run.calls[1].request.Input {
+					if m, ok := item.Data.(llm.Message); ok && (m.Role == llm.RoleUser || m.Role == llm.RoleAssistant) {
+						messages = append(messages, m.Text)
+					}
+				}
+				if !reflect.DeepEqual(messages, []string{"first", "first answer", "second", "third"}) {
+					t.Fatalf("next request messages = %q", messages)
+				}
+				run.respond(t, 1, textResponse("answered both"))
+				if len(run.calls) != 2 || run.current.pendingInputs() != 0 {
+					t.Fatal("queued messages were not delivered exactly once")
+				}
+				run.input(t, stopInput(t, "idle", inbox.StopWhenIdle))
+				run.assertStopped(t)
+			})
+		})
 	}
 }
 
@@ -1386,7 +1379,7 @@ func TestCoordinatorRunHandlesOperationUpdateWhileModelIsRunning(t *testing.T) {
 	}
 }
 
-func TestCoordinatorRunDropsSuccessfulResponseFromSupersededTurn(t *testing.T) {
+func TestCoordinatorRunDropsLateSuccessfulResponseAfterStopMain(t *testing.T) {
 	spec, err := operation.NewValueSpec(jsontext.Value(`{"value":1}`))
 	if err != nil {
 		t.Fatal(err)
@@ -1439,6 +1432,7 @@ func TestCoordinatorRunDropsSuccessfulResponseFromSupersededTurn(t *testing.T) {
 
 	submitTestInput(t, inputs, externalEvent(t, 1, "input-1", "first"))
 	_ = receiveTestValue(t, started)
+	submitTestInput(t, inputs, stopInput(t, "stop-main", inbox.InterruptAgent))
 	submitTestInput(t, inputs, externalEvent(t, 2, "input-2", "second"))
 	_ = receiveTestValue(t, started)
 	_ = receiveTestValue(t, firstReturned)
@@ -2574,6 +2568,7 @@ type fakeStore struct {
 	itemsPage              *sessionstore.Page
 	itemRequests           []itemRequest
 	appendedInputs         []inbox.Input
+	appendedHostRecords    []sessionstore.HostRecord
 	appendedTurns          []session.Turn
 	appendedResponses      []sessionstore.ModelResponse
 	appendedStatuses       []sessionstore.ToolCallStatus
@@ -2644,7 +2639,16 @@ func (store *fakeStore) AppendInput(_ context.Context, _ session.ID, input inbox
 }
 
 func (store *fakeStore) AppendHostRecord(_ context.Context, _ session.ID, record sessionstore.HostRecord) error {
+	store.appendedHostRecords = append(store.appendedHostRecords, record)
 	return record.Validate()
+}
+
+func (store *fakeStore) AppendHostRecordRecorded(_ context.Context, _ session.ID, record sessionstore.HostRecord) (sessionstore.Item, error) {
+	store.appendedHostRecords = append(store.appendedHostRecords, record)
+	if err := record.Validate(); err != nil {
+		return sessionstore.Item{}, err
+	}
+	return sessionstore.Item{Kind: sessionstore.ItemHostRecord, Data: record}, nil
 }
 
 func (store *fakeStore) AppendTurn(_ context.Context, _ session.ID, turn session.Turn) error {
@@ -2762,6 +2766,8 @@ type fakeAdapter struct {
 	requests       []llm.Request
 	requestOptions []llm.RequestOptions
 	respond        func(context.Context, llm.Request) (llm.Response, error)
+	reply          func(context.Context, llm.ReplyRequest) (llm.ReplyResult, error)
+	replyRequests  []llm.ReplyRequest
 }
 
 func (adapter *fakeAdapter) Respond(
@@ -2778,6 +2784,25 @@ func (adapter *fakeAdapter) Respond(
 		return respond(ctx, request)
 	}
 	return llm.Response{}, errors.New("unexpected respond")
+}
+
+// Reply is the forked reply path's fake: it records the request and defers
+// to the test's reply func, so tests script the answer, failure or a block.
+func (adapter *fakeAdapter) Reply(ctx context.Context, req llm.ReplyRequest) (llm.ReplyResult, error) {
+	adapter.mutex.Lock()
+	adapter.replyRequests = append(adapter.replyRequests, req)
+	reply := adapter.reply
+	adapter.mutex.Unlock()
+	if reply != nil {
+		return reply(ctx, req)
+	}
+	return llm.ReplyResult{}, errors.New("unexpected reply")
+}
+
+func (adapter *fakeAdapter) replyRequestsSnapshot() []llm.ReplyRequest {
+	adapter.mutex.Lock()
+	defer adapter.mutex.Unlock()
+	return append([]llm.ReplyRequest(nil), adapter.replyRequests...)
 }
 
 func (adapter *fakeAdapter) requestOptionsSnapshot() []llm.RequestOptions {

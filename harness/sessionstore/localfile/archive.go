@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
@@ -22,6 +23,7 @@ import (
 // Files are relative to the live directory and retain their original names.
 // An entry in pending/ is also readable; its renames are completed on startup.
 type ArchiveEntry struct {
+	Rework       uint64           `json:"rework,omitempty"`
 	Pending      bool             `json:"-"`
 	ChildID      session.ID       `json:"child_id"`
 	ParentID     session.ID       `json:"parent_id"`
@@ -73,9 +75,9 @@ func (s *Store) ArchiveIndex(id session.ID) (ArchiveEntry, error) {
 	return ArchiveEntry{}, fs.ErrNotExist
 }
 
-// OpenRecord opens a read-only inode before reading it. If a rename wins at
-// the live path, the durable index locates that same inode in the archive.
-func (s *Store) OpenRecord(id session.ID) (*os.File, error) {
+// OpenRecord pins one inode. Positions always refer to the original JSONL;
+// Stat and Name describe the physical file, including a possible .gz suffix.
+func (s *Store) OpenRecord(id session.ID) (RecordFile, error) {
 	if err := validateSessionID(id); err != nil {
 		return nil, err
 	}
@@ -87,7 +89,7 @@ func (s *Store) OpenRecord(id session.ID) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return os.Open(filepath.Join(s.archiveChildDirectory(e), sessionFilename(id)))
+	return openArchivedRecord(s.archivedRecordPath(e))
 }
 
 func (s *Store) readRecord(id session.ID) ([]byte, error) {
@@ -114,6 +116,24 @@ func (s *Store) StatSession(id session.ID) (os.FileInfo, error) {
 	}
 	info, err := f.Stat()
 	return info, errors.Join(err, f.Close())
+}
+
+// statRecordPath follows the same live-first resolution as OpenRecord. A
+// later open must still recheck identity because archival can race the stat.
+func (s *Store) statRecordPath(id session.ID) (string, os.FileInfo, error) {
+	if err := validateSessionID(id); err != nil {
+		return "", nil, err
+	}
+	path := s.sessionPath(id)
+	info, err := os.Stat(path)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return path, info, err
+	}
+	e, err := s.ArchiveIndex(id)
+	if err != nil {
+		return "", nil, err
+	}
+	return statArchive(s.archivedRecordPath(e))
 }
 
 // ResolveSessionPath is for an owner that already holds the writer lease.
@@ -187,28 +207,8 @@ func (s *Store) ArchiveChild(ctx context.Context, entry ArchiveEntry) (bool, err
 		return false, err
 	}
 	defer lease.Close()
-	state, _, err := s.readState(ctx, entry.ChildID)
-	if err != nil {
+	if err := s.archiveEnd(ctx, &entry); err != nil {
 		return false, err
-	}
-	entry.EndedAt = state.Snapshot.Session.CreatedAt
-	for _, item := range state.Items {
-		if item.RecordedAt.After(entry.EndedAt) {
-			entry.EndedAt = item.RecordedAt
-		}
-	}
-	for i := len(state.Items) - 1; i >= 0; i-- {
-		item := state.Items[i]
-		if r, ok := item.Data.(sessionstore.HostRecord); ok {
-			if r.Kind == sessionstore.HostEnded && r.End != nil {
-				entry.EndedAt = r.End.EndedAt
-				break
-			}
-			if r.Kind == "finish" {
-				entry.EndedAt = item.RecordedAt
-				break
-			}
-		}
 	}
 	entry.OriginalPath = s.sessionPath(entry.ChildID)
 	entry.ArchivedAt = time.Now().UTC()
@@ -239,6 +239,60 @@ func (s *Store) ArchiveChild(ctx context.Context, entry ArchiveEntry) (bool, err
 		return false, err
 	}
 	return s.moveArchive(ctx, entry)
+}
+
+// UpdateArchivedChild publishes a continued child's new end after its parent
+// receives the new report. The writer lock and record never move again.
+func (s *Store) UpdateArchivedChild(ctx context.Context, entry ArchiveEntry, status operation.Status, rework uint64) error {
+	lease, err := s.AcquireWriter(entry.ChildID)
+	if err != nil {
+		return err
+	}
+	defer lease.Close()
+	entry.Status, entry.Rework = status, rework
+	if err := s.archiveEnd(ctx, &entry); err != nil {
+		return err
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	path := s.archiveIndexPath(entry.ChildID, false)
+	return publishFile(filepath.Dir(path), path, data)
+}
+
+func (s *Store) archiveEnd(ctx context.Context, entry *ArchiveEntry) error {
+	state, _, err := s.readState(ctx, entry.ChildID)
+	if err != nil {
+		return err
+	}
+	entry.EndedAt = state.Snapshot.Session.CreatedAt
+	for _, item := range state.Items {
+		if item.RecordedAt.After(entry.EndedAt) {
+			entry.EndedAt = item.RecordedAt
+		}
+	}
+	for i := len(state.Items) - 1; i >= 0; i-- {
+		item := state.Items[i]
+		// Executor-loss records predate rework numbers. Do not look past
+		// the latest continuation for an end if this attempt was canceled.
+		if input, ok := item.Data.(inbox.Input); ok && entry.Rework != 0 && input.Kind == inbox.InputPeer {
+			if peer, err := input.DecodePeerMessage(); err == nil && peer.Kind == "message" && peer.Rework != 0 {
+				break
+			}
+		}
+		if r, ok := item.Data.(sessionstore.HostRecord); ok {
+			if r.Kind == sessionstore.HostEnded && r.End != nil {
+				entry.EndedAt = r.End.EndedAt
+				break
+			}
+			if r.Kind == "finish" && r.Finish.Rework == entry.Rework {
+				entry.EndedAt = item.RecordedAt
+				break
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) finishArchive(ctx context.Context, entry ArchiveEntry) (bool, error) {
@@ -295,6 +349,9 @@ func (s *Store) moveArchive(ctx context.Context, entry ArchiveEntry) (bool, erro
 			return false, err
 		}
 	}
+	// Optional, never a member of the durable move manifest. A missing
+	// sidecar (including a concurrent query or recovery) is rebuilt on use.
+	_ = os.Rename(s.sessionPath(entry.ChildID)+recordIndexSuffix, s.archivedRecordPath(entry)+recordIndexSuffix)
 	if err := os.Rename(s.archiveIndexPath(entry.ChildID, true), s.archiveIndexPath(entry.ChildID, false)); err != nil {
 		return false, err
 	}

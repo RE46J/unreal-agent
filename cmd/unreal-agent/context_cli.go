@@ -20,7 +20,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
 )
 
-const contextUsage = `usage: unreal-agent state show
+const contextUsage = `usage: unreal-agent state show [--summary] [--section NAME]
        unreal-agent state decide TEXT [--id ID] [--why TEXT] [--basis LOCATOR] [--rejected JSON]
                                  [--plan ID] [--child HANDLE] [--request ID]
        unreal-agent state plan ID [--text TEXT] [--status todo|doing|done|dropped]
@@ -72,6 +72,12 @@ func runContextCLI(ctx context.Context, args []string, stdin io.Reader, out io.W
 		return err
 	}
 	encoded, err := result.JSON(cmd.Action, jsontext.WithIndent("  "))
+	if err == nil && cmd.Action == contextstate.Show {
+		var view contextstate.StateSelection
+		if err = json.Unmarshal(cmd.Args, &view); err == nil {
+			encoded, err = view.Project(encoded, "", jsontext.WithIndent("  "))
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -169,7 +175,10 @@ func parseContextCommand(args []string, stdin io.Reader, out io.Writer) (context
 	}
 	switch action {
 	case "state show":
-		err := build(contextstate.Show, struct{}{}, noArgs)
+		var view contextstate.StateSelection
+		flags.BoolVar(&view.Summary, "summary", false, "counts, plan and evidence locator")
+		flags.StringVar(&view.Section, "section", "", "one state section, e.g. plan or children")
+		err := build(contextstate.Show, &view, noArgs)
 		return cmd, asJSON, err
 	case "state decide":
 		var d contextstate.DecisionNote

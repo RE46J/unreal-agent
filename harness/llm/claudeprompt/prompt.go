@@ -1,5 +1,7 @@
-// Package claudeprompt projects Unreal history into the text sent to Claude Code.
-// The adapter and pre-send token estimator share this projection.
+// Package claudeprompt projects Unreal history into the text sent to a CLI
+// that keeps its own conversation: Claude Code, and the Copilot CLI with its
+// own item prefix. The adapters and the pre-send token estimator share this
+// projection.
 package claudeprompt
 
 import (
@@ -12,10 +14,15 @@ import (
 // session already holds them, so a later turn sends only what came after.
 const ItemPrefix = "claude-code/"
 
+// CopilotItemPrefix marks history items the Copilot CLI route
+// (copilotagent) produced. It lives here so the token estimator does not
+// import that adapter.
+const CopilotItemPrefix = "copilot/"
+
 const ReceiptPrefix = "Prior Unreal tool receipt"
 
 type Prompt struct {
-	Resume bool   // Claude Code's session holds this adapter's earlier turns
+	Resume bool   // the CLI's session holds this adapter's earlier turns
 	New    string // what a resumed session needs
 	Full   string // what a new session needs: all earlier context
 }
@@ -23,7 +30,12 @@ type Prompt struct {
 // Plan splits the projected history into what Claude Code has already
 // seen and what it has not: turns another model answered after Claude's last
 // turn, and the new user input at the end.
-func Plan(input []llm.Item) Prompt {
+func Plan(input []llm.Item) Prompt { return PlanFor(input, ItemPrefix, true) }
+
+// PlanFor is Plan for the CLI whose own items carry prefix. claudeBoundary
+// says whether item.ClaudeResumeBoundary also ends what that CLI has seen; it
+// marks Claude Code's transcript only.
+func PlanFor(input []llm.Item, prefix string, claudeBoundary bool) Prompt {
 	var scopes llm.ToolScopes
 	scopes.Observe(input)
 	last := -1
@@ -32,7 +44,7 @@ func Plan(input []llm.Item) Prompt {
 		if scopes.Nested(item) {
 			continue
 		}
-		if item.ClaudeResumeBoundary || strings.HasPrefix(item.ProviderID, ItemPrefix) {
+		if (claudeBoundary && item.ClaudeResumeBoundary) || strings.HasPrefix(item.ProviderID, prefix) {
 			last = i
 			if call, ok := item.Data.(llm.ToolCall); ok {
 				ownCalls[call.CallID] = true

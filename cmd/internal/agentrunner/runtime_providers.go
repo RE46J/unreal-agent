@@ -7,6 +7,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/provider"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
@@ -21,6 +22,8 @@ type ProviderRuntime struct {
 	ReasoningEffort llm.ReasoningEffort
 	// Claude names the CLI the Claude route runs (U21).
 	Claude *claudeagent.Config `json:",omitzero"`
+	// Copilot names the CLI the Copilot CLI route runs (U21, U32).
+	Copilot *copilotagent.Config `json:",omitzero"`
 }
 
 func (c RuntimeConfig) ProviderSupportsTools(id string) bool {
@@ -37,6 +40,9 @@ func (c RuntimeConfig) ProviderSupportsTools(id string) bool {
 	build := provider.BuildConfig{Selection: p.Provider}
 	if p.Claude != nil {
 		build.ClaudeAgent = *p.Claude
+	}
+	if p.Copilot != nil {
+		build.CopilotAgent = *p.Copilot
 	}
 	return c.Providers.SupportsRuntimeTools(build)
 }
@@ -69,7 +75,7 @@ func (c RuntimeConfig) ProviderRuntime(id string) (ProviderRuntime, error) {
 		return b.Runtime, nil
 	}
 	if id == c.Identity.Provider.Provider {
-		return ProviderRuntime{Provider: c.Identity.Provider, ReasoningEffort: c.Identity.ReasoningEffort, Claude: c.Identity.Claude}, nil
+		return ProviderRuntime{Provider: c.Identity.Provider, ReasoningEffort: c.Identity.ReasoningEffort, Claude: c.Identity.Claude, Copilot: c.Identity.Copilot}, nil
 	}
 	p, ok := c.Backends[id]
 	if !ok {
@@ -100,17 +106,46 @@ func (c RuntimeConfig) Catalog(ctx context.Context, id string) (modelcatalog.Cat
 	if err := buildfeatures.CheckProvider(id); err != nil {
 		return modelcatalog.Catalog{}, err
 	}
+	var (
+		catalog modelcatalog.Catalog
+		err     error
+	)
+	// The filter below is applied whatever read produced the catalog (or
+	// its unavailable fallback), but an error keeps the old return shape.
+	filter := func(catalog modelcatalog.Catalog) modelcatalog.Catalog {
+		return c.ModelVersionsFilter().Apply(id, catalog)
+	}
 	if b, ok := c.Discovered.Lookup(id); ok && b.Catalog != nil {
-		return b.Catalog(ctx, false)
+		catalog, err = b.Catalog(ctx, false)
+	} else if read := c.Catalogs[id]; read != nil {
+		catalog, err = read(ctx)
+	} else if id == c.Identity.Provider.Provider && c.ModelCatalog != nil {
+		catalog, err = c.ModelCatalog(ctx)
+	} else {
+		if _, e := c.ProviderRuntime(id); e != nil {
+			return modelcatalog.Catalog{}, e
+		}
+		return filter(modelcatalog.Catalog{Problem: "catalog unavailable"}), nil
 	}
-	if read := c.Catalogs[id]; read != nil {
-		return read(ctx)
+	if err != nil {
+		return filter(catalog), err
 	}
-	if id == c.Identity.Provider.Provider && c.ModelCatalog != nil {
-		return c.ModelCatalog(ctx)
+	return filter(catalog), nil
+}
+
+// ModelVersionsFilter returns the configured filter, installing the shared
+// process-wide one (latest mode, no file) when none was set.
+func (c RuntimeConfig) ModelVersionsFilter() *ModelVersionFilter {
+	if c.ModelVersions != nil {
+		return c.ModelVersions
 	}
-	if _, e := c.ProviderRuntime(id); e != nil {
-		return modelcatalog.Catalog{}, e
-	}
-	return modelcatalog.Catalog{Problem: "catalog unavailable"}, nil
+	return sharedModelVersionFilter
+}
+
+var sharedModelVersionFilter = NewModelVersionFilter("")
+
+// LastCatalog returns the last filtered catalog this runtime handed out for
+// id, without reading a fresh one (Job 4, DESIGN section 4-b).
+func (c RuntimeConfig) LastCatalog(id string) (modelcatalog.Catalog, bool) {
+	return c.ModelVersionsFilter().LastCatalog(id)
 }

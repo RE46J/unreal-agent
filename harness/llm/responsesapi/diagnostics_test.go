@@ -21,9 +21,11 @@ func TestResponseFailureDiagnosticsAtActualExchangeBoundary(t *testing.T) {
 		status                    int
 		retry                     bool
 	}{
-		{"401", `{"error":{"code":"private-code","message":"private-body"}}`, "http_status", "unknown", 401, false},
-		{"403", `{"error":{"type":"permission_error","message":"private-body"}}`, "http_status", "permission_error", 403, false},
-		{"429", `{"error":{"code":"rate_limit_exceeded","message":"private-body"}}`, "http_status", "rate_limit_exceeded", 429, true},
+		// A 4xx keeps the provider's type and message; codes, params and other
+		// statuses' bodies are still dropped.
+		{"401", `{"error":{"code":"private-code","message":"kept-message"}}`, "http_status", "unknown", 401, false},
+		{"403", `{"error":{"type":"permission_error","message":"kept-message"}}`, "http_status", "permission_error", 403, false},
+		{"429", `{"error":{"code":"rate_limit_exceeded","message":"kept-message"}}`, "http_status", "rate_limit_exceeded", 429, true},
 		{"502", `{"error":{"code":"server_error","message":"private-body"}}`, "http_status", "server_error", 502, true},
 		{"sse-error", "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"private-body\"}\n\n", "stream_error", "server_error", 200, true},
 		{"sse-nested-error", "data: {\"type\":\"error\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"private-body\"}}\n\n", "stream_error", "context_length_exceeded", 200, false},
@@ -49,7 +51,14 @@ func TestResponseFailureDiagnosticsAtActualExchangeBoundary(t *testing.T) {
 			client := newTestAdapterWithConfig(t, Config{Endpoint: server.URL, MaxAttempts: new(1)})
 			_, err := client.Respond(t.Context(), validRequest(), llm.RequestOptions{})
 			d, ok := Diagnose(err)
-			if !ok || d != (FailureDiagnostic{Stage: test.stage, Status: test.status, Reason: test.reason, Retryable: test.retry}) {
+			want := FailureDiagnostic{Stage: test.stage, Status: test.status, Reason: test.reason, Retryable: test.retry}
+			if test.stage == "http_status" && test.status < http.StatusInternalServerError {
+				want.Message = "kept-message"
+				if test.status == http.StatusForbidden {
+					want.Type = "permission_error"
+				}
+			}
+			if !ok || d != want {
 				t.Fatalf("unexpected safe diagnosis: %+v, known=%t", d, ok)
 			}
 			if count.Load() != 1 {

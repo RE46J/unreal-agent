@@ -44,6 +44,9 @@ type Config struct {
 	Workspace string
 	// Restart drains the Host and ends serving after the restart reply.
 	Restart func()
+	// ReplyPath enables the forked reply path for Sessions opened here;
+	// off (the default) keeps current behaviour exactly.
+	ReplyPath bool
 }
 type request struct {
 	Workload        *host.Workload             `json:",omitzero"`
@@ -360,7 +363,7 @@ func dispatch(ctx context.Context, c Config, path string, q request) (frame, *ho
 	var s *host.Session
 	var err error
 	if path == "/v1/open" {
-		s, err = c.Host.Open(ctx, host.Options{Policy: c.Policy, ID: q.ID, Mode: q.Mode, Configuration: c.Configuration, Workspace: c.Workspace})
+		s, err = c.Host.Open(ctx, host.Options{Policy: c.Policy, ID: q.ID, Mode: q.Mode, Configuration: c.Configuration, Workspace: c.Workspace, ReplyPath: c.ReplyPath})
 	} else {
 		s, err = c.Host.Attach(q.ID)
 	}

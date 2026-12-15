@@ -166,7 +166,8 @@ func (m *Manager) queuePosition(ctx context.Context, root, parent session.ID, id
 		if entry.node == nil {
 			continue
 		}
-		for handle, child := range entry.node.children.starts {
+		for _, child := range entry.node.children.starts {
+			handle := child.attemptID()
 			if terminalStatus(child.Status) {
 				continue
 			}

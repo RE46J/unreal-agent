@@ -1,6 +1,7 @@
-// Package observed records tool calls that Claude Code ran itself (U21).
-// Unreal never executes them. The result Claude Code reported becomes a value
-// Operation, so the call has a canonical receipt like every other tool call.
+// Package observed records tool calls that a CLI ran itself: Claude Code (U21)
+// or the Copilot CLI. Unreal never executes them. The result the CLI reported
+// becomes a value Operation, so the call has a canonical receipt like every
+// other tool call.
 package observed
 
 import (
@@ -15,13 +16,14 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/tool"
 )
 
-// Arguments is the canonical tool call: which Claude Code tool ran, with what.
+// Arguments is the canonical tool call: which of the CLI's tools ran, with
+// what.
 type Arguments struct {
 	Tool  string         `json:"tool"`
 	Input jsontext.Value `json:"input,omitzero"`
 }
 
-// Result is what Claude Code reported to the model for the call.
+// Result is what the CLI reported to the model for the call.
 type Result struct {
 	Tool    string `json:"tool"`
 	Content string `json:"content"`
@@ -31,8 +33,8 @@ type Result struct {
 	WrittenPaths []string `json:"-"`
 }
 
-// Results hands reported results from the Claude adapter to the Translator.
-// The adapter puts a result before submitting the call; Translate takes it.
+// Results hands reported results from a CLI adapter to the Translator. The
+// adapter puts a result before submitting the call; Translate takes it.
 type Results struct {
 	mu      sync.Mutex
 	pending map[string]Result
@@ -64,36 +66,49 @@ func (r *Results) take(callID string) (Result, bool) {
 	return result, ok
 }
 
-type Translator struct{ results *Results }
+// Translator turns one CLI's record tool calls into value Operations. cli
+// names the CLI in messages and name is its record tool.
+type Translator struct {
+	results   *Results
+	cli, name string
+}
 
-func New(results *Results) *Translator { return &Translator{results: results} }
+// New records Claude Code's calls as claude_code.
+func New(results *Results) *Translator { return NewFor(results, "Claude Code", tool.ClaudeCodeName) }
+
+// NewFor records the calls of the CLI named cli as the record tool name, such
+// as "Copilot CLI" and tool.CopilotCLIName.
+func NewFor(results *Results, cli, name string) *Translator {
+	return &Translator{results: results, cli: cli, name: name}
+}
 
 func (t *Translator) Translate(ctx tool.Context, call llm.ToolCall) tool.CallStatus {
 	var arguments Arguments
 	if err := json.Unmarshal([]byte(call.Arguments), &arguments); err != nil || arguments.Tool == "" {
-		return tool.CallStatus{Error: "claude_code call has no tool name"}
+		return tool.CallStatus{Error: t.name + " call has no tool name"}
 	}
 	if t.results == nil {
-		return tool.CallStatus{Error: "Claude Code results are not recorded in this session"}
+		return tool.CallStatus{Error: t.cli + " results are not recorded in this session"}
 	}
 	result, ok := t.results.take(call.CallID)
 	if !ok {
-		return tool.CallStatus{Error: "Claude Code reported no result for this call"}
+		return tool.CallStatus{Error: t.cli + " reported no result for this call"}
 	}
 	result.Tool = arguments.Tool
 	content := strings.ToValidUTF8(result.Content, "�")
 	if result.IsError {
-		// A denied or failed call is a failed receipt carrying the reason Claude
-		// read, so the TUI shows it as failed rather than as a completed record.
+		// A denied or failed call is a failed receipt carrying the reason the
+		// model read, so the TUI shows it as failed rather than as a completed
+		// record.
 		if strings.TrimSpace(content) == "" {
-			content = "Claude Code reported that the call failed"
+			content = t.cli + " reported that the call failed"
 		}
 		return tool.ErrorStatus(content, operation.DefaultMaxOutputLength)
 	}
 	result.Content, result.Complete = content, true
 	value, err := json.Marshal(result)
 	if err != nil {
-		return tool.CallStatus{Error: fmt.Sprintf("encode Claude Code result: %v", err)}
+		return tool.CallStatus{Error: fmt.Sprintf("encode %s result: %v", t.cli, err)}
 	}
 	spec, err := operation.NewRecordedValueSpec(value, result.WrittenPaths)
 	if err != nil {
@@ -110,11 +125,11 @@ func (t *Translator) TranslateResult(callID string, status tool.CallStatus, oper
 		return text(status.Error), nil
 	}
 	if len(operations) != 1 {
-		return llm.ToolResult{}, fmt.Errorf("claude_code call %q has %d operations, want 1", callID, len(operations))
+		return llm.ToolResult{}, fmt.Errorf("%s call %q has %d operations, want 1", t.name, callID, len(operations))
 	}
 	result, err := decode(operations[0])
 	if err != nil {
-		return llm.ToolResult{}, fmt.Errorf("decode claude_code call %q result: %w", callID, err)
+		return llm.ToolResult{}, fmt.Errorf("decode %s call %q result: %w", t.name, callID, err)
 	}
 	content := result.Content
 	if result.Complete {

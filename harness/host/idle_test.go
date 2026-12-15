@@ -22,6 +22,10 @@ func TestIdleProgressIsIndependentAndLeavesModelAvailable(t *testing.T) {
 	rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemHostRecord, Data: sessionstore.HostRecord{
 		Version: 1, Kind: sessionstore.HostContext, Context: &sessionstore.ContextRecord{Kind: "provider_conversation", Conversation: &llm.ConversationRecord{Provider: "claude", InputKnown: true, InputTokens: 250_000}},
 	}})
+	binding := llm.ConversationBinding{Provider: "claude", ID: "private-id", Boundary: "rec:parent/97"}
+	rememberProgressItem(s, sessionstore.Item{Kind: sessionstore.ItemHostRecord, Data: sessionstore.HostRecord{
+		Version: 1, Kind: sessionstore.HostContext, Context: &sessionstore.ContextRecord{Kind: sessionstore.ContextConversationBinding, Provider: "claude", ConversationBinding: &binding},
+	}})
 	var late func(llm.Progress)
 	model := s.withProgress(idleModel{
 		Adapter: modelFunc(func(context.Context, llm.Request, llm.RequestOptions) (llm.Response, error) {
@@ -30,6 +34,9 @@ func TestIdleProgressIsIndependentAndLeavesModelAvailable(t *testing.T) {
 		idle: func(ctx context.Context, _ llm.Request, opt llm.RequestOptions) {
 			if opt.ConversationTokens["claude"] != 250_000 || opt.RecordConversation == nil {
 				t.Fatal("idle work lost restored measurement or recorder", opt.ConversationTokens)
+			}
+			if opt.ConversationBindings["claude"] != binding {
+				t.Fatal("idle work lost the restored conversation binding")
 			}
 			late = opt.Progress
 			opt.Progress(llm.Progress{Attempt: 1, Phase: "compacting"})

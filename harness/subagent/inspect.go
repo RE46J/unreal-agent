@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/record"
@@ -94,6 +95,11 @@ func readChildSnapshot(ctx context.Context, directory string, id session.ID, sta
 			result.Finish = nil
 			finishSequence = 0
 			result.End = nil
+		}
+		if input, ok := item.Data.(inbox.Input); ok && input.Kind == inbox.InputPeer {
+			if peer, e := input.DecodePeerMessage(); e == nil && peer.Kind == "message" && peer.Rework > 0 {
+				result.Finish, result.End, finishSequence = nil, nil, 0
+			}
 		}
 		if response, ok := item.Data.(sessionstore.ModelResponse); ok {
 			response.ObserveSubscriptionSuccess(&result.SubscriptionUsage, active, item.RecordedAt)

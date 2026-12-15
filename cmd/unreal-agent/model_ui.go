@@ -33,6 +33,7 @@ import (
 
 type modelRequest struct {
 	Action         string
+	Handle         operation.ID `json:",omitzero"`
 	ID             session.ID
 	Generation     string
 	Expected       uint64
@@ -48,15 +49,22 @@ type modelRequest struct {
 	ChildRuntime   *subagent.RuntimeRequest `json:",omitzero"`
 	HostBinding    *launcherHostBinding     `json:",omitzero"`
 	Progress       bool                     `json:",omitzero"`
+	// ModelVersions is the requested value for action model.versions:
+	// "" shows the current value; "latest"/"all" writes it.
+	ModelVersions string `json:",omitzero"`
 }
 type modelReply struct {
-	Children     []childState                         `json:",omitzero"`
-	Catalog      *modelcatalog.Catalog                `json:",omitzero"`
-	Providers    []modelcatalog.Provider              `json:",omitzero"`
-	Error        string                               `json:",omitzero"`
-	Hint         string                               `json:",omitzero"`
-	Receipt      *host.Receipt                        `json:",omitzero"`
-	Capabilities map[string]modelcatalog.Capabilities `json:",omitzero"`
+	Children  []childState            `json:",omitzero"`
+	Catalog   *modelcatalog.Catalog   `json:",omitzero"`
+	Providers []modelcatalog.Provider `json:",omitzero"`
+	Error     string                  `json:",omitzero"`
+	Hint      string                  `json:",omitzero"`
+	// ModelVersions and its file details answer action model.versions.
+	ModelVersions        string                               `json:",omitzero"`
+	ModelVersionsPath    string                               `json:",omitzero"`
+	ModelVersionsProblem string                               `json:",omitzero"`
+	Receipt              *host.Receipt                        `json:",omitzero"`
+	Capabilities         map[string]modelcatalog.Capabilities `json:",omitzero"`
 	// SubagentModel is subagent model's choice; Pending means it applies once the
 	// Host starts again, because this one has no sub-agents.
 	SubagentModel *sessionstore.RuntimeSelection           `json:",omitzero"`
@@ -71,11 +79,13 @@ type modelUI struct {
 	owner      *host.Host
 	// claudeAgent reads the Claude route's catalog (U21).
 	claudeAgent *claudeCatalog
-	codexRead   func(context.Context, bool) (modelcatalog.Catalog, error)
-	next        http.Handler
-	runtime     agentrunner.RuntimeConfig
-	templates   map[string]subagent.Template
-	policy      *permission.Policy
+	// copilotAgent reads the Copilot CLI route's catalog (U21, U32).
+	copilotAgent *copilotCatalog
+	codexRead    func(context.Context, bool) (modelcatalog.Catalog, error)
+	next         http.Handler
+	runtime      agentrunner.RuntimeConfig
+	templates    map[string]subagent.Template
+	policy       *permission.Policy
 
 	// openCodeGo reads the OpenCode Go model list when its key was stored.
 	openCodeGo    *openCodeGoCatalog
@@ -91,12 +101,12 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid local request", 400)
 		return
 	}
-	if h.childLayer != "" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "child.list" {
+	if h.childLayer != "" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "child.continue" && peek.Action != "child.list" {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		h.next.ServeHTTP(w, r)
 		return
 	}
-	if peek.Action != "launcher.check" && peek.Action != "runtime.health" && peek.Action != "model.catalog" && peek.Action != "model.select" && peek.Action != "model.providers" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "child.list" && peek.Action != "subagent.providers" && peek.Action != "subagent.select" {
+	if peek.Action != "launcher.check" && peek.Action != "runtime.health" && peek.Action != "model.catalog" && peek.Action != "model.select" && peek.Action != "model.providers" && peek.Action != "model.versions" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "child.continue" && peek.Action != "child.list" && peek.Action != "subagent.providers" && peek.Action != "subagent.select" {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		h.next.ServeHTTP(w, r)
 		return
@@ -109,6 +119,8 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if q.HostBinding == nil || h.binding == nil || *q.HostBinding != *h.binding {
 			out.Error = "host_configuration_mismatch"
 		}
+	} else if peek.Action == "model.versions" {
+		h.modelVersions(q, &out)
 	} else if peek.Action == "runtime.health" {
 		out.Capabilities = make(map[string]modelcatalog.Capabilities)
 		for id, c := range h.runtime.Capabilities {
@@ -132,12 +144,43 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if e != nil {
 			out.Error = "session_unavailable"
 		} else {
+			if peek.Action == "child.continue" {
+				receipt, err := subagent.ContinueChild(r.Context(), s, subagent.ControlRequest{ParentID: q.ID, ParentGeneration: q.Generation, OperationID: q.Handle, ChildID: subagent.ChildID(q.ID, q.Handle), Text: q.Task, InputID: q.InputID})
+				if err != nil {
+					out.Error, out.Hint = "child_continue_failed", err.Error()
+				} else {
+					out.Receipt = &receipt
+				}
+				h.writeReply(w, out)
+				return
+			}
 			if peek.Action == "child.list" {
-				s.VisitRemoteOperations(func(op operation.Operation) {
-					if child, ok := decodeChildState(s.ID, op); ok {
-						out.Children = append(out.Children, child)
+				latest := map[operation.ID]childState{}
+				if q.Handle != "" {
+					id, _ := s.ChildAttempt(q.Handle)
+					if op, ok := s.Operation(id); ok {
+						if child, ok := decodeChildState(s.ID, op); ok && child.Handle == q.Handle {
+							latest[q.Handle] = child
+						}
 					}
-				})
+				} else {
+					s.VisitRemoteOperations(func(op operation.Operation) {
+						if child, ok := decodeChildState(s.ID, op); ok && latest[child.Handle].Rework <= child.Rework {
+							latest[child.Handle] = child
+						}
+					})
+				}
+				for _, child := range latest {
+					if child.Rework != 0 {
+						start, _ := s.Operation(child.Handle)
+						base, ok := decodeChildState(s.ID, start)
+						if !ok {
+							continue
+						}
+						child.inherit(base)
+					}
+					out.Children = append(out.Children, child)
+				}
 				slices.SortFunc(out.Children, func(a, b childState) int { return strings.Compare(string(a.Handle), string(b.Handle)) })
 				h.writeReply(w, out)
 				return
@@ -179,6 +222,15 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				if id == "" && active != nil {
 					id = active.Provider
 				}
+			}
+			// A route that is being looked for beside the Host is about to
+			// become usable: a selection naming it waits for that search's end
+			// (or for this request's cancellation) instead of being refused on
+			// a state that is only half read (U21).
+			if err := h.runtime.AwaitDiscovery(r.Context(), id); err != nil {
+				out.Error = "provider_unavailable"
+				h.writeReply(w, out)
+				return
 			}
 			if buildfeatures.Disabled(id) {
 				out.Error, out.Hint = buildfeatures.OpenCodeGoDisabledCode, buildfeatures.OpenCodeGoDisabledMessage
@@ -264,16 +316,42 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.writeReply(w, out)
 }
 
+// modelVersions answers /model versions: empty shows the current value,
+// "latest"/"all" writes it (an unreadable file is never overwritten).
+func (h modelUI) modelVersions(q modelRequest, out *modelReply) {
+	filter := h.runtime.ModelVersionsFilter()
+	state, err := func() (agentrunner.ModelVersionsState, error) {
+		if q.ModelVersions == "" {
+			return filter.State(), nil
+		}
+		return filter.Set(q.ModelVersions)
+	}()
+	out.ModelVersions, out.ModelVersionsPath, out.ModelVersionsProblem = state.Models, state.Path, state.Problem
+	if err != nil {
+		out.Error, out.Hint = "model_versions_unwritable", err.Error()
+	}
+}
+
+// childModelVersionFilter builds the filter a child process reads the same
+// file with; an empty path keeps the shared latest-mode filter.
+func childModelVersionFilter(path string) *agentrunner.ModelVersionFilter {
+	if path == "" {
+		return nil
+	}
+	return agentrunner.NewModelVersionFilter(absolutePath(path))
+}
+
 func (h modelUI) startChild(ctx context.Context, s *host.Session, q modelRequest, out *modelReply) {
 	templates := h.templates
-	layer := subagent.ResolveLayer(q.Template, h.childLayer)
-	if h.childLayer == "" && h.subagentModel.defaultFile != "" && len(templates) == 0 && slices.Contains(subagentRoleGroups, layer) {
+	// A start takes the settings of its own template's role, whoever starts it.
+	role := subagent.RoleGroup(q.Template)
+	if h.childLayer == "" && h.subagentModel.defaultFile != "" && len(templates) == 0 && slices.Contains(subagentRoleGroups, role) {
 		chosen, err := h.subagentModel.read(ctx, s.ID)
 		if err != nil {
 			out.Error = "subagent_model_unreadable"
 			return
 		}
-		id := chosen.choice(layer).Provider
+		id := chosen.choice(role).Provider
 		if id == "" {
 			id = builtinGPTProvider(s)
 		}
@@ -438,6 +516,12 @@ func (h modelUI) setSubagentChoice(ctx context.Context, q modelRequest, role str
 func (h modelUI) validateSubagentChoice(ctx context.Context, selection subagentModelChoice, out *modelReply) (modelcatalog.Model, bool) {
 	if buildfeatures.Disabled(selection.Provider) {
 		out.Error, out.Hint = buildfeatures.OpenCodeGoDisabledCode, buildfeatures.OpenCodeGoChildDisabledMessage
+		return modelcatalog.Model{}, false
+	}
+	// A role setting for a route the Host is still looking for waits for that
+	// search's end, so saving it binds the model list the search reads (U21).
+	if err := h.runtime.AwaitDiscovery(ctx, selection.Provider); err != nil {
+		out.Error, out.Hint = "provider_unavailable", fmt.Sprintf("%s is still being looked for; %s", selection.Provider, modelcatalog.AuthRequired.ProviderHint(selection.Provider))
 		return modelcatalog.Model{}, false
 	}
 	if _, err := h.runtime.ProviderRuntime(selection.Provider); err != nil || h.runtime.CheckProvider(ctx, selection.Provider) != nil {

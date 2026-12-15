@@ -122,6 +122,9 @@ func backgroundArguments(o launchOptions) []string {
 	if o.subagentModel != "" {
 		args = append(args, "--subagent-model-file", o.subagentModel)
 	}
+	if o.modelVersions != "" {
+		args = append(args, "--model-versions-file", o.modelVersions)
+	}
 	return args
 }
 

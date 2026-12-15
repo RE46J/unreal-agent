@@ -36,10 +36,8 @@ type RequestOptions struct {
 	// runs its Registry/Permission/Operation path and returns terminal receipts.
 	// The adapter never executes work or treats progress as a receipt.
 	Tools func(context.Context, Response) ([]ToolOutcome, error)
-	// BeginTools pins a live host-rendezvous request before its first tool call.
-	// Queued inputs reach the private continuation through Steering at a batch
-	// boundary. waitingForChildren lets user input interrupt a child wait.
-	// The adapter updates that flag at the beginning and end of such a wait.
+	// BeginTools checks that a tool rendezvous still belongs to the active
+	// request. Child waits, like other tools, read queued inputs at a boundary.
 	BeginTools func(ctx context.Context, waitingForChildren bool) error
 	// Steering supplies queued user and peer inputs in inbox order at a
 	// provider's tool-batch boundary. The response confirms their delivery.
@@ -80,6 +78,34 @@ type Adapter interface {
 // joins Idle before starting peer work; user input cancels and joins it.
 type IdleAdapter interface {
 	Idle(context.Context, Request, RequestOptions)
+}
+
+// Replier is an optional capability: fork the working conversation and answer
+// one prompt once, while Respond continues elsewhere. Only adapters whose
+// transport can fork a conversation implement it; the coordinator treats an
+// error (errors.ErrUnsupported when there is no fork) as "reply path unused".
+type Replier interface {
+	Reply(context.Context, ReplyRequest) (ReplyResult, error)
+}
+
+// ReplyRequest is the single forked answer call. Request and Options are the
+// working path's last real call (same conversation, model, effort and options);
+// Prompt is the one user message that asks for this single reply.
+type ReplyRequest struct {
+	Request Request
+	Options RequestOptions
+	Prompt  string
+}
+
+// ReplyResult carries the forked call's answer and its measured timing/usage.
+// FirstTextMS is callable-to-first-text milliseconds; TotalMS is the whole
+// call. Usage is whatever of input/output/cache read/cache write the provider
+// reported.
+type ReplyResult struct {
+	Text        string
+	FirstTextMS int64
+	TotalMS     int64
+	Usage       Usage
 }
 
 // RequiresToolBatch is an opt-in transport requirement, not execution authority.

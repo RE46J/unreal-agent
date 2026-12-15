@@ -2,6 +2,7 @@ package contextengine
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 )
@@ -11,15 +12,51 @@ func (c Config) ForProvider(provider string) Config {
 	return c.ForRole(provider, "")
 }
 
-// ForRole resolves the common, provider and child role policy in that order.
+// ForRole resolves the common, common-role, provider and provider-role policy
+// in that order. The common role layer gives every provider the same default
+// for a child role; a provider setting or a provider role setting still wins.
 func (c Config) ForRole(provider, role string) Config {
-	r := c.Routes[provider]
-	c.Routes = nil
-	c.applyOverrides(r)
-	if overrides, ok := r.Roles[role]; role != "" && ok {
-		c.applyOverrides(overrides)
+	common, route := RouteConfig{}, c.Routes[provider]
+	if role != "" {
+		common = childRoleDefaults(role).merged(c.Roles[role])
+	}
+	c.Roles, c.Routes = nil, nil
+	c.applyOverrides(common)
+	c.applyOverrides(route)
+	if role != "" {
+		c.applyOverrides(route.Roles[role])
 	}
 	return c
+}
+
+// childRoleDefaults is the provider-neutral policy of a child role. A
+// configured Context.Roles entry overrides it field by field.
+func childRoleDefaults(role string) RouteConfig {
+	if slices.Contains(childRoles, role) {
+		return childRoleConfig()
+	}
+	return RouteConfig{}
+}
+
+// merged returns r with every field set in other replacing its own.
+func (r RouteConfig) merged(other RouteConfig) RouteConfig {
+	replaced(&r.FallbackWindow, other.FallbackWindow)
+	replaced(&r.InputBudget, other.InputBudget)
+	replaced(&r.ResponseReserve, other.ResponseReserve)
+	replaced(&r.ProtocolReserve, other.ProtocolReserve)
+	replaced(&r.WindowThresholdTokens, other.WindowThresholdTokens)
+	replaced(&r.PostRebuildRatio, other.PostRebuildRatio)
+	replaced(&r.L2TargetTokens, other.L2TargetTokens)
+	replaced(&r.RecentEventCount, other.RecentEventCount)
+	replaced(&r.ToolOutputExcerptChars, other.ToolOutputExcerptChars)
+	replaced(&r.CacheRewarmMinutes, other.CacheRewarmMinutes)
+	return r
+}
+
+func replaced[T int | int64 | float64](value **T, replacement *T) {
+	if replacement != nil {
+		*value = replacement
+	}
 }
 
 func (c *Config) applyOverrides(r RouteConfig) {
@@ -73,14 +110,18 @@ func (c Config) Policies() sessionstore.ContextPolicies {
 }
 
 func (c Config) PoliciesForRole(role string) sessionstore.ContextPolicies {
-	policies := sessionstore.ContextPolicies{Role: role, Default: c.windowPolicy()}
+	policies := sessionstore.ContextPolicies{Role: role, Default: c.windowPolicyFor("", role)}
 	if len(c.Routes) > 0 {
 		policies.Routes = make(map[string]sessionstore.WindowPolicy, len(c.Routes))
 		for provider := range c.Routes {
-			policies.Routes[provider] = c.ForRole(provider, role).windowPolicy()
+			policies.Routes[provider] = c.windowPolicyFor(provider, role)
 		}
 	}
 	return policies
+}
+
+func (c Config) windowPolicyFor(provider, role string) sessionstore.WindowPolicy {
+	return c.ForRole(provider, role).windowPolicy()
 }
 
 func (c Config) windowPolicy() sessionstore.WindowPolicy {

@@ -39,6 +39,12 @@ type launchOptions struct {
 	// subagentModel is <sharedState or state>/subagent-model.json, the initial
 	// default for Session role selections.
 	subagentModel string
+	// displayFile is <sharedState or state>/display.json, holding the short
+	// model display names the work cards show.
+	displayFile string
+	// modelVersions is <sharedState or state>/model-versions.json, the
+	// latest/all switch for older model versions (Job 4, DESIGN section 2).
+	modelVersions string
 	// sharedState overrides where defaultCredentials and subagentModel live so
 	// every folder reads one login and the same initial role defaults.
 	sharedState string
@@ -47,7 +53,7 @@ type launchOptions struct {
 // Dependency hooks are local composition, not Host or gateway state.
 type launcher struct {
 	start  func(launchOptions) (*backgroundHost, error)
-	attach func(context.Context, *gateway.Client, session.ID) error
+	attach func(context.Context, *gateway.Client, session.ID, string) error
 	choose initialProviderChooser
 }
 
@@ -131,7 +137,7 @@ func (l launcher) run(ctx context.Context, args []string, output io.Writer) (err
 	if err != nil {
 		return err
 	}
-	return l.attach(ctx, client, view.Session.Session.ID)
+	return l.attach(ctx, client, view.Session.Session.ID, o.displayFile)
 }
 
 func (l launcher) prepareNormalConfig(ctx context.Context, client *gateway.Client, o launchOptions) error {
@@ -313,9 +319,13 @@ func parseLaunchOptions(args []string, output io.Writer, getenv func(string) str
 	}
 	o.defaultCredentials = filepath.Join(o.state, "credentials")
 	o.subagentModel = filepath.Join(o.state, "subagent-model.json")
+	o.displayFile = filepath.Join(o.state, "display.json")
+	o.modelVersions = filepath.Join(o.state, "model-versions.json")
 	if o.sharedState != "" {
 		o.defaultCredentials = filepath.Join(o.sharedState, "credentials")
 		o.subagentModel = filepath.Join(o.sharedState, "subagent-model.json")
+		o.displayFile = filepath.Join(o.sharedState, "display.json")
+		o.modelVersions = filepath.Join(o.sharedState, "model-versions.json")
 	}
 	return o, nil
 }

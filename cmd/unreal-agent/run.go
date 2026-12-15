@@ -19,6 +19,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/opencodego"
 	"github.com/unreallabsai/unreal-agent/harness/lsp"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
@@ -46,6 +47,9 @@ type serveConfiguration struct {
 	Providers        map[string]agentrunner.ProviderRuntime `json:",omitzero"`
 	SubagentDefaults *subagentDefaults                      `json:",omitzero"`
 	DisableSubagents bool                                   `json:",omitzero"`
+	// ReplyPath enables the forked reply path (答える道); off (default) keeps
+	// the current behaviour exactly.
+	ReplyPath bool `json:",omitzero"`
 }
 
 func run(ctx context.Context, args []string, output io.Writer) error {
@@ -56,6 +60,8 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 	flags.SetOutput(output)
 	socket := flags.String("socket", "", "absolute private Unix socket path")
 	switch args[0] {
+	case "archive":
+		return runArchive(ctx, args[1:], output)
 	case "providers":
 		return runProviderPreflight(ctx, args[1:], output)
 	case "folders":
@@ -71,6 +77,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		sessionID := flags.String("session", "", "exec: new Session ID")
 		mode := flags.String("permission-mode", "full_access", "exec: permission mode selected by the operator")
 		subagentModelFile := flags.String("subagent-model-file", "", "shared initial default for Session role selections (internal launcher option)")
+		modelVersionsFile := flags.String("model-versions-file", "", "latest/all switch for older model versions, model-versions.json (internal launcher option)")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -120,7 +127,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 				config.Subagents, builtinSubagents = defaults, config.SubagentDefaults == nil
 			}
 		}
-		policy, err := permission.New(agentrunner.WithClaudeCodeRecord(config.Permissions))
+		policy, err := permission.New(agentrunner.WithCLIRecords(config.Permissions))
 		if err != nil {
 			return err
 		}
@@ -132,7 +139,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 				return err
 			}
 			if config.PermissionModes.Enabled {
-				modeMaximum, err = permission.New(agentrunner.WithClaudeCodeRecord(*config.PermissionModes.Maximum))
+				modeMaximum, err = permission.New(agentrunner.WithCLIRecords(*config.PermissionModes.Maximum))
 				if err != nil {
 					return err
 				}
@@ -183,6 +190,11 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			claudeAgent = &claudeCatalog{binary: binary}
 			health[claudeagent.ProviderID] = claudeAgent.check
 		}
+		var copilotAgent *copilotCatalog
+		if binary, e := copilotBinary(config, os.Getenv); e == nil && (config.Runtime.Provider.Provider == copilotagent.ProviderID || config.Providers[copilotagent.ProviderID].Provider.Provider != "") {
+			copilotAgent = &copilotCatalog{binary: binary}
+			health[copilotagent.ProviderID] = copilotAgent.check
+		}
 		languageTools, err := agentrunner.NewLanguageTools(permission.WithPolicy(ctx, policy), config.Runtime.Workspace, config.LanguageServers)
 		if err != nil {
 			return err
@@ -194,6 +206,9 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if claudeAgent != nil {
 			catalogs[claudeagent.ProviderID] = func(readCtx context.Context) (modelcatalog.Catalog, error) { return claudeAgent.read(readCtx, false) }
 		}
+		if copilotAgent != nil {
+			catalogs[copilotagent.ProviderID] = func(readCtx context.Context) (modelcatalog.Catalog, error) { return copilotAgent.read(readCtx, false) }
+		}
 		var openCodeGoModels *openCodeGoCatalog
 		if openCodeGo {
 			openCodeGoModels = &openCodeGoCatalog{url: openCodeGoModelsURL(config)}
@@ -203,7 +218,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		apiReads := map[string]func(context.Context, bool) (modelcatalog.Catalog, error){}
 		apiRuntimes := cloneBackends(config.Providers)
-		apiRuntimes[config.Runtime.Provider.Provider] = agentrunner.ProviderRuntime{Provider: config.Runtime.Provider, ReasoningEffort: config.Runtime.ReasoningEffort, Claude: config.Runtime.Claude}
+		apiRuntimes[config.Runtime.Provider.Provider] = agentrunner.ProviderRuntime{Provider: config.Runtime.Provider, ReasoningEffort: config.Runtime.ReasoningEffort, Claude: config.Runtime.Claude, Copilot: config.Runtime.Copilot}
 		for id, p := range apiRuntimes {
 			if b := apiBackend(p, config.apiKeySources()[id]); b.Catalog != nil {
 				apiReads[id], health[id] = b.Catalog, b.Check
@@ -216,7 +231,8 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			childDefaultCredentials = *defaultCredentials
 			discovered = &agentrunner.DiscoveredBackends{}
 		}
-		runtimeConfig, templates, err := withParentSubagents(agentrunner.RuntimeConfig{CredentialSources: config.apiKeySources(), BuiltinSubagents: builtinSubagents, Context: config.Context, ContextFile: contextFile, MaxActiveChildren: config.MaxActiveChildren, Identity: config.Runtime, SessionDirectory: *directory, Providers: registry, Credentials: resolver, LanguageTools: languageTools, DebugAdapters: config.DebugAdapters, Backends: config.Providers, Health: health, Catalogs: catalogs, Discovered: discovered}, config.Subagents, capabilityPolicy, *credentials, childDefaultCredentials, codexPath, subagentModelPath)
+		modelVersionsPath := absolutePath(*modelVersionsFile)
+		runtimeConfig, templates, err := withParentSubagents(agentrunner.RuntimeConfig{ModelVersions: agentrunner.NewModelVersionFilter(modelVersionsPath), CredentialSources: config.apiKeySources(), BuiltinSubagents: builtinSubagents, ReplyPath: config.ReplyPath, Context: config.Context, ContextFile: contextFile, MaxActiveChildren: config.MaxActiveChildren, Identity: config.Runtime, SessionDirectory: *directory, Providers: registry, Credentials: resolver, LanguageTools: languageTools, DebugAdapters: config.DebugAdapters, Backends: config.Providers, Health: health, Catalogs: catalogs, Discovered: discovered}, config.Subagents, capabilityPolicy, *credentials, childDefaultCredentials, codexPath, subagentModelPath, modelVersionsPath)
 		if err != nil {
 			return err
 		}
@@ -314,15 +330,25 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if err != nil {
 			return err
 		}
-		gatewayConfig := withViewer(gateway.Config{Host: owner, Policy: policy, Configuration: identity, Auth: auth, Workspace: workspace}, *directory)
+		gatewayConfig := withViewer(gateway.Config{Host: owner, Policy: policy, Configuration: identity, Auth: auth, Workspace: workspace, ReplyPath: config.ReplyPath}, *directory)
 		binding := launcherHostBinding{Configuration: absolutePath(*path), Sessions: absolutePath(*directory), Credentials: absolutePath(*credentials), CodexFile: absolutePath(*codexFile), Normal: *normal, OpenCodeGoDisabled: !buildfeatures.OpenCodeGoEnabled}
-		models := modelUI{apiReads: apiReads, rediscover: rediscover, supported: config.providerStatuses, binding: &binding, owner: owner, runtime: runtimeConfig, templates: templates, policy: policy, codexRead: codexRead, claudeAgent: claudeAgent, openCodeGo: openCodeGoModels, subagentModel: roleModels, next: gatewayConfig.Extension}
+		models := modelUI{apiReads: apiReads, rediscover: rediscover, supported: config.providerStatuses, binding: &binding, owner: owner, runtime: runtimeConfig, templates: templates, policy: policy, codexRead: codexRead, claudeAgent: claudeAgent, copilotAgent: copilotAgent, openCodeGo: openCodeGoModels, subagentModel: roleModels, next: gatewayConfig.Extension}
 		gatewayConfig.Extension = models
 		if args[0] == "exec" {
 			return executeHeadless(ctx, *socket, gatewayConfig, session.ID(*sessionID), *promptFile, permission.Mode(*mode))
 		}
 		serving, stopServing := context.WithCancel(ctx)
-		defer stopServing()
+		// A normal Host looks for the Copilot CLI beside its serving loop, so
+		// starting never waits for that CLI's login and model list (U15, U21).
+		// Stopping the Host cancels the search and then joins it, leaving
+		// neither a goroutine nor a CLI behind.
+		waitCopilot := func() {}
+		if normalMode {
+			if wait := discoverCopilotInBackground(serving, config, runtimeConfig.Discovered, os.Getenv, output); wait != nil {
+				waitCopilot = wait
+			}
+		}
+		defer func() { stopServing(); waitCopilot() }()
 		gatewayConfig.Restart = func() {
 			// Keep the socket ownership lock until the Session writers are
 			// released. The replacement can then resume them immediately.
@@ -361,7 +387,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if err != nil {
 			return err
 		}
-		return attachViewer(ctx, client, view.Session.Session.ID)
+		return attachViewer(ctx, client, view.Session.Session.ID, "")
 	case "child":
 		return runChild(ctx, args[1:], output)
 	default:

@@ -21,4 +21,4 @@ const Guidance = `How to delegate:
 - Keep your own context small: accept a child's work from its report and the diff it names instead of rereading whole files, and read only the parts of large documents you need.`
 
 // Batching applies to every role: independent calls go in one response.
-const Batching = `When your next tool calls do not depend on each other's results, issue them in one response: several reads or searches, a state record together with the next start or message, messages to different children. Finish still goes alone.`
+const Batching = `When your next tool calls do not depend on each other's results, issue them in one response: several reads or searches, a state record together with the next start or message, messages to different children. Read, search and change files in the workspace with the read, grep, glob, edit and write tools rather than Bash; use Bash for git, builds, tests and scripts. Finish still goes alone.`

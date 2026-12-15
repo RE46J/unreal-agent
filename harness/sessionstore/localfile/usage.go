@@ -8,9 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
@@ -28,7 +26,12 @@ type UsageCursor struct {
 	checked    os.FileInfo // includes an inspected, incomplete tail
 	checkedErr error
 	afterFork  int64
+	inArchive  bool // the last read or check resolved the archived record
 }
+
+// Archived reports whether the last read or check of c found the record in
+// the archive, not at its live path.
+func (c UsageCursor) Archived() bool { return c.inArchive }
 
 // UsageRecord is the metadata needed for a ledger. Response output, tool
 // results and L2 state are deliberately excluded.
@@ -50,11 +53,12 @@ func (s *Store) ReadUsage(ctx context.Context, id session.ID, cursor UsageCursor
 		return cursor, 0, err
 	}
 	if cursor.checked != nil {
-		info, err := s.statUsage(id)
+		info, archived, err := s.statResolved(id)
 		if err != nil {
 			return cursor, 0, err
 		}
 		if sameUsageFile(cursor.checked, info) {
+			cursor.inArchive = archived
 			return cursor, 0, cursor.checkedErr
 		}
 	}
@@ -67,7 +71,9 @@ func (s *Store) ReadUsage(ctx context.Context, id session.ID, cursor UsageCursor
 	if err != nil {
 		return cursor, 0, err
 	}
+	archived := f.Name() != s.sessionPath(id)
 	if cursor.checked != nil && sameUsageFile(cursor.checked, info) {
+		cursor.inArchive = archived
 		return cursor, 0, cursor.checkedErr
 	}
 	// Growth can include a previous torn tail; keep the committed prefix as
@@ -91,7 +97,7 @@ func (s *Store) ReadUsage(ctx context.Context, id session.ID, cursor UsageCursor
 			visit(row)
 		})
 	}, &bytesRead)
-	result := UsageCursor{appendCursor: next, afterFork: afterFork}
+	result := UsageCursor{appendCursor: next, afterFork: afterFork, inArchive: archived}
 	var malformed committedContentError
 	if err == nil || errors.As(err, &malformed) {
 		result.checked, result.checkedErr = info, err
@@ -104,20 +110,11 @@ func sameUsageFile(old, current os.FileInfo) bool {
 }
 
 // Stat the record without opening it. Like OpenRecord, follow a live record
-// that moved to the archive while we were resolving its path.
-func (s *Store) statUsage(id session.ID) (os.FileInfo, error) {
-	if err := validateSessionID(id); err != nil {
-		return nil, err
-	}
-	info, err := os.Stat(s.sessionPath(id))
-	if !errors.Is(err, fs.ErrNotExist) {
-		return info, err
-	}
-	e, err := s.ArchiveIndex(id)
-	if err != nil {
-		return nil, err
-	}
-	return os.Stat(filepath.Join(s.archiveChildDirectory(e), sessionFilename(id)))
+// that moved to the archive while we were resolving its path. archived
+// reports that the archive resolved it.
+func (s *Store) statResolved(id session.ID) (info os.FileInfo, archived bool, err error) {
+	path, info, err := s.statRecordPath(id)
+	return info, path != "" && path != s.sessionPath(id), err
 }
 
 // ReplayUsage reads only the already projected, committed prefix. A later

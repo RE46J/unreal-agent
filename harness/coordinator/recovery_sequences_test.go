@@ -26,38 +26,20 @@ func TestCoordinatorResumesMixedDeliveryAfterSteering(t *testing.T) {
 				restoreTestRun(t, run, store)
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
-				run.current.dependencies.LLM = &fakeAdapter{respond: func(requestContext context.Context, request llm.Request) (llm.Response, error) {
-					call := stopTestCall{ctx: requestContext, request: request, response: make(chan llm.Response)}
-					run.calls = append(run.calls, call)
-					if len(run.calls) == 1 {
-						select {
-						case response := <-call.response:
-							return response, nil
-						case <-ctx.Done():
-							return llm.Response{}, ctx.Err()
-						}
-					}
-					select {
-					case response := <-call.response:
-						return response, nil
-					case <-requestContext.Done():
-						return llm.Response{}, requestContext.Err()
-					}
-				}}
 				go func() { run.done <- run.run(ctx) }()
 				synctest.Wait()
 				run.input(t, externalEvent(t, 0, "first", "first input"))
 				run.update(t, 0, operation.StatusCompleted)
 				run.input(t, externalEvent(t, 1, "steer", "steering input"))
+				if len(run.calls) != 1 || run.calls[0].ctx.Err() != nil {
+					t.Fatal("steering replaced the first request")
+				}
+				run.respond(t, 0, textResponse("First response."))
+				if len(run.calls) != 2 || run.current.state.deliveredInputs != 1 {
+					t.Fatal("first response consumed pending inputs or lost the next request")
+				}
 				run.update(t, 1, operation.StatusCompleted)
-				if len(run.calls) != 2 || run.calls[0].ctx.Err() == nil {
-					t.Fatal("steering did not replace the first request")
-				}
-				run.respond(t, 0, textResponse("Stale response."))
-				if run.current.state.deliveredInputs != 0 {
-					t.Fatal("stale response consumed pending inputs")
-				}
-				pending := 4
+				pending := 3
 				if stage == "followup-request" {
 					run.respond(t, 1, textResponse("Current response."))
 					pending = 1
@@ -88,7 +70,7 @@ func TestCoordinatorResumesMixedDeliveryAfterSteering(t *testing.T) {
 						messages[item.Data.(llm.Message).Text]++
 					}
 				}
-				if messages["first input"] != 1 || messages["steering input"] != 1 || messages["Stale response."] != 0 {
+				if messages["first input"] != 1 || messages["steering input"] != 1 || messages["First response."] != 1 {
 					t.Fatalf("replayed messages = %v", messages)
 				}
 				resumed.input(t, stopInput(t, "stop", inbox.StopWhenIdle))

@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"unicode/utf8"
 	"uuid"
 
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/clihost"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/tool"
 )
@@ -32,7 +31,12 @@ type approver struct {
 	mu         sync.Mutex
 	cli        string
 	contextCLI string
+	dir        string // the workspace Claude Code runs in
 }
+
+// workspaceReadAnswer names Claude Code's own read, search and list tools to a
+// model whose one-stage read of the workspace the file tools answer.
+const workspaceReadAnswer = "Use Read, Grep or Glob instead, and put several independent Read calls in one response."
 
 func (a *approver) hostCommand(command string) bool {
 	return subagentCommand(command, a.cli) || literalSessionCommand(command, a.contextCLI, "state", "record")
@@ -56,7 +60,7 @@ func (a *approver) decide(ctx context.Context, toolName string, input jsontext.V
 		return true, ""
 	}
 	name, scope := approvalSubject(toolName, input)
-	readOnly := toolName == "Bash" && permission.ReadOnlyCommand(inputFields(input).Command) || toolName == "Read" && dropped(inputFields(input).FilePath)
+	readOnly := toolName == "Bash" && permission.ReadOnlyCommand(inputFields(input).Command) || toolName == "Read" && clihost.Dropped(inputFields(input).FilePath)
 	id := "claude:" + toolUseID
 	if toolUseID == "" {
 		id = "claude:" + uuid.New().String()
@@ -86,6 +90,9 @@ func (a *approver) gate(ctx context.Context, in hookInput) map[string]any {
 	}
 	if in.ToolName == "Bash" {
 		original := inputFields(in.ToolInput).Command
+		if permission.WorkspaceReadCommand(original, a.dir, in.Cwd) {
+			return refuse(permission.WorkspaceReadMessage(workspaceReadAnswer))
+		}
 		command, ok := currentSubagentCommand(original, a.cli)
 		if !ok {
 			command, ok = currentSessionCommand(original, a.contextCLI, "state", "record")
@@ -168,28 +175,7 @@ func approvalSubject(toolName string, input jsontext.Value) (string, string) {
 	return name, clip(scope, 512)
 }
 
-func denialMessage(state string) string {
-	switch state {
-	case "read_only":
-		return "Unreal Agent is in Read Only mode, so this tool call was denied."
-	case "timeout":
-		return "No one approved this tool call in Unreal Agent in time, so it was denied."
-	case "canceled", "revoked":
-		return "Unreal Agent canceled the approval for this tool call."
-	}
-	return "Unreal Agent denied this tool call."
-}
-
-// dropped reports a file the user sent from Windows into ~/drop: reading it
-// is reading what the user handed over, in every mode.
-func dropped(path string) bool {
-	home, err := os.UserHomeDir()
-	if err != nil || path == "" || !filepath.IsAbs(path) {
-		return false
-	}
-	rel, err := filepath.Rel(filepath.Join(home, "drop"), filepath.Clean(path))
-	return err == nil && rel != "." && !strings.HasPrefix(rel, "..")
-}
+func denialMessage(state string) string { return clihost.DenialMessage(state) }
 
 func first(values ...string) string {
 	for _, v := range values {

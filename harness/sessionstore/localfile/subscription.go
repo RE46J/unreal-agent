@@ -24,11 +24,16 @@ type SubscriptionCursor struct {
 	log       appendCursor
 	checked   os.FileInfo
 	readErr   error
+	inArchive bool // the last read or check resolved the archived record
 	sequence  sessionstore.Sequence
 	inherited sessionstore.Sequence
 	remote    map[operation.ID]subscriptionOperation
 	receipts  map[toolCallStatusKey]struct{}
 }
+
+// Archived reports whether the last read or check of c found the record in
+// the archive, not at its live path.
+func (c *SubscriptionCursor) Archived() bool { return c.inArchive }
 
 type subscriptionOperation struct {
 	version operation.Version
@@ -42,14 +47,22 @@ func (c *SubscriptionCursor) OperationOrder(a, b operation.ID) int {
 
 // ReadSubscription reads only the newly appended records of one descendant.
 // Unchanged files (including an unchanged torn tail or malformed record) need
-// only a metadata check. On replacement, reset discards the old projection.
-// Observe receives only fields used by the allowance and edge projections.
-// The cursor must not be used for another session ID.
+// only a metadata check, without opening the file. On replacement, reset
+// discards the old projection. Observe receives only fields used by the
+// allowance and edge projections. The cursor must not be used for another
+// session ID.
 func (s *Store) ReadSubscription(ctx context.Context, id session.ID, c *SubscriptionCursor, reset func(),
 	observe func(sessionstore.Item), apply func(operation.Operation),
 ) (bytesRead int64, changed bool, err error) {
 	if err := context.Cause(ctx); err != nil {
 		return 0, false, err
+	}
+	if old := c.checked; old != nil {
+		// Otherwise the open below decides, as before.
+		if info, archived, err := s.statResolved(id); err == nil && sameRecordFile(old, info) {
+			c.inArchive = archived
+			return 0, false, c.readErr
+		}
 	}
 	f, err := s.OpenRecord(id)
 	if err != nil {
@@ -60,7 +73,9 @@ func (s *Store) ReadSubscription(ctx context.Context, id session.ID, c *Subscrip
 	if err != nil {
 		return 0, true, err
 	}
-	if old := c.checked; old != nil && os.SameFile(old, info) && old.Size() == info.Size() && old.ModTime().Equal(info.ModTime()) {
+	archived := f.Name() != s.sessionPath(id)
+	if old := c.checked; old != nil && sameRecordFile(old, info) {
+		c.inArchive = archived
 		return 0, false, c.readErr
 	}
 	c.log, err = readCommittedFile(ctx, id, f, info, c.log, func() {
@@ -81,6 +96,7 @@ func (s *Store) ReadSubscription(ctx context.Context, id session.ID, c *Subscrip
 	if context.Cause(ctx) == nil {
 		c.checked, c.readErr = info, err
 	}
+	c.inArchive = archived // after any reset of the cursor
 	return bytesRead, true, err
 }
 

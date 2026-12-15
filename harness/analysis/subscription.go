@@ -67,6 +67,8 @@ func SubscriptionProviderName(provider string) string {
 		return "Claude"
 	case "opencode-go":
 		return "OpenCode Go"
+	case "github-copilot":
+		return "Copilot"
 	default:
 		return provider
 	}

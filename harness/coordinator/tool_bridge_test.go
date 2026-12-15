@@ -44,7 +44,6 @@ func TestSteeringContinuationWatermarkSurvivesReplayWithPeer(t *testing.T) {
 	commit(sessionstore.ItemInput, externalEvent(t, 0, "task", "work"))
 	commit(sessionstore.ItemTurn, session.Turn{ID: "origin", Type: session.TurnRegular})
 	c.cancelModel = func() {}
-	c.bridgeActive = true
 	c.modelOrigin = "origin"
 	c.modelInputs = 1
 	c.turnExternals = 1

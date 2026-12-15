@@ -26,6 +26,7 @@ import (
 
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/clihost"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/tool/observed"
 )
@@ -57,48 +58,18 @@ type Config struct {
 }
 
 // SubagentCLI lets Claude drive the Session's children through Bash with the
-// Host's own "subagent" command (U21). Zero means the Session has none.
-type SubagentCLI struct {
-	// SettingsCommand remains available when no Unreal child provider is available.
-	SettingsCommand string `json:"-"`
-	// ContextCommand connects the main Session to its state and record CLI.
-	ContextCommand string `json:"-"`
-	// ChildCommand lets a child send messages to its parent through Bash.
-	ChildCommand string   `json:"-"`
-	Binary       string   // stable kit launcher, or the executable for a source build
-	Socket       string   // the Host's gateway socket
-	Templates    []string // the child templates, for the prompt
-	LeadModel    string
-	LeadEffort   string
-	// Models names what the templates run now; it is read for each turn, so a
-	// model chosen with subagent model shows from the next turn. Nil is GPT.
-	Models func() SubagentModels
-	// Available checks the Host's existing provider health/catalog at each turn.
-	// Nil retains the explicitly configured CLI behavior.
-	Available func(context.Context) bool `json:"-"`
-	// Roles resolves explicitly selected role groups once per turn. An empty
-	// result preserves the legacy all-roles delegation behavior.
-	Roles       func(context.Context) []SubagentRole `json:"-"`
-	RoleChoices []SubagentRole                       `json:"-"`
-}
-
-type SubagentRole struct {
-	Role, Provider, Model, Effort string
-	Templates                     []string
-	Available                     bool
-}
-
-// SubagentModels names the children's models for the prompt.
-type SubagentModels struct {
-	Family    string // who does the work: "GPT"
-	Lead      string // the lead's and the workers' model: "gpt-6.2-sol"
-	Collector string // the collector's model when it is another one: "gpt-6-luna"
-}
+// Host's own "subagent" command (U21). Zero means the Session has none. The
+// Copilot CLI route shares it.
+type (
+	SubagentCLI    = clihost.SubagentCLI
+	SubagentRole   = clihost.SubagentRole
+	SubagentModels = clihost.SubagentModels
+)
 
 // The environment that tells the subagent command its Host and Session.
 const (
-	SubagentSocketEnv  = "UNREAL_AGENT_SOCKET"
-	SubagentSessionEnv = "UNREAL_AGENT_SESSION"
+	SubagentSocketEnv  = clihost.SocketEnv
+	SubagentSessionEnv = clihost.SessionEnv
 )
 
 type Client struct {
@@ -138,7 +109,7 @@ func NewClient(config Config) (*Client, error) {
 	if !filepath.IsAbs(config.Subagents.Binary) || !filepath.IsAbs(config.Subagents.Socket) {
 		config.Subagents.Binary, config.Subagents.Templates = "", nil
 	}
-	return &Client{config: config, approver: approver{cli: subagentCommandPath(config.Subagents), contextCLI: config.Subagents.ContextCommand}, activityInterval: streamActivityInterval, updateWaitLimit: cliUpdateWaitLimit}, nil
+	return &Client{config: config, approver: approver{cli: subagentCommandPath(config.Subagents), contextCLI: config.Subagents.ContextCommand, dir: config.Directory}, activityInterval: streamActivityInterval, updateWaitLimit: cliUpdateWaitLimit}, nil
 }
 
 func (c *Client) Close() error { return nil }
@@ -200,7 +171,7 @@ func (c *Client) Respond(ctx context.Context, request llm.Request, opt llm.Reque
 	}
 	wait := cliUpdateWait{path: c.config.Binary, remaining: c.updateWaitLimit, progress: opt.Progress}
 	for conversationRetried := false; ; {
-		response, err := c.run(ctx, request, opt, base, session, resume, prompt, &wait)
+		response, err := c.run(ctx, request, opt, base, session, resume, prompt, &wait, runReal)
 		var unavailable *cliUnavailable
 		if errors.As(err, &unavailable) {
 			if err := wait.untilReady(ctx); err == nil {
@@ -244,7 +215,22 @@ type startError struct {
 
 func (e *startError) Error() string { return "Claude Code: " + e.message }
 
-func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOptions, base, session string, resume bool, prompt string, wait *cliUpdateWait) (llm.Response, error) {
+// runMode selects which launch variant run starts. The zero value is the
+// real turn; keepAlive and reply each change only what their entry points
+// name (prompt, no-session-persistence, tools, fork).
+type runMode int
+
+const (
+	runReal runMode = iota
+	runKeepAlive
+	runReply
+)
+
+// run starts one Claude Code process for the request. The keep-alive and
+// reply modes reuse this launch: only the prompt and one flag change, so the
+// cached prefix (system prompt, tools, model) stays byte for byte the same,
+// apart from the reply mode's fork and restricted tool list.
+func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOptions, base, session string, resume bool, prompt string, wait *cliUpdateWait, mode runMode) (llm.Response, error) {
 	if err := ctx.Err(); err != nil {
 		return llm.Response{}, err
 	}
@@ -258,27 +244,12 @@ func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOp
 	}
 	env := authenticatedEnvironment(c.config.Environ(), key)
 	args := []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio", "--replay-user-messages"}
-	subagents := c.config.Subagents
-	if subagents.Roles != nil {
-		subagents.RoleChoices = subagents.Roles(ctx)
+	subagents := c.config.Subagents.ForTurn(ctx, opt.Identity.SessionID)
+	tools := enabledTools
+	if mode == runReply {
+		tools = replyTools
 	}
-	if len(subagents.RoleChoices) > 0 {
-		subagents.Templates = nil
-		for _, role := range subagents.RoleChoices {
-			if role.Available {
-				subagents.Templates = append(subagents.Templates, role.Templates...)
-			}
-		}
-		if len(subagents.Templates) == 0 {
-			subagents.Binary = ""
-		}
-	} else if subagents.Available != nil && !subagents.Available(ctx) {
-		subagents.Binary, subagents.Templates = "", nil
-	}
-	if opt.Identity.SessionID == "" {
-		subagents = SubagentCLI{}
-	}
-	args = append(args, "--tools", enabledTools, "--disallowedTools", disallowedTools)
+	args = append(args, "--tools", tools, "--disallowedTools", disallowedTools)
 	windowed := request.Window != nil
 	if !windowed {
 		opt.AfterToolBatch = nil
@@ -286,6 +257,16 @@ func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOp
 	args = append(args, "--settings", launchSettings(c.config.Directory, env, subagents))
 	if resume {
 		args = append(args, "--resume", session)
+		switch mode {
+		case runKeepAlive:
+			// A cache keep-alive must not become part of Claude Code's own
+			// record of the conversation; the resumed prefix is unchanged.
+			args = append(args, noSessionPersistence)
+		case runReply:
+			// The reply path forks the resumed conversation so its one
+			// answer never becomes part of the working conversation.
+			args = append(args, "--fork-session", noSessionPersistence)
+		}
 	} else {
 		args = append(args, "--session-id", session)
 	}
@@ -307,10 +288,7 @@ func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOp
 	defer cancel()
 	cmd := exec.CommandContext(processCtx, c.config.Binary, args...)
 	cmd.Dir = c.config.Directory
-	cmd.Env = env
-	if sessionCommandAvailable(subagents) {
-		cmd.Env = append(cmd.Env, SubagentSocketEnv+"="+subagents.Socket, SubagentSessionEnv+"="+opt.Identity.SessionID)
-	}
+	cmd.Env = append(env, subagents.Environment(opt.Identity.SessionID)...)
 	isolate(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -332,6 +310,8 @@ func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOp
 	}
 	out := &writer{w: stdin}
 	t := newTurn(ctx, cancel, opt, out, c.config.Results, &c.approver, c.config.Directory, session)
+	t.keepAlive = mode == runKeepAlive
+	t.reply = mode == runReply
 	t.startup.process = started
 	t.measureFirstRequest = windowed
 	streams, stopStreams := t.observeStreams(c.activityInterval)

@@ -79,6 +79,7 @@ func factory(c sub.Config, model llm.Adapter) host.Factory {
 		if err != nil {
 			return host.Runtime{}, err
 		}
+		subtool.BindRuntime(ext, ctx, owner, c.ResolveRuntime)
 		registry, err := tool.WithExtensions(tool.NewRegistry(tool.StaticTranslators{}), ext)
 		if err != nil {
 			return host.Runtime{}, err
@@ -121,7 +122,29 @@ func TestChildServerHelper(t *testing.T) {
 		var calls atomic.Int32
 		model := adapter(func(ctx context.Context, r llm.Request, options llm.RequestOptions) (llm.Response, error) {
 			n := calls.Add(1)
+			if link.Continuation != nil {
+				peer, _ := link.Continuation.DecodePeerMessage()
+				raw, _ := json.Marshal(r)
+				if !strings.Contains(string(raw), peer.Text) || !strings.Contains(string(raw), c.Task) {
+					return llm.Response{}, fmt.Errorf("missing history or continuation: %s", raw)
+				}
+				if peer.Text == "hold" {
+					<-ctx.Done()
+					return llm.Response{}, ctx.Err()
+				}
+				if peer.Text == "new file" {
+					if err := os.WriteFile(filepath.Join(c.Workspace, "next.txt"), []byte("next"), 0600); err != nil {
+						return llm.Response{}, err
+					}
+				}
+				result := response("Finish", fmt.Sprintf(`{"status":"completed","summary":"continued %d","changedFiles":[],"tests":[],"blockers":[]}`, peer.Rework))
+				result.Provider, result.Model = "fake", "worker"
+				result.Usage = llm.Usage{InputTokens: 123, OutputTokens: 42}
+				return result, nil
+			}
 			switch c.Task {
+			case "no-finish":
+				return llm.Response{}, nil
 			case "queue-lead":
 				var started, ended bool
 				for _, item := range r.Input {
@@ -188,6 +211,36 @@ func TestChildServerHelper(t *testing.T) {
 				<-ctx.Done()
 				return llm.Response{}, ctx.Err()
 			}
+			if path, ok := strings.CutPrefix(c.Task, "write:"); ok {
+				// The machine check fixtures leave the work root changed.
+				full := filepath.Join(c.Workspace, filepath.FromSlash(path))
+				if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+					return llm.Response{}, err
+				}
+				if err := os.WriteFile(full, []byte("written\n"), 0o600); err != nil {
+					return llm.Response{}, err
+				}
+			}
+			if path, ok := strings.CutPrefix(c.Task, "commit:"); ok {
+				// The same, kept in one commit so the check reports its hash.
+				full := filepath.Join(c.Workspace, filepath.FromSlash(path))
+				if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+					return llm.Response{}, err
+				}
+				if err := os.WriteFile(full, []byte("committed\n"), 0o600); err != nil {
+					return llm.Response{}, err
+				}
+				for _, args := range [][]string{{"add", "--", path}, {"-c", "user.name=child", "-c", "user.email=child@example.com", "commit", "-q", "-m", "child work"}} {
+					cmd := exec.Command("git", args...)
+					cmd.Dir = c.Workspace
+					if out, err := cmd.CombinedOutput(); err != nil {
+						return llm.Response{}, fmt.Errorf("git %v: %w\n%s", args, err, out)
+					}
+				}
+			}
+			if c.Task == "blocked" {
+				return response("Finish", `{"status":"completed","summary":"child blocked","changedFiles":[],"tests":[],"blockers":["needs a decision"]}`), nil
+			}
 			if c.Task == "finish-after-release" {
 				if err := os.WriteFile(filepath.Join(c.Workspace, "child-running"), nil, 0600); err != nil {
 					return llm.Response{}, err
@@ -239,7 +292,7 @@ func TestChildServerHelper(t *testing.T) {
 			return nil, nil, err
 		}
 		data, _ := json.Marshal(c)
-		child, err := h.Open(ctx, host.Options{ID: c.ChildID, Lifecycle: "child", Policy: policy, ProjectInstructions: c.ProjectInstructions, Configuration: data, Initial: []inbox.Input{c.InitialInput()}})
+		child, err := h.Open(ctx, host.Options{ID: c.ChildID, Lifecycle: "child", Policy: policy, ProjectInstructions: c.ProjectInstructions, Configuration: data, Initial: link.InitialInputs(c)})
 		if err != nil {
 			h.Close()
 			policy.Close()

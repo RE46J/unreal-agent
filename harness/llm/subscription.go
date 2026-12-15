@@ -6,6 +6,19 @@ import (
 	"time"
 )
 
+// Allowance window statuses a provider records beside a window. They are
+// closed values, so a screen names them instead of showing the provider's own
+// word, and an older record without one reads as observed.
+const (
+	// SubscriptionUnlimited marks a seat with no cap on the window.
+	SubscriptionUnlimited = "unlimited"
+	// SubscriptionUnknown marks a window the provider could not be read for.
+	SubscriptionUnknown = "unknown"
+	// SubscriptionOverageAllowed marks a seat that may go past an exhausted
+	// allowance. It is recorded only once nothing is left of the window.
+	SubscriptionOverageAllowed = "overage_allowed"
+)
+
 // SubscriptionObservation pairs a provider's allowance window with the time
 // its activity was recorded in canonical history.
 type SubscriptionObservation struct {

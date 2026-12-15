@@ -24,6 +24,39 @@ import (
 	"github.com/unreallabsai/unreal-agent/internal/testsession"
 )
 
+func TestChildPageAcrossArchiveConversion(t *testing.T) {
+	f := ownershipFixture(t)
+	ctx, id := t.Context(), f.child.ID
+	_, err := f.child.Stop(ctx, f.child.Generation, inbox.StopHard, "fixture")
+	must(t, err)
+	must(t, f.child.Wait(ctx))
+	store, err := localfile.OpenExisting(f.dir)
+	must(t, err)
+	moved, err := store.ArchiveChild(ctx, localfile.ArchiveEntry{ChildID: id, ParentID: f.parent.ID, OperationID: "start-op", Status: operation.StatusCanceled})
+	must(t, err)
+	if !moved {
+		t.Fatal("child still live")
+	}
+	r := ParentReader{Host: f.host, ParentID: f.parent.ID, Directory: f.dir, cache: newParentReadCache()}
+	want, err := r.Inspect(ctx, id, 0, 128)
+	must(t, err)
+	for _, compress := range []bool{true, false} {
+		// Force publication between checking lineage and reading the page.
+		converted := false
+		err = r.childRead(ctx, id, "", false, func(n *indexedChild, s *localfile.Store, _ *host.Session, _ []session.ID) error {
+			if !converted {
+				must(t, store.ConvertArchives(ctx, compress, 0, func(change localfile.ArchiveConversion) { converted = change.Changed }))
+			}
+			page, _, err := s.ChildViewPage(ctx, id, &n.cursor, 0, 128, true)
+			if err == nil && (!converted || len(page.Items) == 0 || !reflect.DeepEqual(host.ProjectHistoryPage(page), want.History)) {
+				t.Fatal("different page across archive conversion")
+			}
+			return err
+		})
+		must(t, err)
+	}
+}
+
 func TestVisibleChildReadCacheAppendPageReplacementAndRelease(t *testing.T) {
 	f := ownershipFixture(t)
 	_, err := f.child.Stop(t.Context(), f.child.Generation, inbox.StopHard, "fixture")

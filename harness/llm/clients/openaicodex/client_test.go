@@ -69,7 +69,8 @@ func TestClientUsesSubscriptionProtocol(t *testing.T) {
 		{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleUser, Text: "hello"}},
 	}}
 	response, err := client.Respond(t.Context(), request, llm.RequestOptions{CacheKey: "session"})
-	if err != nil || response.ID != "r" || response.Stop != llm.StopComplete || requests.Load() != 1 {
+	if err != nil || response.ID != "r" || response.Stop != llm.StopComplete || requests.Load() != 1 ||
+		response.Provider != "openai-codex" || response.Model != request.Model.ID {
 		t.Fatalf("response = %#v, %v", response, err)
 	}
 }

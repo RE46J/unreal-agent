@@ -87,7 +87,15 @@ func TestUsageTreeIncludesArchivedChildAndGrandchildAfterReplay(t *testing.T) {
 	}
 	now := time.Now()
 	var first sub.UsageReport
-	for range 2 {
+	for pass := range 4 {
+		switch pass {
+		case 1:
+			require(store.CompressArchive(ctx, lead))
+		case 2:
+			require(store.CompressArchive(ctx, worker))
+		case 3:
+			require(store.ConvertArchives(ctx, false, 0, nil))
+		}
 		reader, err := sub.OpenUsageReader(dir)
 		require(err)
 		report, err := reader.Read(ctx, "root", now, time.Hour)

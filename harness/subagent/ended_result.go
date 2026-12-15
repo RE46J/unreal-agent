@@ -24,8 +24,9 @@ type childEnded struct {
 func (e childEnded) Error() string { return EndedMessage(e.handle, e.status) }
 
 func (m *Manager) closedChildStatus(ctx context.Context, id operation.ID) operation.Status {
+	attempt, _ := m.config.Owner.ChildAttempt(id)
 	m.mu.Lock()
-	j := m.jobs[id]
+	j := m.jobs[attempt]
 	m.mu.Unlock()
 	if j != nil {
 		select {
@@ -34,7 +35,7 @@ func (m *Manager) closedChildStatus(ctx context.Context, id operation.ID) operat
 		default:
 		}
 	}
-	if op, ok := m.config.Owner.Operation(id); ok && terminalStatus(op.Status) {
+	if op, ok := m.config.Owner.Operation(attempt); ok && terminalStatus(op.Status) {
 		return op.Status
 	}
 	// The channel can close just before its parent's terminal update commits.

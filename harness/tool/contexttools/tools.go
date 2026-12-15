@@ -2,6 +2,7 @@
 package contexttools
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"slices"
@@ -28,7 +29,10 @@ func Extensions(disallowed []string) []tool.Extension {
 		properties  map[string]any
 		required    []string
 	}{
-		{contextstate.Show, "Show the current Session state and its evidence locators.", map[string]any{}, []string{}},
+		{contextstate.Show, "Show Session state. Use summary for counts and active steps, or section for one field (e.g. plan, rules, children). Full receipt stays readable with RecordShow.", map[string]any{
+			"summary": map[string]any{"type": "boolean"}, "section": str,
+			"max_output_length": map[string]any{"type": "integer", "minimum": 1, "maximum": operation.MaxOutputLength},
+		}, []string{}},
 		{contextstate.Decide, "Record an explicit coordinator decision. Supply its reason, evidence locators, alternatives and related IDs when available.", map[string]any{
 			"id": str, "decision": str, "why": str, "basis": list, "rejected": rejected, "plan": list, "children": list, "requests": list,
 		}, []string{"decision"}},
@@ -62,6 +66,25 @@ type translator struct{ action contextstate.Action }
 
 func (t translator) Translate(c tool.Context, call llm.ToolCall) tool.CallStatus {
 	cmd := contextstate.Command{Action: t.action, Args: []byte(call.Arguments)}
+	limit := operation.DefaultMaxOutputLength
+	if t.action == contextstate.Show {
+		var args struct {
+			contextstate.StateSelection
+			Max jsontext.Value `json:"max_output_length"`
+		}
+		if err := json.Unmarshal(cmd.Args, &args, json.RejectUnknownMembers(true)); err != nil {
+			return tool.CallStatus{Error: err.Error()}
+		}
+		var err error
+		limit, err = tool.ParseMaxOutputLength(args.Max)
+		if err != nil {
+			return tool.CallStatus{Error: err.Error()}
+		}
+		cmd.Args, err = json.Marshal(args.StateSelection)
+		if err != nil {
+			return tool.CallStatus{Error: err.Error()}
+		}
+	}
 	data, err := json.Marshal(cmd)
 	if err != nil {
 		return tool.CallStatus{Error: "invalid context command arguments"}
@@ -70,10 +93,11 @@ func (t translator) Translate(c tool.Context, call llm.ToolCall) tool.CallStatus
 	if err != nil {
 		return tool.CallStatus{Error: err.Error()}
 	}
+	spec.MaxOutputLength = limit
 	return tool.CallStatus{WaitingFor: []operation.ID{c.Submit(spec)}}
 }
 
-func (translator) TranslateResult(id string, status tool.CallStatus, operations []operation.Operation) (llm.ToolResult, error) {
+func (t translator) TranslateResult(id string, status tool.CallStatus, operations []operation.Operation) (llm.ToolResult, error) {
 	output := func(text string) llm.ToolResult {
 		return llm.ToolResult{CallID: id, Output: []llm.ToolResultOutput{{Kind: llm.ToolResultText, Value: text}}}
 	}
@@ -93,6 +117,21 @@ func (translator) TranslateResult(id string, status tool.CallStatus, operations 
 	}
 	switch op.Status {
 	case operation.StatusCompleted:
+		if t.action == contextstate.Show {
+			var cmd contextstate.Command
+			var view contextstate.StateSelection
+			if err := json.Unmarshal(job.Plan.Data, &cmd); err != nil {
+				return llm.ToolResult{}, err
+			}
+			if err := json.Unmarshal(cmd.Args, &view); err != nil {
+				return llm.ToolResult{}, err
+			}
+			value, err := view.Project(job.Handle, string(op.ID))
+			if err != nil {
+				return output(err.Error()), nil
+			}
+			return output(string(value)), nil
+		}
 		return output(string(job.Handle)), nil
 	case operation.StatusFailed:
 		var reason string

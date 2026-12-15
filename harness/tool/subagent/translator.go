@@ -20,6 +20,7 @@ import (
 
 type translator struct {
 	action    string
+	session   *host.Session
 	owner     session.ID
 	child     bool
 	templates map[string]runtime.Template
@@ -28,12 +29,13 @@ type translator struct {
 
 // BindRuntime exposes model selection wherever the Host binds child runtimes.
 func BindRuntime(extensions []tool.Extension, ctx context.Context, owner *host.Session, resolve runtime.RuntimeResolver) {
-	if resolve == nil {
-		return
-	}
 	for i := range extensions {
 		t, ok := extensions[i].Translator.(*translator)
 		if !ok || t.action != "start" {
+			continue
+		}
+		t.session = owner
+		if resolve == nil {
 			continue
 		}
 		t.resolve = func(name string, base runtime.Template, r *runtime.RuntimeRequest) (runtime.Template, error) {
@@ -74,6 +76,10 @@ func Extensions(owner session.ID, templates map[string]runtime.Template, child b
 		"outputs":             map[string]any{"type": "string", "description": "Deliverables, where to put them, and the report format"},
 		"verification":        map[string]any{"type": "string", "description": "Checks to run and expected results"},
 		"acceptance_criteria": map[string]any{"type": "string", "description": "What the parent will check before accepting, including evidence, completeness, verification, format and scope as applicable"},
+		"machine_check": map[string]any{"type": "object", "additionalProperties": false, "description": "Optional. After the child finishes, the harness runs the command and checks the changed files. If everything passes, the harness accepts the work and records a one-line note instead of waking you; otherwise you are woken as usual.", "properties": map[string]any{
+			"command": map[string]any{"type": "string", "description": "Command the harness runs in the work root after the child finishes; exit status 0 passes"},
+			"paths":   map[string]any{"type": "string", "description": "Files the child may change: comma-separated globs relative to the work root; ** matches any depth, a trailing / matches everything below"},
+		}, "required": []string{"command", "paths"}},
 	}}
 	definitions := []struct {
 		name, action, description string
@@ -81,9 +87,9 @@ func Extensions(owner session.ID, templates map[string]runtime.Template, child b
 		required                  []string
 		isChild                   bool
 	}{
-		{"SubagentStart", "start", "Start a child (the default action) or list, show, or wait for owned children. For list, show, or wait, use a template name or * for all roles. Show also takes a handle. The start can queue when the Session tree is at capacity.", map[string]any{
+		{"SubagentStart", "start", "Start a child (the default action) or list, show, or wait for owned children. For list, show, or wait, use a template name or * for all roles. Show also takes a handle. For same-scope rework or re-review only, use continue with template *, ended handle and task (new instructions); the original runtime and history are reused. The start can queue when the Session tree is at capacity.", map[string]any{
 			"template": map[string]any{"type": "string"}, "task": map[string]any{"type": "string"}, "brief": brief,
-			"action":          map[string]any{"type": "string", "enum": []string{"start", "list", "show", "wait"}},
+			"action":          map[string]any{"type": "string", "enum": []string{"start", "continue", "list", "show", "wait"}},
 			"handle":          map[string]any{"type": "string", "description": "Owned child handle. Optional for wait."},
 			"all":             map[string]any{"type": "boolean", "description": "Include ended children in list."},
 			"timeout_seconds": map[string]any{"type": "integer", "minimum": 0, "description": "How long to wait. Defaults to 30 seconds."},
@@ -157,6 +163,16 @@ func (t *translator) Translate(ctx tool.Context, call llm.ToolCall) tool.CallSta
 	}
 	if t.action == "start" && args.Action != "" && args.Action != "start" {
 		switch args.Action {
+		case "continue":
+			if args.Provider != "" || args.Model != "" || args.Effort != "" || args.Runtime != nil || args.Brief != (runtime.BriefFields{}) {
+				return tool.ErrorStatus("Continue uses the original runtime and brief", 0)
+			}
+			next, err := runtime.ContinuationPlan(t.session, args.Handle, args.Task)
+			if err != nil {
+				return tool.ErrorStatus(err.Error(), 0)
+			}
+			next.Notify = false // an ordinary tool receipt delivers the report
+			p = next
 		case "list", "show", "wait":
 			p.Action, p.Template, p.InspectAll, p.WaitSeconds = args.Action, args.Template, args.All, args.WaitSeconds
 		default:
@@ -260,7 +276,10 @@ func (t *translator) TranslateResult(id string, status tool.CallStatus, ops []op
 			if s.TerminalError != "" {
 				value.Message = s.TerminalError
 			}
-			if t.action == "start" && plan.Action == "start" && len(s.Handle) > 0 {
+			if plan.Action == "continue" {
+				value.Handle = plan.Handle
+			}
+			if t.action == "start" && (plan.Action == "start" || plan.Action == "continue") && len(s.Handle) > 0 {
 				handle, err := runtime.DecodeHandle(op)
 				if err != nil {
 					return llm.ToolResult{}, err
@@ -293,7 +312,7 @@ func (t *translator) AcceptedResult(id string, op operation.Operation) (*llm.Too
 		return nil, nil
 	}
 	plan, err := runtime.DecodePlan(op)
-	if err != nil || plan.Action != "start" {
+	if err != nil || plan.Action != "start" && plan.Action != "continue" {
 		return nil, err
 	}
 	data, err := json.Marshal(struct {
@@ -302,7 +321,7 @@ func (t *translator) AcceptedResult(id string, op operation.Operation) (*llm.Too
 		Ahead             int
 		Selection, Budget string
 		Usage             []string
-	}{op.ID, "queued", *handle.QueuedAhead, plan.SelectionText(), plan.BudgetText(), handle.UsageAtStart})
+	}{plan.ChildHandle(op.ID), "queued", *handle.QueuedAhead, plan.SelectionText(), plan.BudgetText(), handle.UsageAtStart})
 	if err != nil {
 		return nil, err
 	}

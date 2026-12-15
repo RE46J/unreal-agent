@@ -1,6 +1,8 @@
 package usage
 
 import (
+	"cmp"
+	"slices"
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/llm"
@@ -219,13 +221,52 @@ func (p *Projection) Samples(yield func(Sample) bool) {
 
 // SeedSpend supplies the presence of old charges and the beginning of the
 // observation period; the time-window samples still determine current sums.
-func (p *Projection) SeedSpend(b *SpendBuilder) {
-	b.observeTime(earlier(p.firstResponse, p.firstPending))
+func (p *Projection) SeedSpend(b *SpendBuilder) { p.SpendSeed().Seed(b) }
+
+// SpendSeed is what a projection contributes to a SpendBuilder besides its
+// samples: the first response or pending request, and the first charge of
+// each provider and currency.
+type SpendSeed struct {
+	First time.Time
+	Known []KnownSpend // ordered by provider and currency
+}
+
+type KnownSpend struct {
+	Provider, Currency string
+	First              time.Time
+}
+
+func (p *Projection) SpendSeed() SpendSeed {
+	s := SpendSeed{First: earlier(p.firstResponse, p.firstPending)}
 	for key, first := range p.knownSpend {
-		if !first.After(b.now) {
-			b.buckets(key)
+		s.Known = append(s.Known, KnownSpend{key.provider, key.currency, first})
+	}
+	slices.SortFunc(s.Known, func(a, b KnownSpend) int {
+		return cmp.Or(cmp.Compare(a.Provider, b.Provider), cmp.Compare(a.Currency, b.Currency))
+	})
+	return s
+}
+
+func (s SpendSeed) Seed(b *SpendBuilder) {
+	b.observeTime(s.First)
+	for _, known := range s.Known {
+		if !known.First.After(b.now) {
+			b.buckets(spendKey{known.Provider, known.Currency})
 		}
 	}
+}
+
+// LastSampleAt bounds the times of the samples that Samples can visit after
+// any later Prune, including samples already dropped from the windows. It
+// is zero if there is no sample with a time.
+func (p *Projection) LastSampleAt() time.Time {
+	last := p.dropped
+	for s := range p.Samples {
+		if s.At.After(last) {
+			last = s.At
+		}
+	}
+	return last
 }
 
 // AllowanceObservations is the evidence used by ledger forecasts, not the

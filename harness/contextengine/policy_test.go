@@ -85,20 +85,104 @@ func TestContextPolicyResolvesChildRoleOverrides(t *testing.T) {
 		t.Fatalf("lead policy = %+v", lead)
 	}
 	worker := config.ForRole("opencode-go", "worker")
-	if worker.WindowThresholdTokens != 200_000 || worker.PostRebuildRatio != 0.6 || worker.L2TargetTokens != 5000 ||
+	// The provider sets only the ratio and budget, so the worker keeps the
+	// provider-neutral child W while the provider ratio wins over it.
+	if worker.WindowThresholdTokens != ChildRoleThresholdTokens || worker.PostRebuildRatio != 0.6 || worker.L2TargetTokens != 5000 ||
 		worker.RecentEventCount != 7 || worker.ToolOutputExcerptChars != 100 {
 		t.Fatalf("worker policy = %+v", worker)
 	}
-	for _, route := range []string{"opencode-go", "claude"} {
-		policy := config.ForProvider(route).windowPolicy()
-		if config.ForRole(route, "collector").windowPolicy() != policy ||
-			(route == "claude" && config.ForRole(route, "lead").windowPolicy() != policy) {
-			t.Fatalf("role override leaked into %s", route)
+	provider := config.ForProvider("opencode-go")
+	if provider.WindowThresholdTokens != 200_000 || provider.PostRebuildRatio != 0.6 {
+		t.Fatalf("main policy = %+v", provider)
+	}
+	// A role the provider does not name keeps the provider-neutral child
+	// default; the provider's ratio and the lead override do not leak into it.
+	for _, test := range []struct {
+		route string
+		ratio float64
+	}{{"opencode-go", 0.6}, {"claude", ChildRoleRebuildRatio}} {
+		collector := config.ForRole(test.route, "collector")
+		if collector.WindowThresholdTokens != ChildRoleThresholdTokens || collector.PostRebuildRatio != test.ratio {
+			t.Fatalf("collector policy for %s = %+v", test.route, collector)
 		}
+	}
+	if claude := config.ForRole("claude", "lead"); claude.WindowThresholdTokens != ChildRoleThresholdTokens ||
+		claude.PostRebuildRatio != ChildRoleRebuildRatio {
+		t.Fatalf("the provider role override leaked into claude: %+v", claude)
 	}
 	snapshot := config.PoliciesForRole("lead")
 	if snapshot.Role != "lead" || snapshot.ForProvider("opencode-go") != lead.windowPolicy() {
 		t.Fatalf("recorded policy = %+v", snapshot)
+	}
+}
+
+// A child role gets the same rebuild size from every provider: about 50,000
+// reported tokens right after a rebuild and another 170,000 before the next
+// one. The main Session keeps the common 200,000 with a 0.5 ratio.
+func TestContextPolicyGivesEveryProviderTheChildRoleDefault(t *testing.T) {
+	var config Config
+	if err := json.Unmarshal([]byte(`{}`), &config); err != nil {
+		t.Fatal(err)
+	}
+	config, err := config.Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	providers := []string{"claude", "claude-api", "openai-codex", "opencode-go", "unconfigured"}
+	for _, provider := range providers {
+		main := config.ForRole(provider, "")
+		if main.WindowThresholdTokens != 200_000 || main.PostRebuildRatio != 0.5 || main.RebuildTarget(main.WindowThresholdTokens) != 100_000 {
+			t.Fatalf("main policy for %s = %+v", provider, main)
+		}
+		for _, role := range []string{"lead", "worker", "collector"} {
+			child := config.ForRole(provider, role)
+			if child.WindowThresholdTokens != 170_000 || child.RebuildTarget(child.WindowThresholdTokens) != 50_000 ||
+				child.PostRebuildRatio >= 0.5 || child.L2TargetTokens != 5_000 {
+				t.Fatalf("%s policy for %s = %+v", role, provider, child)
+			}
+		}
+	}
+	// The recorded policy uses the same resolution.
+	for _, role := range []string{"lead", "worker", "collector"} {
+		snapshot := config.PoliciesForRole(role)
+		if snapshot.Role != role || snapshot.Default.WindowThresholdTokens != 170_000 ||
+			snapshot.Default.PostRebuildRatio != ChildRoleRebuildRatio {
+			t.Fatalf("recorded %s policy = %+v", role, snapshot)
+		}
+	}
+}
+
+// A context role setting reaches every provider, and a provider setting or a
+// provider role setting still wins over it.
+func TestContextPolicyResolvesCommonRoleBeforeProvider(t *testing.T) {
+	var config Config
+	raw := []byte(`{"Roles":{"lead":{"WindowThresholdTokens":150000,"L2TargetTokens":3000}},"Routes":{
+		"opencode-go":{"PostRebuildRatio":0.4},
+		"claude":{"WindowThresholdTokens":180000,"Roles":{"worker":{"WindowThresholdTokens":120000,"PostRebuildRatio":0.3}}}}}`)
+	if err := json.Unmarshal(raw, &config); err != nil {
+		t.Fatal(err)
+	}
+	config, err := config.Resolve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lead := config.ForRole("unconfigured", "lead")
+	if lead.WindowThresholdTokens != 150_000 || lead.L2TargetTokens != 3_000 || lead.PostRebuildRatio != ChildRoleRebuildRatio {
+		t.Fatalf("common role for an unconfigured provider = %+v", lead)
+	}
+	if goLead := config.ForRole("opencode-go", "lead"); goLead.WindowThresholdTokens != 150_000 || goLead.PostRebuildRatio != 0.4 {
+		t.Fatalf("provider settings did not win over the common role: %+v", goLead)
+	}
+	worker := config.ForRole("claude", "worker")
+	if worker.WindowThresholdTokens != 120_000 || worker.PostRebuildRatio != 0.3 || worker.L2TargetTokens != 5_000 {
+		t.Fatalf("provider role settings did not win over the common role: %+v", worker)
+	}
+	// The main Session and an unnamed role get no common-role setting.
+	if main := config.ForProvider("unconfigured"); main.WindowThresholdTokens != 200_000 {
+		t.Fatalf("the common role leaked into the main policy: %+v", main)
+	}
+	if other := config.ForRole("unconfigured", "reviewer"); other.WindowThresholdTokens != 200_000 {
+		t.Fatalf("a named role without defaults or settings changed the policy: %+v", other)
 	}
 }
 

@@ -154,6 +154,7 @@ func startProcess(ctx context.Context, c Config, child ChildConfig, mode permiss
 		hello.ID = modelProgressHandshake
 		hello.ModelProgress = &host.ModelProgress{} // advertise usage resets in progress frames
 		hello.Config = &child
+		hello.Input = c.continuation
 		hello.Mode = mode
 		hello.TreeRoot, hello.MaxActiveChildren = c.TreeRoot, c.MaxActiveChildren
 		if child.Layer == "" {

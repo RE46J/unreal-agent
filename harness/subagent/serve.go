@@ -59,7 +59,13 @@ func Serve(ctx context.Context, input io.ReadCloser, output io.WriteCloser, fact
 	if hello.Sender != string(config.ParentID) || hello.Target != string(config.ChildID) {
 		return fmt.Errorf("handshake identity mismatch")
 	}
-	link := ChildLink{Mode: hello.Mode, ContextRole: hello.ContextRole, TreeRoot: hello.TreeRoot, MaxActiveChildren: hello.MaxActiveChildren}
+	if hello.Input != nil {
+		peer, err := hello.Input.DecodePeerMessage()
+		if err != nil || peer.Sender != hello.Sender || peer.Target != hello.Target || peer.Handle != string(config.OperationID) || peer.Kind != "message" || peer.Rework == 0 {
+			return fmt.Errorf("invalid continuation handshake")
+		}
+	}
+	link := ChildLink{Continuation: hello.Input, Mode: hello.Mode, ContextRole: hello.ContextRole, TreeRoot: hello.TreeRoot, MaxActiveChildren: hello.MaxActiveChildren}
 	if policy := hello.ContextPolicy; policy != nil {
 		link.ContextFile, err = contextengine.NewConfigFile(policy.Path, policy.Initial)
 		if err != nil {

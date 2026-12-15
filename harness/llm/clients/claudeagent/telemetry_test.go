@@ -130,3 +130,46 @@ func TestNativeAgentMessageUsageIsAttributedAndDeduplicated(t *testing.T) {
 		t.Fatalf("main response includes the child's output or usage: %+v", response)
 	}
 }
+
+func TestCacheCreationBreakdown(t *testing.T) {
+	var records []llm.ActivityRecord
+	round := newTurn(t.Context(), func() {}, llm.RequestOptions{RecordActivity: func(_ context.Context, r llm.ActivityRecord) error { records = append(records, r); return nil }}, &writer{w: io.Discard}, observed.NewResults(), &approver{}, t.TempDir(), "s")
+	const raw = `{"input_tokens":3,"cache_creation_input_tokens":7,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":7,"private":"not usage"}}`
+	var wire usage
+	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
+		t.Fatal(err)
+	}
+	u := reportedUsage(wire)
+	const want = `{"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":7}}`
+	if string(u.Raw) != want || u.InputTokens != 10 || u.CacheWriteInputTokens != 7 {
+		t.Fatal(u, string(u.Raw))
+	}
+	for range 2 {
+		round.handle(frame{Type: "stream_event", Event: []byte(`{"type":"message_start","message":{"usage":` + raw + `}}`)})
+		round.handle(frame{Type: "stream_event", Event: []byte(`{"type":"message_stop"}`)})
+	}
+	batch, _ := round.takeSteps().report("opus")
+	if batch.InputTokens != 20 || batch.CacheWriteInputTokens != 14 || string(batch.Raw) != `{"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":14}}` {
+		t.Fatal(batch, string(batch.Raw))
+	}
+	if next, _ := round.takeSteps().report("opus"); len(next.Raw) != 0 {
+		t.Fatal("previous batch leaked")
+	}
+	round.keepAlive = true
+	round.recordTurnUsage(&frame{Usage: &wire})
+	if len(records) != 1 || records[0].Reason != "cache_keepalive" || string(records[0].Usage.Raw) != want {
+		t.Fatal(records)
+	}
+	if got := round.finish(&frame{}); string(got.Usage.Raw) != want {
+		t.Fatal(got.Usage)
+	}
+	missing := llm.Usage{CacheWriteInputTokens: 1}
+	if len(addUsage(u, missing).Raw) != 0 || len(addUsage(missing, u).Raw) != 0 {
+		t.Fatal("missing breakdown was counted as zero")
+	}
+	nested := reportedUsage(usage{CacheCreationInputTokens: new(int64(2)), CacheCreation: &cacheCreation{Five: new(int64(2)), Hour: new(int64(0))}})
+	all := addUsage(u, nested)
+	if string(all.Raw) != `{"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":7}}` || string(remainingUsage(all, nested, llm.Usage{}).Raw) != want {
+		t.Fatal("wrong scope", string(all.Raw))
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/contextengine"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
+	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/projectinstructions"
@@ -17,9 +18,11 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent/identity"
+	"github.com/unreallabsai/unreal-agent/harness/subagent/machinecheck"
 	"io"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 const PlanType operation.RemoteJobPlanType = "subagent"
@@ -47,15 +50,23 @@ type Template struct {
 type Plan struct {
 	Version       uint32
 	Action        string
+	Rework        uint64 `json:",omitzero"`
 	ParentID      session.ID
-	ChildID       session.ID                 `json:",omitzero"`
-	Template      string                     `json:",omitzero"`
-	Configuration *Template                  `json:",omitzero"`
-	Handle        operation.ID               `json:",omitzero"`
-	Text          string                     `json:",omitzero"`
-	Brief         BriefFields                `json:",omitzero"`
-	Result        *sessionstore.FinishResult `json:",omitzero"`
-	RuntimeBound  bool                       `json:",omitzero"`
+	ChildID       session.ID `json:",omitzero"`
+	Template      string     `json:",omitzero"`
+	Configuration *Template  `json:",omitzero"`
+	// VersionNotes are the model-version lines the start's resolver recorded
+	// on the parent Session (Job 4, sections 4-a/5): a rewritten superseded
+	// model, or a superseded model kept under "all". They travel with the
+	// canonical start Operation so the CLI start output and a later replay
+	// show the same line without reading history again. Older plans simply
+	// have none.
+	VersionNotes []ModelVersionNote         `json:",omitzero"`
+	Handle       operation.ID               `json:",omitzero"`
+	Text         string                     `json:",omitzero"`
+	Brief        BriefFields                `json:",omitzero"`
+	Result       *sessionstore.FinishResult `json:",omitzero"`
+	RuntimeBound bool                       `json:",omitzero"`
 	// RuntimeOverride records the original start arguments for stable retries.
 	// Older unbound plans record only a template's model or effort override.
 	RuntimeOverride *RuntimeRequest `json:",omitzero"`
@@ -109,6 +120,122 @@ type Handle struct {
 	UsageAtStart  []string                   `json:",omitzero"`
 	// Approvals are the child's requests waiting for this parent (U17).
 	Approvals []Approval `json:",omitzero"`
+	// CheckStart is the work root before the child's process started. It is
+	// recorded once and kept across restarts, so the check at the end compares
+	// against the state the child actually began from.
+	CheckStart *machinecheck.Start `json:",omitzero"`
+	// Check is what the harness found when the child finished: whether its
+	// work stayed inside the allowed paths, what it committed, and how the
+	// check command ended. It is kept so "subagent show" can report it.
+	Check *machinecheck.Result `json:",omitzero"`
+}
+
+// ModelVersionNote is one model-version line recorded for a child start
+// (Job 4, sections 4-a/5). Text is the rendered line the CLI start output
+// prints verbatim; the structured fields are the same facts the parent
+// Session's model_version_rewrite / model_version_old activity records carry.
+type ModelVersionNote struct {
+	Kind        string // llm.ActivityModelVersionRewrite or ActivityModelVersionOld
+	Text        string // rendered one-line notice
+	Source      string `json:",omitzero"` // "role worker", "template worker-high", "inherited", "role worker (lead)"
+	Provider    string `json:",omitzero"`
+	FromModel   string `json:",omitzero"` // rewrite: original ID
+	ToModel     string `json:",omitzero"` // rewrite: newest ID
+	UsedID      string `json:",omitzero"` // old: model actually used
+	LatestModel string `json:",omitzero"` // old: newest ID it is behind
+	FromEffort  string `json:",omitzero"`
+	ToEffort    string `json:",omitzero"`
+	FromFast    *bool  `json:",omitzero"`
+	ToFast      *bool  `json:",omitzero"`
+	Handle      string `json:",omitzero"` // child start Operation ID (handle)
+	Template    string `json:",omitzero"`
+}
+
+// VersionRewriteRecord builds the parent-Session activity record for a
+// rewrite note.
+func (n ModelVersionNote) VersionRewriteRecord() llm.ActivityRecord {
+	return llm.ActivityRecord{
+		Kind:      llm.ActivityModelVersionRewrite,
+		StartedAt: time.Now().UTC(),
+		Template:  n.Template,
+		Provider:  n.Provider,
+		Model:     n.ToModel,
+		Effort:    n.ToEffort,
+		Reason:    n.Text,
+		VersionRewrite: &llm.ModelVersionRewrite{
+			Source: n.Source, Handle: n.Handle, Provider: n.Provider,
+			FromModel: n.FromModel, ToModel: n.ToModel,
+			FromEffort: n.FromEffort, ToEffort: n.ToEffort,
+			FromFast: n.FromFast, ToFast: n.ToFast,
+			Template: n.Template, UsedModel: n.UsedModel(), LatestModel: n.LatestModel,
+			// (rewrite: UsedModel is the model actually used, i.e. ToModel)
+		},
+	}
+}
+
+// VersionOldRecord builds the parent-Session activity record for an "old
+// version kept" note.
+func (n ModelVersionNote) VersionOldRecord() llm.ActivityRecord {
+	return llm.ActivityRecord{
+		Kind:      llm.ActivityModelVersionOld,
+		StartedAt: time.Now().UTC(),
+		Template:  n.Template,
+		Provider:  n.Provider,
+		Model:     n.UsedID,
+		Reason:    n.Text,
+		VersionOld: &llm.ModelVersionOld{
+			Handle: n.Handle, Source: n.Source, Provider: n.Provider,
+			UsedModel: n.UsedID, LatestModel: n.LatestModel, Template: n.Template,
+		},
+	}
+}
+
+// UsedModel is the model the child actually runs for this note.
+func (n ModelVersionNote) UsedModel() string {
+	if n.Kind == llm.ActivityModelVersionOld {
+		return n.UsedID
+	}
+	return n.ToModel
+}
+
+// VersionNotesFromContext returns the accumulated notes a resolver recorded
+// for this start, together with a recorder that appends one.
+func VersionNotesFromContext(ctx context.Context) (*VersionNoteSink, bool) {
+	s, ok := ctx.Value(versionNoteSinkKey{}).(*VersionNoteSink)
+	return s, ok && s != nil
+}
+
+type versionNoteSinkKey struct{}
+
+// VersionNoteSink collects the notes of one start. The resolver records into
+// it; StartChildWithBrief copies the collected notes into the start Plan.
+type VersionNoteSink struct {
+	notes []ModelVersionNote
+	seen  map[string]bool
+}
+
+func NewVersionNoteSink() *VersionNoteSink { return &VersionNoteSink{seen: map[string]bool{}} }
+
+func WithVersionNoteSink(ctx context.Context, s *VersionNoteSink) context.Context {
+	return context.WithValue(ctx, versionNoteSinkKey{}, s)
+}
+
+// Add appends n unless an identical note (kind, source, from/to, used/latest,
+// handle) was already recorded for this start.
+func (s *VersionNoteSink) Add(n ModelVersionNote) {
+	key := strings.Join([]string{n.Kind, n.Source, n.Provider, n.FromModel, n.ToModel, n.UsedID, n.LatestModel, n.Handle, n.Template}, "\x00")
+	if s.seen == nil {
+		s.seen = map[string]bool{}
+	}
+	if s.seen[key] {
+		return
+	}
+	s.seen[key] = true
+	s.notes = append(s.notes, n)
+}
+
+func (s *VersionNoteSink) Notes() []ModelVersionNote {
+	return append([]ModelVersionNote(nil), s.notes...)
 }
 
 // Approval is a child's request for its parent agent to decide (U17).
@@ -124,6 +251,7 @@ type Sender func(context.Context, inbox.Input) (host.Receipt, error)
 // recorded configuration: the channel back and the parent's current
 // permission mode and context policy.
 type ChildLink struct {
+	Continuation      *inbox.Input
 	Send              Sender
 	Mode              permission.Mode
 	ContextFile       *contextengine.ConfigFile
@@ -145,8 +273,15 @@ func (p Plan) Validate() error {
 		if p.Brief.BudgetSteps < 0 {
 			return fmt.Errorf("budget_steps must be nonnegative")
 		}
+		if err := p.Brief.MachineCheck.Validate(); err != nil {
+			return err
+		}
 		if p.Template == "" || p.Configuration == nil || !filepath.IsAbs(p.Configuration.Workspace) || !p.Configuration.Runtime.IsValid() {
 			return fmt.Errorf("invalid child configuration")
+		}
+	case "continue":
+		if p.Handle == "" || p.Rework == 0 || strings.TrimSpace(p.Text) == "" || p.Configuration != nil || p.Template != "" || p.RuntimeOverride != nil {
+			return fmt.Errorf("continue requires an ended child and instructions, not a new configuration")
 		}
 	case "show":
 		if p.Handle == "" {
@@ -212,8 +347,8 @@ func decodePlan(op operation.ID, plan operation.RemoteJobPlan) (Plan, error) {
 	if err := p.Validate(); err != nil {
 		return p, err
 	}
-	if p.Action == "start" {
-		id := ChildID(p.ParentID, op)
+	if p.Action == "start" || p.Action == "continue" {
+		id := ChildID(p.ParentID, p.ChildHandle(op))
 		if p.ChildID != "" && p.ChildID != id {
 			return p, fmt.Errorf("child identity mismatch")
 		}
@@ -221,6 +356,15 @@ func decodePlan(op operation.ID, plan operation.RemoteJobPlan) (Plan, error) {
 	}
 	return p, nil
 }
+
+// ChildHandle is stable even though each continuation owns its own receipt.
+func (p Plan) ChildHandle(id operation.ID) operation.ID {
+	if p.Action == "continue" {
+		return p.Handle
+	}
+	return id
+}
+
 func DecodeHandle(op operation.Operation) (Handle, error) {
 	s, err := operation.DecodeRemoteJobState(op)
 	if err != nil {
@@ -228,7 +372,13 @@ func DecodeHandle(op operation.Operation) (Handle, error) {
 	}
 	var h Handle
 	err = json.Unmarshal(s.Handle, &h, json.RejectUnknownMembers(true))
-	if err != nil || h.Version != 1 || h.OperationID != op.ID || h.ParentID == "" || h.ChildID != ChildID(h.ParentID, op.ID) {
+	id := op.ID
+	if h.OperationID != id {
+		if plan, e := decodePlan(op.ID, s.Plan); e == nil && plan.Action == "continue" && plan.ParentID == h.ParentID {
+			id = plan.Handle
+		}
+	}
+	if err != nil || h.Version != 1 || h.OperationID != id || h.ParentID == "" || h.ChildID != ChildID(h.ParentID, id) {
 		return Handle{}, fmt.Errorf("invalid subagent handle")
 	}
 	if h.Finish != nil {
@@ -289,6 +439,14 @@ func ValidateWorkers(templates map[string]Template) error {
 	}
 	return nil
 }
+func (l ChildLink) InitialInputs(c ChildConfig) []inbox.Input {
+	inputs := []inbox.Input{c.InitialInput()}
+	if l.Continuation != nil {
+		inputs = append(inputs, *l.Continuation)
+	}
+	return inputs
+}
+
 func (c ChildConfig) InitialInput() inbox.Input {
 	text := c.Task
 	if c.Brief != nil {

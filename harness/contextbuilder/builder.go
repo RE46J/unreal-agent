@@ -80,16 +80,19 @@ type builder struct {
 	lastInput                 int64
 	lastInputKnown            bool
 	lastEstimate              requestEstimate
-	historyModel              string
-	pendingRuntime            *sessionstore.ContextRecord
-	pendingReceipts           map[string]llm.ToolResult
-	pendingOrder              []string
-	receiptSent               map[string]bool
-	receiptInfo               map[string]receiptInfo
-	callInfo                  map[string]receiptInfo
-	turnEstimates             map[session.TurnID]requestEstimate
-	legacyPeerFormat          bool
-	lastPeer                  struct {
+	// Per provider: reported input against this builder's estimate on completed
+	// requests. It sizes rebuilds only, never admission.
+	calibration      map[string]*estimateCalibration
+	historyModel     string
+	pendingRuntime   *sessionstore.ContextRecord
+	pendingReceipts  map[string]llm.ToolResult
+	pendingOrder     []string
+	receiptSent      map[string]bool
+	receiptInfo      map[string]receiptInfo
+	callInfo         map[string]receiptInfo
+	turnEstimates    map[session.TurnID]requestEstimate
+	legacyPeerFormat bool
+	lastPeer         struct {
 		value  inbox.PeerMessage
 		text   string
 		legacy bool

@@ -328,14 +328,22 @@ func (s *Store) ChildViewOperation(ctx context.Context, id session.ID, c *ChildV
 	return childOperationValue(id, oid, values)
 }
 
-func (s *Store) openChildViewPrefix(id session.ID, c *ChildViewCursor) (*os.File, error) {
+// ErrChildViewConverted means the archive switched formats after indexing.
+// Recheck the new record and its lineage before using any positions.
+var ErrChildViewConverted = fmt.Errorf("child archive format changed")
+
+func (s *Store) openChildViewPrefix(id session.ID, c *ChildViewCursor) (RecordFile, error) {
 	f, err := s.OpenRecord(id)
 	if err != nil {
 		return nil, err
 	}
 	info, err := f.Stat()
 	if err == nil && !c.log.matches(info) {
-		err = fmt.Errorf("child %q record prefix changed", id)
+		if c.log.file != nil && isGzip(c.log.file) != isGzip(info) {
+			err = ErrChildViewConverted
+		} else {
+			err = fmt.Errorf("child %q record prefix changed", id)
+		}
 	}
 	if err != nil {
 		f.Close()
@@ -344,14 +352,14 @@ func (s *Store) openChildViewPrefix(id session.ID, c *ChildViewCursor) (*os.File
 	return f, nil
 }
 
-func (c *ChildViewCursor) readRecord(ctx context.Context, f *os.File, pos childRecordPosition) ([]byte, error) {
+func (c *ChildViewCursor) readRecord(ctx context.Context, f RecordFile, pos childRecordPosition) ([]byte, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
 	return readChildRecord(f, pos, &c.lastRead)
 }
 
-func (c *ChildViewCursor) operationsAt(ctx context.Context, f *os.File, pos childOperationPosition) ([]operation.Operation, error) {
+func (c *ChildViewCursor) operationsAt(ctx context.Context, f RecordFile, pos childOperationPosition) ([]operation.Operation, error) {
 	line, err := c.readRecord(ctx, f, pos.childRecordPosition)
 	if err != nil {
 		return nil, err
@@ -368,7 +376,7 @@ func childOperationValue(id session.ID, oid operation.ID, values []operation.Ope
 	return operation.Operation{}, fmt.Errorf("child %q operation position changed for %q", id, oid)
 }
 
-func readChildRecord(f *os.File, pos childRecordPosition, read *int64) ([]byte, error) {
+func readChildRecord(f RecordFile, pos childRecordPosition, read *int64) ([]byte, error) {
 	line := make([]byte, pos.size)
 	n, err := f.ReadAt(line, pos.offset)
 	*read += int64(n)

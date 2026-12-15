@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"slices"
 	"time"
 
@@ -24,110 +23,87 @@ import (
 // It does not borrow the writer's state and works for archived Sessions.
 // Call Close when done. Do not use the view concurrently with Close.
 type RecordQueryView struct {
-	ID             session.ID
-	file           *os.File
-	size           int64
-	inherited      sessionstore.Sequence
-	items          []recordQueryItem
-	configurations []sessionstore.Sequence
-	operations     []recordQueryOperation
-	positions      map[operation.ID]int
-	checkpoints    []recordQueryCheckpoint
+	ID        session.ID
+	file      RecordFile
+	positions map[operation.ID]int
+	index     recordQueryIndex
 }
 
-type recordQuerySpan struct{ offset, size int64 }
+// Only these identity fields and spans go into the sidecar. The operation
+// position map is reconstructed in initial-operation order when needed.
+type recordQueryIndex struct {
+	Size           int64
+	Inherited      sessionstore.Sequence
+	Items          []recordQueryItem
+	Configurations []sessionstore.Sequence
+	Operations     []recordQueryOperation
+	Checkpoints    []recordQueryCheckpoint
+	ConfigHandle   operation.ID
+	ConfigParent   session.ID
+}
+
+type recordQuerySpan struct{ Offset, Size int64 }
 
 // Operation members share a record with other payloads. Keep their exact
 // subranges so a later read never decodes sibling operations from a receipt.
 func (s *recordQuerySpan) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
 	data, err := dec.ReadValue()
 	if err == nil {
-		s.size = int64(len(data))
-		s.offset = dec.InputOffset() - s.size
+		s.Size = int64(len(data))
+		s.Offset = dec.InputOffset() - s.Size
 	}
 	return err
 }
 
 func (s recordQuerySpan) value(line []byte) []byte {
-	return line[s.offset : s.offset+s.size]
+	return line[s.Offset : s.Offset+s.Size]
 }
 
-func (s recordQuerySpan) reader(f *os.File) *io.SectionReader {
-	return io.NewSectionReader(f, s.offset, s.size)
+func (s recordQuerySpan) reader(f io.ReaderAt) *io.SectionReader {
+	return io.NewSectionReader(f, s.Offset, s.Size)
 }
 
 type recordQueryItem struct {
-	recordQuerySpan
-	at          time.Time
-	checkAccess bool
+	Span        recordQuerySpan
+	At          time.Time
+	CheckAccess bool
+	Kinds       recordKinds
+	Handles     []operation.ID // empty means use the containing Session's handle
 }
 
 type recordQueryOperation struct {
-	id      operation.ID
-	typ     operation.Type
-	version operation.Version
-	status  operation.Status
-	span    recordQuerySpan
-	intent  sessionstore.Sequence // nonzero for an initializing input
-	at      time.Time
+	ID      operation.ID
+	Type    operation.Type
+	Version operation.Version
+	Status  operation.Status
+	Span    recordQuerySpan
+	Intent  sessionstore.Sequence // nonzero for an initializing input
+	At      time.Time
+	Handle  operation.ID
+	Start   bool
 }
 
 type recordQueryCheckpoint struct {
-	recordQuerySpan
-	position int
-	at       time.Time
+	Span     recordQuerySpan
+	Position int
+	At       time.Time
 }
 
 func (s *Store) OpenRecordQuery(ctx context.Context, id session.ID) (*RecordQueryView, error) {
-	if err := context.Cause(ctx); err != nil {
-		return nil, err
-	}
-	f, err := s.OpenRecord(id)
-	if err != nil {
-		return nil, err
-	}
-	view, err := indexRecordQuery(ctx, id, f)
-	if err != nil {
-		f.Close()
-	}
+	view, _, err := s.SelectRecordQuery(ctx, id, true, record.Query{}, "")
 	return view, err
 }
 
 func (v *RecordQueryView) Close() error { return v.file.Close() }
 
-func indexRecordQuery(ctx context.Context, id session.ID, f *os.File) (*RecordQueryView, error) {
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	v := &RecordQueryView{ID: id, file: f, positions: make(map[operation.ID]int)}
-	head := newHistoryHead()
-	prefix, err := readCommittedFile(ctx, id, f, info, appendCursor{}, nil,
-		func(_ session.Session, log io.Reader) error {
-			var err error
-			v.inherited, err = analysisForkBoundary(ctx, log)
-			return err
-		}, func(line []byte, offset int64) error {
-			if err := v.indexRecord(&head, line, offset); err != nil {
-				return fmt.Errorf("Session %q record at byte %d: %w", id, offset, err)
-			}
-			return nil
-		}, nil)
-	if err != nil {
-		return nil, err
-	}
-	v.size = prefix.offset
-	return v, nil
-}
-
 // RawItem returns the canonical line and whether its Host payload must be
 // decoded for the caller's instruction-source permission check.
 func (v *RecordQueryView) RawItem(seq sessionstore.Sequence) (*io.SectionReader, bool, error) {
-	if seq == 0 || seq > sessionstore.Sequence(len(v.items)) {
+	if seq == 0 || seq > sessionstore.Sequence(len(v.index.Items)) {
 		return nil, false, fs.ErrNotExist
 	}
-	i := v.items[seq-1]
-	return i.reader(v.file), i.checkAccess, nil
+	i := v.index.Items[seq-1]
+	return i.Span.reader(v.file), i.CheckAccess, nil
 }
 
 // Item returns one typed item and its exact canonical line (including LF).
@@ -144,14 +120,14 @@ func (v *RecordQueryView) readItem(seq sessionstore.Sequence, line *io.SectionRe
 	if err != nil {
 		return sessionstore.Item{}, nil, err
 	}
-	item, err := decodeIndexedItem(data[:len(data)-1], seq, v.inherited)
+	item, err := decodeIndexedItem(data[:len(data)-1], seq, v.index.Inherited)
 	return item, data, err
 }
 
 // WalkConfigurations visits configuration values in item order, including
 // inherited records. Bytes are only valid for the duration of the callback.
 func (v *RecordQueryView) WalkConfigurations(ctx context.Context, visit func(jsontext.Value)) error {
-	for _, seq := range v.configurations {
+	for _, seq := range v.index.Configurations {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
@@ -166,14 +142,24 @@ func (v *RecordQueryView) WalkConfigurations(ctx context.Context, visit func(jso
 
 // WalkItems decodes one item at a time, after applying the timestamp bounds.
 func (v *RecordQueryView) WalkItems(ctx context.Context, selectItem func(time.Time) bool, visit func(sessionstore.Item, []byte) error) error {
-	for n, i := range v.items {
+	return v.walkItems(ctx, func(i recordQueryItem) bool { return selectItem(i.At) }, visit)
+}
+
+// WalkMatchingItems only prunes by metadata. Text and permission checks
+// still run against the original canonical payload in the caller.
+func (v *RecordQueryView) WalkMatchingItems(ctx context.Context, q record.Query, handle operation.ID, visit func(sessionstore.Item, []byte) error) error {
+	return v.walkItems(ctx, func(i recordQueryItem) bool { return i.matches(q, handle) }, visit)
+}
+
+func (v *RecordQueryView) walkItems(ctx context.Context, selectItem func(recordQueryItem) bool, visit func(sessionstore.Item, []byte) error) error {
+	for n, i := range v.index.Items {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		if !selectItem(i.at) {
+		if !selectItem(i) {
 			continue
 		}
-		item, data, err := v.readItem(sessionstore.Sequence(n+1), i.reader(v.file))
+		item, data, err := v.readItem(sessionstore.Sequence(n+1), i.Span.reader(v.file))
 		if err != nil {
 			return err
 		}
@@ -189,18 +175,18 @@ func (v *RecordQueryView) WalkItems(ctx context.Context, selectItem func(time.Ti
 func (v *RecordQueryView) WalkOperations(ctx context.Context, selectOp func(operation.ID, operation.Type, operation.Status, time.Time) bool,
 	visit func(operation.Operation, time.Time) error,
 ) error {
-	for _, op := range v.operations {
+	for _, op := range v.index.Operations {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		if !selectOp(op.id, op.typ, op.status, op.at) {
+		if !selectOp(op.ID, op.Type, op.Status, op.At) {
 			continue
 		}
 		value, err := v.readOperation(op)
 		if err != nil {
 			return err
 		}
-		if err := visit(value, op.at); err != nil {
+		if err := visit(value, op.At); err != nil {
 			return err
 		}
 	}
@@ -212,18 +198,18 @@ func (v *RecordQueryView) Operation(id operation.ID) (operation.Operation, error
 	if !ok {
 		return operation.Operation{}, fs.ErrNotExist
 	}
-	return v.readOperation(v.operations[pos])
+	return v.readOperation(v.index.Operations[pos])
 }
 
 func (v *RecordQueryView) readOperation(op recordQueryOperation) (operation.Operation, error) {
-	if op.intent != 0 {
-		item, _, err := v.Item(op.intent)
+	if op.Intent != 0 {
+		item, _, err := v.Item(op.Intent)
 		if err != nil {
 			return operation.Operation{}, err
 		}
 		return sessionstore.DecodeOperationIntent(item.Data.(inbox.Input))
 	}
-	data, err := readRecordSection(op.span.reader(v.file))
+	data, err := readRecordSection(op.Span.reader(v.file))
 	if err != nil {
 		return operation.Operation{}, err
 	}
@@ -235,17 +221,17 @@ func (v *RecordQueryView) readOperation(op recordQueryOperation) (operation.Oper
 }
 
 func (v *RecordQueryView) RawOperation(id operation.ID, offset int64) (*io.SectionReader, error) {
-	i, ok := slices.BinarySearchFunc(v.checkpoints, offset, func(c recordQueryCheckpoint, offset int64) int {
-		return cmp.Compare(c.offset, offset)
+	i, ok := slices.BinarySearchFunc(v.index.Checkpoints, offset, func(c recordQueryCheckpoint, offset int64) int {
+		return cmp.Compare(c.Span.Offset, offset)
 	})
 	if ok {
-		if v.operations[v.checkpoints[i].position].id != id {
+		if v.index.Operations[v.index.Checkpoints[i].Position].ID != id {
 			return nil, fs.ErrNotExist
 		}
-		return v.checkpoints[i].reader(v.file), nil
+		return v.index.Checkpoints[i].Span.reader(v.file), nil
 	}
 	var previous [1]byte
-	if offset >= 0 && offset < v.size {
+	if offset >= 0 && offset < v.index.Size {
 		if offset == 0 {
 			return nil, fs.ErrNotExist
 		}
@@ -262,13 +248,13 @@ func (v *RecordQueryView) RawOperation(id operation.ID, offset int64) (*io.Secti
 // WalkCheckpoints visits raw checkpoints in canonical byte order. Latest
 // operation attribution can be resolved separately using the same prefix.
 func (v *RecordQueryView) WalkCheckpoints(ctx context.Context, visit func(record.Address, operation.Type, time.Time, *io.SectionReader) error) error {
-	for _, c := range v.checkpoints {
+	for _, c := range v.index.Checkpoints {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		op := v.operations[c.position]
-		a := record.Address{Kind: record.OperationCheckpoint, Session: string(v.ID), Operation: string(op.id), Offset: c.offset}
-		if err := visit(a, op.typ, c.at, c.reader(v.file)); err != nil {
+		op := v.index.Operations[c.Position]
+		a := record.Address{Kind: record.OperationCheckpoint, Session: string(v.ID), Operation: string(op.ID), Offset: c.Span.Offset}
+		if err := visit(a, op.Type, c.At, c.Span.reader(v.file)); err != nil {
 			return err
 		}
 	}

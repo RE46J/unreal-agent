@@ -17,7 +17,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/tool"
 )
 
-func TestRestoredEndedNoticeStartsBackgroundTurnAndYieldsToUser(t *testing.T) {
+func TestRestoredEndedNoticeKeepsRunningAndReadsUserAtBatch(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		run := newStopTestRun(t, 0)
 		peer, _ := json.Marshal(inbox.PeerMessage{Version: 1, Sender: "child", Target: "session-1", Handle: "h", Kind: "ended", Text: "Child h stopped because Unreal Agent restarted."})
@@ -28,7 +28,7 @@ func TestRestoredEndedNoticeStartsBackgroundTurnAndYieldsToUser(t *testing.T) {
 			storedItem(4, sessionstore.ItemInput, inbox.Input{ID: "restarted:h", Kind: inbox.InputPeer, Payload: peer}),
 		}
 		run.start(t)
-		if len(run.calls) != 1 || !run.current.backgroundTurn {
+		if len(run.calls) != 1 || !strings.Contains(requestDump(t, run.calls[0].request), "Child h stopped") {
 			t.Fatal("restored ended message did not wake a background turn")
 		}
 		options := run.current.dependencies.LLM.(*fakeAdapter).requestOptionsSnapshot()[0]
@@ -36,10 +36,7 @@ func TestRestoredEndedNoticeStartsBackgroundTurnAndYieldsToUser(t *testing.T) {
 			t.Fatal(err)
 		}
 		run.input(t, externalEvent(t, 1, "user", "answer me first"))
-		if len(run.calls) != 2 || run.calls[0].ctx.Err() == nil || run.current.backgroundTurn {
-			t.Fatal("user input did not replace the restored background turn")
-		}
-		run.respond(t, 1, textResponse("answered"))
+		assertBatchInputOnce(t, run, options, "answer me first")
 	})
 }
 
@@ -75,55 +72,59 @@ func TestStopMainAndSubCancelSeparateOperations(t *testing.T) {
 	}
 }
 
-func TestForegroundChildWaitYieldsToUserInput(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		run := newStopTestRun(t, 0)
-		run.start(t)
-		run.input(t, externalEvent(t, 0, "delegate", "delegate the work"))
-		if run.current.backgroundTurn {
-			t.Fatal("the test must start a foreground turn")
-		}
-		options := run.current.dependencies.LLM.(*fakeAdapter).requestOptionsSnapshot()[0]
-		if err := options.BeginTools(run.calls[0].ctx, true); err != nil {
-			t.Fatal(err)
-		}
-		run.input(t, externalEvent(t, 1, "steering", "answer this first"))
-		if run.calls[0].ctx.Err() == nil || len(run.calls) != 2 {
-			t.Fatal("child wait was not interrupted and replaced by a user turn")
-		}
-		if !strings.Contains(requestDump(t, run.calls[1].request), "answer this first") || run.current.backgroundTurn || run.current.waitingForChildren {
-			t.Fatal("replacement turn did not carry the user's input or retained wait state")
-		}
-		run.respond(t, 1, textResponse("Answered."))
-		run.input(t, stopInput(t, "stop", inbox.StopWhenIdle))
-		run.assertStopped(t)
-	})
+func TestChildWaitReadsUserAtBatch(t *testing.T) {
+	for _, when := range []string{"before bridge", "before wait", "during wait"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				run := newStopTestRun(t, 0)
+				run.start(t)
+				run.input(t, externalEvent(t, 0, "task", "delegate"))
+				opt := run.current.dependencies.LLM.(*fakeAdapter).requestOptionsSnapshot()[0]
+				begin := func(waiting bool) {
+					t.Helper()
+					if err := opt.BeginTools(run.calls[0].ctx, waiting); err != nil {
+						t.Fatal("tool rendezvous failed", err)
+					}
+				}
+				if when != "before bridge" {
+					begin(false)
+				}
+				if when == "during wait" {
+					begin(true)
+				}
+				run.input(t, externalEvent(t, 1, "queued", "answer first"))
+				if when == "before bridge" {
+					begin(false)
+				}
+				if when != "during wait" {
+					begin(true)
+				}
+				assertBatchInputOnce(t, run, opt, "answer first")
+			})
+		})
+	}
 }
 
-func TestChildWaitImmediatelyYieldsToAlreadyQueuedUserInput(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		run := newStopTestRun(t, 0)
-		run.start(t)
-		run.input(t, externalEvent(t, 0, "task", "delegate"))
-		opt := run.current.dependencies.LLM.(*fakeAdapter).requestOptionsSnapshot()[0]
-		if err := opt.BeginTools(run.calls[0].ctx, false); err != nil {
-			t.Fatal(err)
-		}
-		run.input(t, externalEvent(t, 1, "queued", "answer first"))
-		if len(run.calls) != 1 {
-			t.Fatal("foreground turn was interrupted before waiting")
-		}
-		if err := opt.BeginTools(run.calls[0].ctx, true); err == nil {
-			t.Fatal("wait accepted despite pending user input")
-		}
-		synctest.Wait()
-		synctest.Sleep(2 * slurpIdleTimeout)
-		synctest.Wait()
-		if run.calls[0].ctx.Err() == nil || len(run.calls) != 2 || !strings.Contains(requestDump(t, run.calls[1].request), "answer first") {
-			t.Fatal("queued input did not immediately interrupt the wait")
-		}
-		run.respond(t, 1, textResponse("answered"))
-	})
+func assertBatchInputOnce(t *testing.T, run *stopTestRun, opt llm.RequestOptions, text string) {
+	t.Helper()
+	call := run.calls[0]
+	if call.ctx.Err() != nil || len(run.calls) != 1 || len(run.operations.cancels) != 0 {
+		t.Fatal("user input interrupted the active tool batch")
+	}
+	if got := run.store.appendedInputs; len(got) == 0 || !got[len(got)-1].Deferred || got[len(got)-1].Kind != inbox.InputExternal {
+		t.Fatalf("user input not queued immediately: %+v", got)
+	}
+	inputs, err := opt.Steering(call.ctx)
+	if err != nil || !slices.Equal(inputs, []llm.BatchInput{{Text: text}}) {
+		t.Fatalf("batch inputs = %+v, err=%v", inputs, err)
+	}
+	if again, err := opt.Steering(call.ctx); err != nil || len(again) != 0 {
+		t.Fatalf("input repeated: %+v, err=%v", again, err)
+	}
+	run.respond(t, 0, textResponse("answered"))
+	if len(run.calls) != 1 || run.current.pendingInputs() != 0 || len(run.store.appendedResponses) != 1 {
+		t.Fatal("batch did not finish in the original call")
+	}
 }
 
 func TestSteeredInputDoesNotInterruptALaterChildWaitOrStartAnotherTurn(t *testing.T) {

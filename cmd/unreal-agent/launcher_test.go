@@ -155,7 +155,7 @@ func (f *launcherFixture) start(o launchOptions) (*backgroundHost, error) {
 	return child, err
 }
 
-func (f *launcherFixture) run(ctx context.Context, args []string, attach func(context.Context, *gateway.Client, session.ID) error) error {
+func (f *launcherFixture) run(ctx context.Context, args []string, attach func(context.Context, *gateway.Client, session.ID, string) error) error {
 	args = append([]string{"--config", f.o.config}, args...)
 	return (launcher{start: f.start, attach: attach}).run(ctx, args, io.Discard)
 }
@@ -230,7 +230,7 @@ func TestLauncherDefaultNamedCreateAndHostReuse(t *testing.T) {
 			args = []string{name}
 			want = session.ID(name)
 		}
-		if err := f.run(t.Context(), args, func(ctx context.Context, c *gateway.Client, id session.ID) error {
+		if err := f.run(t.Context(), args, func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 			if id != want {
 				t.Fatalf("session %q != %q", id, want)
 			}
@@ -268,7 +268,7 @@ func TestLauncherDefaultNamedCreateAndHostReuse(t *testing.T) {
 func TestLauncherLiveDockDetachReattachStopAndRecoverAfterRestart(t *testing.T) {
 	f := newLauncherFixture(t)
 	var before host.View
-	if err := f.run(t.Context(), []string{"test"}, func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	if err := f.run(t.Context(), []string{"test"}, func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		keys := make(chan tui.Key, 4)
 		out := &credentialOutput{}
 		done := make(chan error, 1)
@@ -289,7 +289,7 @@ func TestLauncherLiveDockDetachReattachStopAndRecoverAfterRestart(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.run(t.Context(), []string{"test"}, func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	if err := f.run(t.Context(), []string{"test"}, func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		v, err := c.Inspect(ctx, id, 0, 128)
 		if err != nil || v.Generation != before.Generation || responseCount(v) != 1 {
 			t.Fatal("reattach lost conversation", err)
@@ -303,7 +303,7 @@ func TestLauncherLiveDockDetachReattachStopAndRecoverAfterRestart(t *testing.T) 
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.run(t.Context(), []string{"test"}, func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	if err := f.run(t.Context(), []string{"test"}, func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		v, err := c.Inspect(ctx, id, 0, 128)
 		if err != nil || !v.Running || v.Generation == before.Generation || responseCount(v) != 1 {
 			t.Fatal("stopped session did not resume", err)
@@ -319,7 +319,7 @@ func TestLauncherLiveDockDetachReattachStopAndRecoverAfterRestart(t *testing.T) 
 	case <-time.After(5 * time.Second):
 		t.Fatal("test Host did not stop")
 	}
-	if err := f.run(t.Context(), []string{"test"}, func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	if err := f.run(t.Context(), []string{"test"}, func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		v, err := c.Inspect(ctx, id, 0, 128)
 		if err != nil || !v.Running || v.Generation == before.Generation || responseCount(v) != 1 {
 			t.Fatal("saved session did not recover after restart", err)
@@ -344,7 +344,7 @@ func TestLauncherConcurrentStartupAndSameSessionConverge(t *testing.T) {
 	l := launcher{start: func(o launchOptions) (*backgroundHost, error) {
 		once.Do(func() { close(entered); <-release })
 		return f.start(o)
-	}, attach: func(context.Context, *gateway.Client, session.ID) error { return nil }}
+	}, attach: func(context.Context, *gateway.Client, session.ID, string) error { return nil }}
 	done := make(chan error, 3)
 	go func() { done <- l.run(t.Context(), []string{"--config", f.o.config, "test"}, io.Discard) }()
 	<-entered
@@ -389,7 +389,7 @@ func TestLauncherStaleSocketAndNonSocketProtection(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			err := f.run(t.Context(), []string{"test"}, func(context.Context, *gateway.Client, session.ID) error { return nil })
+			err := f.run(t.Context(), []string{"test"}, func(context.Context, *gateway.Client, session.ID, string) error { return nil })
 			if kind == "stale" {
 				if err != nil || f.starts.Load() != 1 {
 					t.Fatal(err)
@@ -421,7 +421,7 @@ func TestLauncherMissingConfigAuthAndStartupFailure(t *testing.T) {
 				f.config.Runtime.Version = 99
 				f.writeConfig(t)
 			}
-			err := f.run(t.Context(), nil, func(context.Context, *gateway.Client, session.ID) error {
+			err := f.run(t.Context(), nil, func(context.Context, *gateway.Client, session.ID, string) error {
 				t.Error("failed startup entered TUI")
 				return nil
 			})
@@ -531,7 +531,7 @@ func TestLauncherCanceledStartupLeavesBackgroundHostAlive(t *testing.T) {
 			cancel()
 			return child, err
 		},
-		attach: func(context.Context, *gateway.Client, session.ID) error {
+		attach: func(context.Context, *gateway.Client, session.ID, string) error {
 			t.Error("canceled launch entered TUI")
 			return nil
 		},
@@ -542,7 +542,7 @@ func TestLauncherCanceledStartupLeavesBackgroundHostAlive(t *testing.T) {
 	client := gateway.NewClient(f.o.socket)
 	defer client.Close()
 	waitInteractiveContext(t, func(ctx context.Context) bool { return probeHost(ctx, client) == nil })
-	if err = f.run(t.Context(), []string{"test"}, func(context.Context, *gateway.Client, session.ID) error { return nil }); err != nil {
+	if err = f.run(t.Context(), []string{"test"}, func(context.Context, *gateway.Client, session.ID, string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	if f.starts.Load() != 1 || f.calls.Load() != 0 {
@@ -552,7 +552,7 @@ func TestLauncherCanceledStartupLeavesBackgroundHostAlive(t *testing.T) {
 
 func TestLauncherForeignWriterErrorPreservesTypedCause(t *testing.T) {
 	f := newLauncherFixture(t)
-	if err := f.run(t.Context(), []string{"other"}, func(context.Context, *gateway.Client, session.ID) error { return nil }); err != nil {
+	if err := f.run(t.Context(), []string{"other"}, func(context.Context, *gateway.Client, session.ID, string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
 	store, err := localfile.New(f.o.sessions)
@@ -567,7 +567,7 @@ func TestLauncherForeignWriterErrorPreservesTypedCause(t *testing.T) {
 	if _, err = store.Create(t.Context(), "test"); err != nil {
 		t.Fatal(err)
 	}
-	err = f.run(t.Context(), []string{"test"}, func(context.Context, *gateway.Client, session.ID) error {
+	err = f.run(t.Context(), []string{"test"}, func(context.Context, *gateway.Client, session.ID, string) error {
 		t.Error("acquired someone else's writer")
 		return nil
 	})

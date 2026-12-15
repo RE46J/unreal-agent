@@ -143,11 +143,12 @@ type Config struct {
 	WindowThresholdTokens, L2TargetTokens                         int64                  `json:",omitzero"`
 	PostRebuildRatio                                              float64                `json:",omitzero"`
 	RecentEventCount, ToolOutputExcerptChars, CacheRewarmMinutes  int                    `json:",omitzero"`
+	Roles                                                         map[string]RouteConfig `json:",omitempty"`
 	Routes                                                        map[string]RouteConfig `json:",omitempty"`
 }
 
-// RouteConfig overrides the common policy for a provider ID. Roles can in
-// turn override the provider's policy. Nil fields inherit the enclosing value.
+// RouteConfig overrides the enclosing policy. Roles can in turn override the
+// provider's policy. Nil fields inherit the enclosing value.
 type RouteConfig struct {
 	FallbackWindow, InputBudget, ResponseReserve, ProtocolReserve *int64                 `json:",omitzero"`
 	WindowThresholdTokens, L2TargetTokens                         *int64                 `json:",omitzero"`
@@ -159,6 +160,26 @@ type RouteConfig struct {
 const WindowThreeLayer = "three-layer"
 
 const DefaultWindowThresholdTokens int64 = 200_000
+
+// ChildRoleThresholdTokens and ChildRoleRebuildRatio are the provider-neutral
+// default for a child Session's role (lead, worker, collector): a rebuild
+// right after it happens keeps about 50,000 reported tokens, and the next one
+// starts after another 170,000 reported tokens, so its reported input before
+// a rebuild is about 220,000. A provider or provider role setting overrides
+// them. The main Session has no role and keeps the common policy.
+const (
+	ChildRoleThresholdTokens int64   = 170_000
+	ChildRoleRebuildRatio    float64 = 50_000.0 / 170_000.0
+)
+
+var childRoles = []string{"lead", "worker", "collector"}
+
+func childRoleConfig() RouteConfig {
+	return RouteConfig{
+		WindowThresholdTokens: new(ChildRoleThresholdTokens),
+		PostRebuildRatio:      new(ChildRoleRebuildRatio),
+	}
+}
 
 func (c Config) Resolve() (Config, error) {
 	if c.Version == 0 {
@@ -201,6 +222,19 @@ func (c Config) Resolve() (Config, error) {
 	}
 	if err := c.validatePolicy(); err != nil {
 		return c, err
+	}
+	for role, overrides := range c.Roles {
+		if role == "" || overrides.Roles != nil {
+			return c, fmt.Errorf("Roles[%q]: expected a named role with policy fields", role)
+		}
+	}
+	// The provider-neutral child role defaults are checked like the common
+	// policy. A provider may still lower W below the default; its own entry and
+	// its own role entries carry the checks for that provider.
+	for _, role := range childRoles {
+		if err := c.ForRole("", role).validatePolicy(); err != nil {
+			return c, fmt.Errorf("Roles[%q]: %w", role, err)
+		}
 	}
 	for provider, route := range c.Routes {
 		if err := c.ForProvider(provider).validatePolicy(); err != nil {

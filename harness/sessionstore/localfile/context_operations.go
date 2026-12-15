@@ -33,7 +33,7 @@ func (o *contextObserver) operation(op operation.Operation, previous operation.S
 		job, _ = operation.DecodeRemoteJobState(op)
 		if plan, ok := decodeChildPlan(job); ok {
 			o.childOperation(op, previous, job, plan)
-			if plan.Action == "start" {
+			if plan.Action == "start" || plan.Action == "continue" {
 				o.queueChildReports(o.reports.ObserveOperation(op), false, false)
 				return // The child-completion wait uses the handle.
 			}

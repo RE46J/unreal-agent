@@ -108,6 +108,10 @@ func fakeCLI(scenario string, args []string) int {
 	}
 	if path := os.Getenv("CLAUDEAGENT_ARGS"); path != "" {
 		_ = os.WriteFile(path, []byte(strings.Join(args, "\n")), 0o600)
+		if counts, err := os.OpenFile(path+".launches", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			_, _ = counts.WriteString("launch\n")
+			_ = counts.Close()
+		}
 	}
 	resume := slices.Contains(args, "--resume")
 	if scenario == "login_delayed" {
@@ -151,6 +155,9 @@ func fakeCLI(scenario string, args []string) int {
 	}
 	user := f.next()
 	prompt, _ := user["message"].(map[string]any)["content"].(string)
+	if path := os.Getenv("CLAUDEAGENT_ARGS"); path != "" {
+		_ = os.WriteFile(path+".prompt", []byte(prompt), 0o600)
+	}
 	f.emit(map[string]any{"type": "system", "subtype": "init", "model": "claude-opus-5-5", "apiKeySource": "none", "session_id": "0000"})
 	if scenario == "stale" {
 		// Work Claude Code queued itself ends before it takes up the message.
@@ -179,6 +186,72 @@ func fakeCLI(scenario string, args []string) int {
 				break
 			}
 		}
+	case "keepalive":
+		// A cache keep-alive must refuse every tool it asks about and record
+		// nothing through the batch boundary.
+		input := map[string]any{"command": "echo hi"}
+		f.toolUse("toolu_keepalive", "Bash", input)
+		gate := f.ask("gate-keepalive", map[string]any{"subtype": "hook_callback", "callback_id": gateHook, "input": map[string]any{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": input, "tool_use_id": "toolu_keepalive"}})
+		if hookOutput(gate, "permissionDecision") != "deny" || hookOutput(gate, "permissionDecisionReason") != keepAliveDenied {
+			fmt.Fprintln(os.Stderr, "keep-alive gate did not deny the tool")
+			return 3
+		}
+		permission := f.ask("perm-keepalive", map[string]any{"subtype": "can_use_tool", "tool_name": "Bash", "input": input, "tool_use_id": "toolu_keepalive"})
+		if permission["behavior"] != "deny" || permission["message"] != keepAliveDenied {
+			fmt.Fprintln(os.Stderr, "keep-alive approval did not deny the tool")
+			return 4
+		}
+		f.toolResult("toolu_keepalive", keepAliveDenied, true)
+		if answer := f.batch("batch-keepalive", cwd, map[string]any{"tool_name": "Bash", "tool_input": input, "tool_use_id": "toolu_keepalive", "tool_response": keepAliveDenied}); len(answer) != 0 {
+			fmt.Fprintln(os.Stderr, "keep-alive batch was recorded")
+			return 5
+		}
+		f.step(50, 1000, 0, 3, "OK")
+		f.text("msg_keepalive", "OK")
+		f.result("OK")
+	case "reply":
+		// The forked reply path: Read is allowed at both gates, Write and
+		// Bash are refused, and the batch records nothing. Then one streamed
+		// step gives the answer its FirstTextMS a value to measure.
+		read := map[string]any{"file_path": "sample.txt"}
+		f.toolUse("toolu_reply_read", "Read", read)
+		gate := f.ask("gate-reply-read", map[string]any{"subtype": "hook_callback", "callback_id": gateHook, "input": map[string]any{"hook_event_name": "PreToolUse", "tool_name": "Read", "tool_input": read, "tool_use_id": "toolu_reply_read"}})
+		if hookOutput(gate, "permissionDecision") != "allow" {
+			fmt.Fprintln(os.Stderr, "reply gate did not allow Read")
+			return 3
+		}
+		perm := f.ask("perm-reply-read", map[string]any{"subtype": "can_use_tool", "tool_name": "Read", "input": read, "tool_use_id": "toolu_reply_read"})
+		if perm["behavior"] != "allow" {
+			fmt.Fprintln(os.Stderr, "reply approval did not allow Read")
+			return 4
+		}
+		f.toolResult("toolu_reply_read", "sample", false)
+		for i, name := range []string{"Write", "Bash"} {
+			id := "toolu_reply_" + name
+			input := map[string]any{"file_path": "sample.txt", "content": "x"}
+			if name == "Bash" {
+				input = map[string]any{"command": "echo hi"}
+			}
+			f.toolUse(id, name, input)
+			gate := f.ask(fmt.Sprintf("gate-reply-%d", i), map[string]any{"subtype": "hook_callback", "callback_id": gateHook, "input": map[string]any{"hook_event_name": "PreToolUse", "tool_name": name, "tool_input": input, "tool_use_id": id}})
+			if hookOutput(gate, "permissionDecision") != "deny" || hookOutput(gate, "permissionDecisionReason") != replyDenied {
+				fmt.Fprintln(os.Stderr, "reply gate did not deny "+name)
+				return 5
+			}
+			perm := f.ask(fmt.Sprintf("perm-reply-%d", i), map[string]any{"subtype": "can_use_tool", "tool_name": name, "input": input, "tool_use_id": id})
+			if perm["behavior"] != "deny" || perm["message"] != replyDenied {
+				fmt.Fprintln(os.Stderr, "reply approval did not deny "+name)
+				return 6
+			}
+			f.toolResult(id, replyDenied, true)
+		}
+		if answer := f.batch("batch-reply", cwd, map[string]any{"tool_name": "Read", "tool_input": read, "tool_use_id": "toolu_reply_read", "tool_response": "sample"}); len(answer) != 0 {
+			fmt.Fprintln(os.Stderr, "reply batch was recorded")
+			return 7
+		}
+		f.step(50, 1000, 0, 3, "answer")
+		f.text("msg_reply", "answer")
+		f.result("answer")
 	case "missing", "in_use", "in_use_delayed", "echo", "stale":
 		mode := "fresh"
 		if resume {

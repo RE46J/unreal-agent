@@ -136,6 +136,48 @@ func TestArchiveChildPreservesRecordsAssetsAndReaders(t *testing.T) {
 	}
 }
 
+func TestArchiveCanceledContinuationDoesNotReuseOldExecutorEnd(t *testing.T) {
+	ctx := t.Context()
+	s, err := New(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := ArchiveEntry{ChildID: "child", ParentID: "parent", OperationID: "start", Status: operation.StatusCanceled}
+	snapshot, err := s.Create(ctx, entry.ChildID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	end := sessionstore.EndRecord{EndedBy: "host_restart", EndedAt: snapshot.Session.CreatedAt}
+	if err := s.AppendHostRecord(ctx, entry.ChildID, sessionstore.HostRecord{Version: 1, Kind: sessionstore.HostEnded, End: &end}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := s.ArchiveChild(ctx, entry); err != nil || !ok {
+		t.Fatal(ok, err)
+	}
+	entry, err = s.ArchiveIndex(entry.ChildID)
+	if err != nil || !entry.EndedAt.Equal(end.EndedAt) {
+		t.Fatal(entry, err)
+	}
+	payload, err := json.Marshal(inbox.PeerMessage{Version: 1, Kind: "message", Sender: "parent", Target: "child", Handle: "start", Text: "continue", Rework: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AppendInput(ctx, entry.ChildID, inbox.Input{ID: "continue:next", Kind: inbox.InputPeer, Payload: payload}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateArchivedChild(ctx, entry, operation.StatusCanceled, 1); err != nil {
+		t.Fatal(err)
+	}
+	_, items, _, err := s.ReadSnapshot(ctx, entry.ChildID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ArchiveIndex(entry.ChildID)
+	if err != nil || got.Rework != 1 || !got.EndedAt.Equal(items[len(items)-1].RecordedAt) {
+		t.Fatalf("end = %v, want latest activity %v: %v", got.EndedAt, items[len(items)-1].RecordedAt, err)
+	}
+}
+
 func TestArchiveChildWaitsForExecutorLease(t *testing.T) {
 	s, entry, before := archiveFixture(t)
 	lease, err := s.AcquireWriter(entry.ChildID)

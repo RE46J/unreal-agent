@@ -27,7 +27,7 @@ func (s *Session) ContextCommand(ctx context.Context, generation string, inputID
 	decode := func(v any) error { return json.Unmarshal(cmd.Args, v, json.RejectUnknownMembers(true)) }
 	switch cmd.Action {
 	case contextstate.Show:
-		var args struct{}
+		var args contextstate.StateSelection
 		if err := decode(&args); err != nil {
 			return result, err
 		}

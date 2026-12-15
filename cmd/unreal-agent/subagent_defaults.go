@@ -9,6 +9,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/openaicodex"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/opencodego"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
@@ -128,10 +129,17 @@ func defaultSubagents(config serveConfiguration, chosen subagentModel, roleSetti
 	runtime := func(model string, effort llm.ReasoningEffort, prompt string) agentrunner.RuntimeIdentity {
 		selection := route
 		var claude *claudeagent.Config
+		var copilot *copilotagent.Config
 		if claudeagent.IsProvider(selection.Provider) {
 			claude = config.Providers[selection.Provider].Claude
 			if selection.Provider == config.Runtime.Provider.Provider {
 				claude = config.Runtime.Claude
+			}
+		}
+		if selection.Provider == copilotagent.ProviderID {
+			copilot = config.Providers[selection.Provider].Copilot
+			if selection.Provider == config.Runtime.Provider.Provider {
+				copilot = config.Runtime.Copilot
 			}
 		}
 		if selection.Provider == opencodego.ProviderID && chosen.Provider == opencodego.ProviderID && chosen.Roles == nil {
@@ -140,10 +148,12 @@ func defaultSubagents(config serveConfiguration, chosen subagentModel, roleSetti
 			model = chosen.Model
 		}
 		selection.Model.ID = model
-		return agentrunner.RuntimeIdentity{Version: 1, Provider: selection, Profile: profile.Default(), Workspace: config.Runtime.Workspace, SystemPrompt: prompt, ReasoningEffort: effort, Claude: claude}
+		return agentrunner.RuntimeIdentity{Version: 1, Provider: selection, Profile: profile.Default(), Workspace: config.Runtime.Workspace, SystemPrompt: prompt, ReasoningEffort: effort, Claude: claude, Copilot: copilot}
 	}
 	collectorID, collectorLevel := collectorModel, collectorEffort
-	claudeDefaults := config.SubagentDefaults != nil && claudeagent.IsProvider(route.Provider)
+	// A CLI route runs its own tools and takes the model and effort itself, so
+	// its built-in templates use that model for every role (U21, U34).
+	claudeDefaults := config.SubagentDefaults != nil && (claudeagent.IsProvider(route.Provider) || route.Provider == copilotagent.ProviderID)
 	if claudeDefaults {
 		collectorID, collectorLevel = model, effort
 	}

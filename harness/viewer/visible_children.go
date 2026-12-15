@@ -227,11 +227,17 @@ func (r ParentReader) childRead(ctx context.Context, id session.ID, scopeKey str
 		}
 		delete(c.parents, r.ParentID)
 	}()
-	n, path, err := c.indexed(ctx, owner, store, id, scope, topology)
-	if err != nil {
-		return err
+	for {
+		n, path, err := c.indexed(ctx, owner, store, id, scope, topology)
+		if err != nil {
+			return err
+		}
+		// A conversion can publish a new inode between indexing the child
+		// and opening its page or Operation. Revalidate lineage as well.
+		if err = consume(n, store, owner, path); !errors.Is(err, localfile.ErrChildViewConverted) {
+			return err
+		}
 	}
-	return consume(n, store, owner, path)
 }
 
 func (r ParentReader) visibleChild(ctx context.Context, id session.ID, scope string) (out childDisplay, err error) {

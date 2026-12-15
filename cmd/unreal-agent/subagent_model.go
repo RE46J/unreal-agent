@@ -13,6 +13,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/cmd/internal/agentrunner"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/opencodego"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
@@ -83,7 +84,7 @@ func (m *subagentModel) setRole(role string, choice subagentModelChoice) {
 
 func (m subagentModel) valid() bool {
 	legacy := m.Provider == "openai-codex" && m.Model == "" ||
-		(m.Provider == opencodego.ProviderID || m.Provider == claudeagent.ProviderID) && m.Model != ""
+		(m.Provider == opencodego.ProviderID || m.Provider == claudeagent.ProviderID || m.Provider == copilotagent.ProviderID) && m.Model != ""
 	if m.Version == 1 {
 		return legacy && m.Roles == nil
 	}

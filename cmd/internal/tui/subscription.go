@@ -18,23 +18,48 @@ func subscriptionWindows(s Snapshot, u UIState) []analysis.SubscriptionWindow {
 	}
 	usage := slices.Clone(s.SubscriptionUsage)
 	usage.Merge(u.Viewer.SubscriptionUsage)
-	return analysis.SubscriptionWindows(usage, u.Now)
+	return footerWindows(analysis.SubscriptionWindows(usage, u.Now))
+}
+
+// footerWindows keeps the windows the footer shows. The Copilot CLI route
+// records its premium requests as the month and nothing else, so a chat or
+// completion allowance an older record carried is left out here (U21, U32).
+func footerWindows(windows []analysis.SubscriptionWindow) []analysis.SubscriptionWindow {
+	out := windows[:0]
+	for _, w := range windows {
+		if w.Provider == "github-copilot" && w.Window != "monthly" {
+			continue
+		}
+		out = append(out, w)
+	}
+	return out
 }
 
 // subscriptionBar fits complete windows and shows a provider name once per
 // group, including when the first window of that provider does not fit. It
 // shows only what is left; reset times stay in the analysis view (2026-11-29).
+// A window whose seat has no cap says 無制限, one the turn could not read says
+// 不明, and an allowance that may be exceeded says 超過可 once it is used up.
 func subscriptionBar(windows []analysis.SubscriptionWindow, theme Theme, width int) line {
 	var out line
 	var provider string
 	for _, w := range windows {
-		if w.UsedPercent == nil && w.State != "stale" {
-			continue
-		}
 		label := subscriptionWindowLabel(w, theme)
-		text := label + " " + theme.symbol("—", "-")
-		if w.UsedPercent != nil {
+		var text string
+		switch {
+		case w.UsedPercent != nil:
 			text = fmt.Sprintf("%s %s%.0f%%", label, theme.symbol("残り", "left "), remainingPercent(*w.UsedPercent))
+			if w.Status == llm.SubscriptionOverageAllowed && remainingPercent(*w.UsedPercent) == 0 {
+				text += " " + theme.symbol("超過可", "overage ok")
+			}
+		case w.State == "stale":
+			text = label + " " + theme.symbol("—", "-")
+		case w.Status == llm.SubscriptionUnlimited:
+			text = label + " " + theme.symbol("無制限", "unlimited")
+		case w.Status == llm.SubscriptionUnknown && !w.ObservedAt.IsZero():
+			text = label + " " + theme.symbol("不明", "unknown")
+		default:
+			continue
 		}
 		if w.Provider != provider {
 			text = analysis.SubscriptionProviderName(w.Provider) + " " + text

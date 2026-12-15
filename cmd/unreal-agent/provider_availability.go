@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 
 	"github.com/unreallabsai/unreal-agent/cmd/internal/agentrunner"
 	"github.com/unreallabsai/unreal-agent/harness/credential"
@@ -94,6 +95,13 @@ func (a availabilityAdapter) Respond(ctx context.Context, request llm.Request, o
 		return loginResponse(modelcatalog.ProviderName(a.id) + " を利用できません。" + providerGuidance(a.id, reason.ProviderHint(a.id), "。/login で手順を確認し、ログイン後は /model refresh を実行してください") + "。"), nil
 	}
 	return a.Adapter.Respond(ctx, request, options)
+}
+
+func (a availabilityAdapter) Reply(ctx context.Context, req llm.ReplyRequest) (llm.ReplyResult, error) {
+	if replier, ok := a.Adapter.(llm.Replier); ok {
+		return replier.Reply(ctx, req)
+	}
+	return llm.ReplyResult{}, errors.ErrUnsupported
 }
 
 func (a availabilityAdapter) Idle(ctx context.Context, request llm.Request, options llm.RequestOptions) {

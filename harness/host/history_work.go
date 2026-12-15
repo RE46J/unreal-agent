@@ -152,6 +152,15 @@ func (s *Session) observeDisplay(item sessionstore.Item) {
 			}
 		}
 	case sessionstore.HostRecord:
+		if d.Kind == sessionstore.HostReply && d.Reply != nil && d.Reply.Text != "" {
+			// A reply is the agent's spoken answer, so it ends any folded
+			// background run like an agent message does.
+			e := displayEntry{role: "agent", body: true}
+			if first, _ := utf8.DecodeRuneInString(strings.TrimLeftFunc(d.Reply.Text, unicode.IsSpace)); first == '【' || displaytext.UnsafeRune(first) {
+				e.text = displaytext.Message(d.Reply.Text)
+			}
+			part(e)
+		}
 		if a := d.Activity; a != nil && a.Kind == llm.ActivityModelFailure {
 			part(displayEntry{role: "error"})
 		} else if a != nil && a.Kind == llm.ActivityFastUnsupported {

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/host"
+	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/opencodego"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
@@ -82,8 +83,8 @@ type childStart struct {
 
 type responseIdentity struct{ id, provider, model, effort string }
 type reviewEvidence struct {
-	decision   string
-	rejections int
+	decision                  string
+	rejections, continuations int
 }
 type operationTiming struct{ start, end time.Time }
 type sessionMetrics struct {
@@ -113,8 +114,29 @@ func newSessionMetrics(id session.ID) *sessionMetrics {
 	return &sessionMetrics{id: id, starts: map[string]childStart{}, reviews: map[string]reviewEvidence{}, times: map[operation.ID]operationTiming{}}
 }
 
+func (m *sessionMetrics) observeContinuation(op operation.Operation) {
+	if op.ToolName != "SubagentStart" || op.Status != operation.StatusReady {
+		return
+	}
+	state, _ := operation.DecodeRemoteJobState(op)
+	var plan struct{ Action, Handle string }
+	if json.Unmarshal(state.Plan.Data, &plan) == nil && plan.Action == "continue" {
+		review := m.reviews[plan.Handle]
+		review.decision = ""
+		review.continuations++
+		m.reviews[plan.Handle] = review
+	}
+}
+
 func (m *sessionMetrics) apply(item host.HistoryItem, active *sessionstore.RuntimeSelection) {
 	switch v := item.Data.(type) {
+	case inbox.Input:
+		if peer, err := v.DecodePeerMessage(); err == nil && peer.Kind == "message" && peer.Rework != 0 {
+			m.finish, m.endSource, m.ended = "", "", time.Time{}
+		}
+		if op, err := sessionstore.DecodeOperationIntent(v); err == nil {
+			m.observeContinuation(op)
+		}
 	case sessionstore.HostRecord:
 		if v.Kind == sessionstore.HostContext && v.Context != nil {
 			c := v.Context
@@ -218,6 +240,7 @@ func (m *sessionMetrics) apply(item host.HistoryItem, active *sessionstore.Runti
 		}
 	case sessionstore.ToolCallStatus:
 		for _, op := range v.Operations {
+			m.observeContinuation(op)
 			t := m.times[op.ID]
 			if t.start.IsZero() {
 				t.start = item.RecordedAt

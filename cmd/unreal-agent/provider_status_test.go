@@ -170,7 +170,7 @@ func TestCommonProviderStatusPreflightAndUnavailableSelection(t *testing.T) {
 				t.Fatal(err)
 			}
 			providers, err := modelExchange(t.Context(), client.Extension, modelRequest{Action: "model.providers", ID: "provider-status"})
-			if err != nil || len(providers.Providers) != 2 {
+			if err != nil || len(listedRoutes(t, providers.Providers)) != 2 {
 				t.Fatal("TUI missing supported providers", err)
 			}
 			for _, p := range providers.Providers {

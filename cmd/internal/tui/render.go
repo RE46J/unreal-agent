@@ -56,6 +56,9 @@ type UIState struct {
 	cache                 *bodyCache
 	index                 *renderIndex
 	collect               *conversationCache
+	displayNames          map[string]string
+	displayRouteMarks     map[string]string
+	splitConfig           displayConfig
 }
 
 type Frame struct {
@@ -93,6 +96,19 @@ func makeLayout(width, height int) layout {
 	w, h := max(0, min(width-1, 511)), max(0, min(height, 200))
 	l := layout{width: w, height: h, main: w, tiny: width < 50}
 	l.text = min(100, max(1, w-2))
+	return l
+}
+
+// applySplitWidths narrows a layout to Split: the conversation side keeps
+// the chat columns plus the 2 gutter columns, so l.main = chat + gap + 2,
+// l.text = chat and l.rail = work. The composer (which renders before the
+// body) reads this same layout, so its wrapping follows the chat width.
+// The screen width here is l.width, so chat+gap+work+5 == l.width.
+func applySplitWidths(l layout, c displayConfig) layout {
+	chat, gap, work, _ := resolveSplitWidths(l.width, c)
+	l.rail = work
+	l.main = chat + gap + 2
+	l.text = max(1, chat)
 	return l
 }
 func (l layout) gutter(label, seam string, text line) line {
@@ -772,13 +788,16 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 		return f
 	}
 	inputLayout := l
+	if view == ViewSplit {
+		inputLayout = applySplitWidths(l, u.splitConfig)
+	}
 	shortHint := ""
 	if height < 16 {
 		shortHint = "^C stop"
 		if u.Busy {
 			shortHint = "^C cancel waiting"
 		}
-		inputLayout.text = max(1, l.text-len(shortHint)-2)
+		inputLayout.text = max(1, inputLayout.text-len(shortHint)-2)
 	}
 	input, cy, cx, overflow, label := composer(s, u, inputLayout)
 	if shortHint != "" {
@@ -792,12 +811,7 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 		l.text = max(1, l.main-2)
 	}
 	if f.View == ViewSplit {
-		l.rail = max(34, min(44, width*3/10))
-		if width >= 160 {
-			l.rail = max(48, min(60, width*3/10))
-		}
-		l.main = l.width - l.rail - 3
-		l.text = min(100, max(1, l.main-2))
+		l = applySplitWidths(l, u.splitConfig)
 	}
 	// Chat is the conversation alone; children show in its one-line dock.
 	// The work pane belongs to Split.
@@ -939,7 +953,7 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 		if u.cache != nil {
 			topology.cards, topology.beads = u.cache.workCards(s, u)
 		} else {
-			topology.cards, topology.beads = buildWorkCards(s, u.Viewer, u.Now)
+			topology.cards, topology.beads = buildWorkCards(s, u.Viewer, u.Now, u.displayNames, u.displayRouteMarks)
 		}
 	}
 	if f.View == ViewOrchestration {

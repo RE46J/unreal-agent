@@ -2,6 +2,7 @@ package coordinator
 
 import (
 	"encoding/json/jsontext"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -132,6 +133,46 @@ func TestCoordinatorToolGraceExpiryWithoutResultsDoesNotStartTurn(t *testing.T) 
 		assertStopResult(t, run.calls[1].request, "A", string(operation.StatusCompleted))
 		assertStopResult(t, run.calls[1].request, "B", contextbuilder.ToolCallRunningPayload)
 	})
+}
+
+func TestReportTurnKeepsItsToolAndReadsUserOnce(t *testing.T) {
+	for _, when := range []string{"generating", "running tool"} {
+		t.Run(when, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				run := newToolGraceTestRun(t)
+				run.start(t)
+				run.input(t, progressPeerInput(t, "report", "ended", "review this result"))
+				send := func() { run.input(t, externalEvent(t, 1, "more", "additional task")) }
+				if when == "generating" {
+					send()
+					if run.calls[0].ctx.Err() != nil || len(run.calls) != 1 {
+						t.Fatal("user canceled the report turn")
+					}
+				}
+				run.respond(t, 0, toolGraceResponse("review"))
+				if when == "running tool" {
+					send()
+				}
+				if len(run.calls) != 2 || len(run.operations.adds) != 1 || len(run.operations.cancels) != 0 {
+					t.Fatal("next request did not preserve and dispatch the review exactly once")
+				}
+				assertStopResult(t, run.calls[1].request, "review", contextbuilder.ToolCallRunningPayload)
+				if strings.Count(requestDump(t, run.calls[1].request), "additional task") != 1 {
+					t.Fatal("missing or duplicated user input")
+				}
+				run.respond(t, 1, textResponse("answered"))
+				if run.current.pendingInputs() != 0 || len(run.calls) != 2 {
+					t.Fatal("user input started another request")
+				}
+				updateToolGraceCall(t, run, "review", operation.StatusCompleted)
+				if len(run.calls) != 3 || len(run.operations.adds) != 1 {
+					t.Fatal("lost or repeated the review")
+				}
+				assertStopResult(t, run.calls[2].request, "review", string(operation.StatusCompleted))
+				run.respond(t, 2, textResponse("reviewed"))
+			})
+		})
+	}
 }
 
 func TestCoordinatorInboxEndsToolGracePeriod(t *testing.T) {

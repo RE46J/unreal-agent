@@ -168,6 +168,9 @@ func (p *analysisProjection) updateChild(v contextstate.ChildUpdate) {
 			}
 		}
 	}
+	if v.Reopened {
+		delete(p.settled, v.Handle)
+	}
 	if _, settled := p.settled[v.Handle]; settled {
 		return
 	}

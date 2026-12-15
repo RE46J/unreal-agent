@@ -43,7 +43,7 @@ func runExecutableWithStreams(ctx context.Context, name string, args []string, s
 	// folders prints its listings for the terminal.
 	// Plain "unreal providers" and "unreal folders" remain positional launcher
 	// session names.
-	if name != "unreal" && len(args) != 0 && (args[0] == "providers" || args[0] == "folders") {
+	if name != "unreal" && len(args) != 0 && (args[0] == "providers" || args[0] == "folders" || args[0] == "archive") {
 		output = stdout
 	}
 	return runExecutable(ctx, name, args, output)

@@ -124,6 +124,9 @@ func (d deliveryObserver[T]) observePeer(peer inbox.PeerMessage) []operation.ID 
 	if peer.Kind != "ended" {
 		return nil
 	}
+	if peer.Attempt != "" {
+		return d.mark(nil, operation.ID(peer.Attempt))
+	}
 	delivered := d.mark(nil, operation.ID(peer.Handle))
 	if peer.ReportIncluded {
 		return delivered
@@ -152,7 +155,7 @@ func startState(op operation.Operation) (operation.RemoteJobState, bool) {
 	}
 	state, err := operation.DecodeRemoteJobState(op)
 	var plan struct{ Action string }
-	ok := err == nil && state.Plan.Type == "subagent" && json.Unmarshal(state.Plan.Data, &plan) == nil && plan.Action == "start"
+	ok := err == nil && state.Plan.Type == "subagent" && json.Unmarshal(state.Plan.Data, &plan) == nil && (plan.Action == "start" || plan.Action == "continue")
 	return state, ok
 }
 

@@ -315,7 +315,7 @@ func TestNormalHostOffersOpenCodeGoWithStoredKey(t *testing.T) {
 	t.Setenv("UA_TEST_OPENCODE_GO_MODELS", openCodeGoTestList(t))
 	f, cli := normalFixture(t, true, true)
 	storeKey(t, filepath.Join(os.Getenv("HOME"), ".local", "state", "unreal-agent", "credentials"), openCodeGoKey, "opencode-go-key-sensitive")
-	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		providers, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.providers", ID: id})
 		if err != nil {
 			t.Fatal(err)
@@ -326,11 +326,14 @@ func TestNormalHostOffersOpenCodeGoWithStoredKey(t *testing.T) {
 				found = p.Name == "OpenCode Go" && p.Availability == "available" && p.Tools
 			}
 		}
-		if !found || len(providers.Providers) != 3 {
+		if !found || len(listedRoutes(t, providers.Providers)) != 3 {
 			t.Fatal("OpenCode Go is not a provider of the Host", providers.Providers)
 		}
 		out, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.catalog", ID: id, Provider: opencodego.ProviderID, Refresh: true})
-		if err != nil || out.Catalog == nil || !out.Catalog.Available || len(out.Catalog.Models) != len(opencodego.OfferedModels()) {
+		// Job 4, section 3: latest mode (the default) drops superseded
+		// versions, so gpt-5.6-luna (below gpt-6-luna in tier gpt-*-luna)
+		// is gone; the count is the offered list minus the superseded.
+		if err != nil || out.Catalog == nil || !out.Catalog.Available || len(out.Catalog.Models) != len(opencodego.OfferedModels())-len(out.Catalog.Superseded) {
 			t.Fatal("catalog", err)
 		}
 		model, err := out.Catalog.FindSelection("deepseek-v4.1-flash")
@@ -386,10 +389,10 @@ func TestNormalHostFindsOpenCodeGoKeySavedLater(t *testing.T) {
 				found = p.Name == "OpenCode Go" && p.Availability == "available" && p.Tools
 			}
 		}
-		return len(out.Providers), found
+		return len(listedRoutes(t, out.Providers)), found
 	}
 	attached := 0
-	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		attached++
 		if n, found := offered(ctx, c, id, true); n != 2 || found {
 			t.Fatal("OpenCode Go appeared without its key", n)
@@ -402,7 +405,7 @@ func TestNormalHostFindsOpenCodeGoKeySavedLater(t *testing.T) {
 			t.Fatal("refresh did not find the saved key", n)
 		}
 		out, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.catalog", ID: id, Provider: opencodego.ProviderID})
-		if err != nil || out.Catalog == nil || !out.Catalog.Available || len(out.Catalog.Models) != len(opencodego.OfferedModels()) {
+		if err != nil || out.Catalog == nil || !out.Catalog.Available || len(out.Catalog.Models) != len(opencodego.OfferedModels())-len(out.Catalog.Superseded) {
 			t.Fatal("catalog", err)
 		}
 		if _, err = out.Catalog.FindSelection("deepseek-v4.1-flash"); err != nil {
@@ -421,7 +424,7 @@ func TestNormalHostFindsOpenCodeGoKeySavedLater(t *testing.T) {
 	if err := l.run(t.Context(), nil, io.Discard); err != nil {
 		t.Fatal(err)
 	}
-	l.attach = func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l.attach = func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		attached++
 		if n, found := offered(ctx, c, id, false); n != 3 || !found {
 			t.Fatal("the running Host lost OpenCode Go", n)

@@ -154,7 +154,7 @@ func TestSubagentCommandAcceptsOnlyTheHostCommand(t *testing.T) {
 	}
 }
 
-func TestSubagentWaitMarksTheExistingRendezvousInterruptible(t *testing.T) {
+func TestSubagentWaitReportsTransitionsOnExistingRendezvous(t *testing.T) {
 	for _, command := range []string{"unreal-agent subagent wait", "unreal-agent 'subagent' 'wait'", "timeout 590 '/opt/common/old/unreal' subagent wait --timeout 60s", "U=$(ls -td ~/.local/opt/unreal-agent-pilot/common/*/ | head -1)unreal; timeout 560 $U subagent wait H", "timeout 9m unreal-agent subagent wait", "unreal subagent wait H | cat", "printf subagent wait", "unreal-agent subagent start <<'EOF'\nsubagent wait\nEOF"} {
 		var flags []bool
 		opt := llm.RequestOptions{BeginTools: func(_ context.Context, waiting bool) error { flags = append(flags, waiting); return nil }}
@@ -179,7 +179,7 @@ func TestSubagentPromptNamesTheCommandAndRoles(t *testing.T) {
 		t.Fatal("prompt without subagents", got)
 	}
 	prompt := subagentPrompt(SubagentCLI{Binary: "/opt/unreal/bin/unreal", Socket: "/run/host.sock", Templates: []string{"lead", "worker-high"}})
-	for _, want := range []string{"Worker and collector templates started directly by the main Session run on the lead model and effort", "Send hands-on work through a lead"} {
+	for _, want := range []string{"Worker and collector templates you start directly use their own role's provider, model and effort", "Send hands-on work through a lead"} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("prompt lacks %q", want)
 		}

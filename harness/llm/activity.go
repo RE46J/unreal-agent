@@ -6,6 +6,13 @@ const (
 	ActivityModelFailure      = "model_failure"
 	ActivityFastUnsupported   = "fast_unsupported"
 	ActivitySubscriptionUsage = "subscription_usage"
+	// ActivityModelVersionRewrite records a child start whose saved model was
+	// a superseded version rewritten to the newest one at start time (Job 4,
+	// DESIGN section 4-a). The settings file itself is never rewritten.
+	ActivityModelVersionRewrite = "model_version_rewrite"
+	// ActivityModelVersionOld records a child start that kept a superseded
+	// model version because the setting is "all" (Job 4, DESIGN section 5).
+	ActivityModelVersionOld = "model_version_old"
 )
 
 // ActivityRecord contains timing and runtime metadata, never commands, file
@@ -32,6 +39,42 @@ type ActivityRecord struct {
 	Subscription []SubscriptionUsage `json:",omitzero"`
 	Fast         *bool               `json:",omitzero"`
 	Redaction    *ContextRedaction   `json:",omitzero"`
+	// VersionRewrite / VersionOld carry the Job 4 section 4-a/5 details: which
+	// setting supplied the model, the original and newest IDs, and the effort
+	// and fast before and after a rewrite. Handle is the child's start
+	// Operation ID, filled in where it becomes known.
+	VersionRewrite *ModelVersionRewrite `json:",omitzero"`
+	VersionOld     *ModelVersionOld     `json:",omitzero"`
+}
+
+// ModelVersionRewrite is ActivityModelVersionRewrite's payload. Source names
+// the setting that supplied the superseded model: "role worker", "template
+// worker-high", "inherited", or "role worker (lead)" for a worker bound below
+// a lead.
+type ModelVersionRewrite struct {
+	Source      string `json:"source"`
+	Handle      string `json:",omitzero"` // child start Operation ID (handle)
+	Provider    string `json:",omitzero"`
+	FromModel   string `json:"from_model"`
+	ToModel     string `json:"to_model"`
+	FromEffort  string `json:",omitzero"`
+	ToEffort    string `json:",omitzero"`
+	FromFast    *bool  `json:",omitzero"`
+	ToFast      *bool  `json:",omitzero"`
+	Template    string `json:",omitzero"` // start template name, when known
+	UsedModel   string `json:",omitzero"` // final model actually used
+	LatestModel string `json:",omitzero"`
+}
+
+// ModelVersionOld is ActivityModelVersionOld's payload: a child started on a
+// superseded version under the "all" setting.
+type ModelVersionOld struct {
+	Handle      string `json:",omitzero"` // child start Operation ID (handle)
+	Source      string `json:",omitzero"`
+	Provider    string `json:",omitzero"`
+	UsedModel   string `json:"used_model"`
+	LatestModel string `json:"latest_model"`
+	Template    string `json:",omitzero"`
 }
 
 // RequestUsage holds counters whose presence is known independently. Input is

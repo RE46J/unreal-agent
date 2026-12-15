@@ -37,7 +37,7 @@ func (s *Session) RecordShow(ctx context.Context, locator record.Locator, pageBy
 	}
 	ctx = s.WithExecutionPolicy(ctx)
 	var page record.Page
-	found, err := s.walkRecordLogs(ctx, session.ID(address.Session), func(log recordLog) (bool, error) {
+	found, err := s.walkRecordLogs(ctx, session.ID(address.Session), record.Query{}, func(log recordLog) (bool, error) {
 		content, err := s.recordContent(ctx, log, address)
 		if err != nil {
 			return false, err
@@ -80,23 +80,35 @@ type recordLog struct {
 // Traverse canonical start operations, including starts whose executors
 // ended and whose logs moved. An unrelated Session ID is not a capability.
 // A target limits the callback to that log and prefers its direct lineage.
-func (s *Session) walkRecordLogs(ctx context.Context, target session.ID, visit func(recordLog) (bool, error)) (bool, error) {
+func (s *Session) walkRecordLogs(ctx context.Context, target session.ID, query record.Query, visit func(recordLog) (bool, error)) (bool, error) {
+	// Archive entries and child configurations are routing hints only. Each hop must still appear
+	// in the parent index, in its latest canonical operation state.
+	route := make(map[session.ID]session.ID)
+	ancestor := target
+	for ancestor != "" && ancestor != s.ID && context.Cause(ctx) == nil {
+		parent := s.store.RecordParentHint(ancestor)
+		if parent == "" || route[parent] != "" {
+			break
+		}
+		route[parent] = ancestor
+		ancestor = parent
+	}
 	seen := make(map[session.ID]bool)
 	type child struct {
 		id     session.ID
 		handle operation.ID
 	}
 	prepare := func(id session.ID, handle operation.ID) ([]child, bool, error) {
-		raw, err := s.store.OpenRecordQuery(ctx, id)
+		raw, starts, err := s.store.SelectRecordQuery(ctx, id, target == "" || target == id, query, handle)
 		if err != nil {
 			if id != s.ID && errors.Is(err, fs.ErrNotExist) {
 				return nil, false, nil // a start may never have created an executor
 			}
 			return nil, false, err
 		}
-		defer raw.Close()
-		log := recordLog{RecordQueryView: raw, handle: handle}
-		if target == "" || target == id {
+		if raw != nil {
+			defer raw.Close()
+			log := recordLog{RecordQueryView: raw, handle: handle}
 			err := log.WalkConfigurations(ctx, func(raw jsontext.Value) {
 				var config struct {
 					Workspace   string
@@ -122,30 +134,19 @@ func (s *Session) walkRecordLogs(ctx context.Context, target session.ID, visit f
 			}
 		}
 		var children []child
-		var direct *child
-		err = raw.WalkOperations(ctx, func(_ operation.ID, typ operation.Type, _ operation.Status, _ time.Time) bool {
-			return typ == operation.TypeRemoteJob && direct == nil
-		}, func(op operation.Operation, _ time.Time) error {
-			p, ok := childArchivePlan(op)
-			if !ok || p.Action != "start" || p.ParentID != id {
-				return nil
+		for _, start := range starts {
+			c := child{identity.ChildID(id, start), start}
+			if c.id == target {
+				return []child{c}, false, nil
 			}
-			childID := identity.ChildID(id, op.ID)
-			if p.ChildID != "" && childID != p.ChildID {
-				return nil
+			children = append(children, c)
+			if c.id == route[id] || c.id == ancestor {
+				// Prefer the hint but don't lose the ordinary search when
+				// a chain is incomplete (e.g. a still-live intermediate).
+				children[0], children[len(children)-1] = c, children[0]
 			}
-			c := child{childID, op.ID}
-			if target == childID {
-				direct = &c
-			} else {
-				children = append(children, c)
-			}
-			return nil
-		})
-		if direct != nil {
-			children = []child{*direct}
 		}
-		return children, false, err
+		return children, false, nil
 	}
 	var walk func(session.ID, operation.ID) (bool, error)
 	walk = func(id session.ID, handle operation.ID) (bool, error) {
@@ -353,7 +354,7 @@ func originalUnavailable(err error) error {
 func (s *Session) RecordFind(ctx context.Context, query record.Query) ([]record.Match, error) {
 	ctx = s.WithExecutionPolicy(ctx)
 	var matches []record.Match
-	_, err := s.walkRecordLogs(ctx, "", func(log recordLog) (bool, error) {
+	_, err := s.walkRecordLogs(ctx, "", query, func(log recordLog) (bool, error) {
 		appendMatch := func(a record.Address, handle string, at time.Time, excerpt []byte, load func() (recordContent, error)) error {
 			if err := context.Cause(ctx); err != nil {
 				return err
@@ -387,7 +388,7 @@ func (s *Session) RecordFind(ctx context.Context, query record.Query) ([]record.
 			return nil
 		}
 		if query.Kind != record.OperationOutput && query.Kind != record.OperationCheckpoint && query.Kind != record.ContextIndex {
-			err := log.WalkItems(ctx, func(at time.Time) bool { return recordTimeMatches(query, at) },
+			err := log.WalkMatchingItems(ctx, query, log.handle,
 				func(item sessionstore.Item, raw []byte) error {
 					return findRecordItem(log, query, item, func(a record.Address, handle string, at time.Time, excerpt, captured []byte) error {
 						return appendMatch(a, handle, at, excerpt, func() (recordContent, error) {
@@ -403,8 +404,8 @@ func (s *Session) RecordFind(ctx context.Context, query record.Query) ([]record.
 			}
 		}
 		if query.Kind == "" || query.Kind == record.OperationOutput {
-			err := log.WalkOperations(ctx, func(id operation.ID, typ operation.Type, status operation.Status, at time.Time) bool {
-				return terminal(status) && recordTimeMatches(query, at) && log.possibleOperationHandle(query, id, typ)
+			err := log.WalkOperations(ctx, func(id operation.ID, _ operation.Type, status operation.Status, at time.Time) bool {
+				return terminal(status) && query.IncludesTime(at) && recordHandleMatches(query, string(log.OperationHandle(id, log.handle)), string(id))
 			}, func(op operation.Operation, at time.Time) error {
 				handle := operationRecordHandle(op, log.handle)
 				for _, stream := range operation.RecordStreams(op) {
@@ -422,26 +423,8 @@ func (s *Session) RecordFind(ctx context.Context, query record.Query) ([]record.
 			}
 		}
 		if query.Kind == "" || query.Kind == record.OperationCheckpoint {
-			handles := make(map[operation.ID]operation.ID)
-			err := log.WalkCheckpoints(ctx, func(a record.Address, typ operation.Type, at time.Time, raw *io.SectionReader) error {
-				id := operation.ID(a.Operation)
-				if !recordTimeMatches(query, at) || !log.possibleOperationHandle(query, id, typ) {
-					return nil
-				}
-				handle := log.handle
-				if typ == operation.TypeRemoteJob {
-					var known bool
-					if handle, known = handles[id]; !known {
-						// Checkpoints are attributed to the latest operation's
-						// handle, even when the selected checkpoint predates it.
-						op, err := log.Operation(id)
-						if err != nil {
-							return err
-						}
-						handle = operationRecordHandle(op, log.handle)
-						handles[id] = handle
-					}
-				}
+			err := log.WalkCheckpoints(ctx, func(a record.Address, _ operation.Type, at time.Time, raw *io.SectionReader) error {
+				handle := log.OperationHandle(operation.ID(a.Operation), log.handle)
 				return appendMatch(a, string(handle), at, []byte("operation"), func() (recordContent, error) {
 					return sectionRecord(raw), nil
 				})
@@ -469,16 +452,11 @@ func defaultRecordExcerpt(ctx context.Context, a record.Address, content recordC
 func recordMatches(q record.Query, a record.Address, handle string, at time.Time) bool {
 	return (q.Kind == "" || q.Kind == a.Kind) &&
 		recordHandleMatches(q, handle, a.Operation) &&
-		recordTimeMatches(q, at)
+		q.IncludesTime(at)
 }
 
 func recordHandleMatches(q record.Query, handle, id string) bool {
 	return q.Handle == "" || q.Handle == handle || q.Handle == id
-}
-
-func recordTimeMatches(q record.Query, at time.Time) bool {
-	return q.From.IsZero() && q.Before.IsZero() || !at.IsZero() &&
-		(q.From.IsZero() || !at.Before(q.From)) && (q.Before.IsZero() || at.Before(q.Before))
 }
 
 type recordMatchFunc func(record.Address, string, time.Time, []byte, []byte) error

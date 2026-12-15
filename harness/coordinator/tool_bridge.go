@@ -26,15 +26,14 @@ type bridgeReply struct {
 	batch    llm.ToolBatchContinuation
 }
 type bridgeRequest struct {
-	ctx                context.Context
-	origin             session.TurnID
-	response           llm.Response
-	reply              chan bridgeReply
-	begin              bool
-	waitingForChildren bool
-	steering           bool
-	mainBatch          bool
-	inputTokens        int64
+	ctx         context.Context
+	origin      session.TurnID
+	response    llm.Response
+	reply       chan bridgeReply
+	begin       bool
+	steering    bool
+	mainBatch   bool
+	inputTokens int64
 }
 
 func (current *coordinator) steeringRendezvous(ctx context.Context, origin session.TurnID) func(context.Context) ([]llm.BatchInput, error) {
@@ -135,8 +134,8 @@ func safeSteeringText(text string) string {
 }
 
 func (current *coordinator) beginToolRendezvous(ctx context.Context, origin session.TurnID) func(context.Context, bool) error {
-	return func(callCtx context.Context, waitingForChildren bool) error {
-		request := bridgeRequest{ctx: callCtx, origin: origin, reply: make(chan bridgeReply, 1), begin: true, waitingForChildren: waitingForChildren}
+	return func(callCtx context.Context, _ bool) error {
+		request := bridgeRequest{ctx: callCtx, origin: origin, reply: make(chan bridgeReply, 1), begin: true}
 		select {
 		case current.bridgeRequests <- request:
 		case <-ctx.Done():
@@ -170,9 +169,15 @@ type deferredInput struct {
 // Project in inbox order at a tool-batch or regular request boundary. A ready
 // notice contributes to scheduling only and has no model-visible text.
 func (current *coordinator) projectDeferredContext(batch bool) ([]llm.BatchInput, []record.Locator, error) {
+	if current.replyHoldsQueue() {
+		// The reply path is answering an input still in this queue. Deliver
+		// nothing so the working path cannot answer it too, and let the whole
+		// queue wait for the next boundary.
+		return nil, nil, nil
+	}
 	var inputs []llm.BatchInput
 	var records []record.Locator
-	var peers, quiet int
+	var peers, quiet, accepted int
 	for _, queued := range current.deferredContext {
 		item := queued.Item
 		if b, ok := current.dependencies.ContextBuilder.(interface{ SetHistoryItem(sessionstore.Item) }); ok {
@@ -197,11 +202,17 @@ func (current *coordinator) projectDeferredContext(batch bool) ([]llm.BatchInput
 				retain(record.PeerMessage)
 			}
 			peers++
-			if quietPeerKind(queued.peer.Kind) {
+			if quietPeerMessage(queued.peer) {
 				quiet++
+				if acceptedNotice(queued.peer) {
+					accepted++
+				}
 			}
 			continue
 		}
+		// The reply path renders what it answered in the form its class calls
+		// for; everything else is delivered as it always was.
+		input = current.replyHandoff(input)
 		if err := current.dependencies.ContextBuilder.AddExternalInput(input); err != nil {
 			return nil, nil, err
 		}
@@ -220,6 +231,7 @@ func (current *coordinator) projectDeferredContext(batch bool) ([]llm.BatchInput
 	if len(inputs) > 0 {
 		current.state.turnPeerInputs += peers
 		current.state.turnQuietInputs += quiet
+		current.state.turnQuietAccepted += accepted
 	}
 	return inputs, records, nil
 }
@@ -253,13 +265,6 @@ func (current *coordinator) acceptBridgeRequest(ctx context.Context, request bri
 		return nil
 	}
 	if request.begin {
-		current.bridgeActive = true
-		current.waitingForChildren = request.waitingForChildren
-		if (request.waitingForChildren || current.backgroundTurn) && current.state.externalInputs > current.turnExternals {
-			current.interruptModel()
-			request.reply <- bridgeReply{err: context.Canceled}
-			return nil
-		}
 		request.reply <- bridgeReply{}
 		return nil
 	}
@@ -307,7 +312,7 @@ func (current *coordinator) acceptBridgeRequest(ctx context.Context, request bri
 	if err := current.clearUsageWait(ctx); err != nil {
 		return err
 	}
-	current.bridge, current.bridgeActive = round, true
+	current.bridge = round
 	if _, err := current.handleModelResponse(ctx, sessionstore.ModelResponse{TurnID: round.turn, Response: request.response}); err != nil {
 		if errors.Is(err, llm.ErrToolIdentityConflict) || errors.Is(err, llm.ErrToolRecoveryRequired) {
 			current.bridge = nil

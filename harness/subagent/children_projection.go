@@ -51,6 +51,13 @@ func (s *ChildStarts) Apply(parent session.ID, op operation.Operation) {
 	if plan.ChildID == "" {
 		return
 	}
+	if plan.Action == "continue" {
+		if edge, ok := s.starts[plan.Handle]; ok {
+			edge.Status = op.Status
+			s.starts[plan.Handle] = edge
+		}
+		return
+	}
 	if s.starts == nil {
 		s.starts = make(map[operation.ID]ChildStart)
 	}
@@ -80,7 +87,7 @@ func childStartPlan(parent session.ID, op operation.Operation) (start Plan, inva
 	if plan.ParentID != parent {
 		return Plan{}, false, true
 	}
-	if plan.Action != "start" {
+	if plan.Action != "start" && plan.Action != "continue" {
 		return Plan{}, false, false
 	}
 	return plan, false, false
@@ -127,6 +134,9 @@ type SubscriptionChildStart struct {
 func (s *SubscriptionChildStarts) Apply(parent session.ID, op operation.Operation) bool {
 	old := s.starts[op.ID]
 	plan, _, _ := childStartPlan(parent, op)
+	if plan.Action == "continue" {
+		return false
+	}
 	if plan.ChildID == "" {
 		delete(s.starts, op.ID)
 	} else {

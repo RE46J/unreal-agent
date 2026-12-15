@@ -11,11 +11,13 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
+	"github.com/unreallabsai/unreal-agent/harness/subagent/machinecheck"
 )
 
 func TestSubagentListAndShowFlags(t *testing.T) {
@@ -130,6 +132,85 @@ func TestSubagentReportRetainsResultsAndApprovals(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "original task") {
 		t.Fatal("report repeated the task")
+	}
+}
+
+// The report shows what the harness found: the state, the command and how it
+// ended, the commits and changed files, the reasons, and the end of the output.
+func TestSubagentReportShowsTheMachineCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		check machinecheck.Result
+		want  []string
+		omit  []string
+	}{
+		{name: "passed", check: machinecheck.Result{Passed: true, Command: "go test ./...", Exit: 0, Duration: 2500 * time.Millisecond,
+			Commits: []string{"abc1234"}, Changed: []string{"harness/a.go"}, OutputTail: "ok\n"},
+			want: []string{"machine check: passed", "  command: go test ./...", "  exit: 0", "  time: 2.5s", "    - abc1234", "    - harness/a.go", "  reasons: none", "    ok"},
+			omit: []string{"  reason:"}},
+		{name: "failed", check: machinecheck.Result{Command: "make check", Exit: 2, Duration: 1500 * time.Millisecond,
+			Reasons: []string{"command exited with status 2", "outside the allowed paths: b.go"}, Changed: []string{"b.go"}, OutputTail: "boom\n"},
+			want: []string{"machine check: failed", "  exit: 2", "    - command exited with status 2", "    - outside the allowed paths: b.go", "    boom"},
+			omit: []string{"machine check: passed"}},
+		{name: "not run", check: machinecheck.Result{Command: "make check", NotRun: "permission mode Read Only does not run commands without approval"},
+			want: []string{"machine check: not run", "  reason: permission mode Read Only does not run commands without approval", "  command: make check"},
+			omit: []string{"  exit:", "  time:"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := childState{Handle: "handle", Check: &tc.check}
+			var out bytes.Buffer
+			child.report(&out, "unreal-agent", false)
+			for _, want := range tc.want {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("missing %q in %q", want, out.String())
+				}
+			}
+			for _, omit := range tc.omit {
+				if strings.Contains(out.String(), omit) {
+					t.Errorf("unexpected %q in %q", omit, out.String())
+				}
+			}
+		})
+	}
+	// A child without a check reads exactly as before.
+	child := childState{Handle: "handle"}
+	var out bytes.Buffer
+	child.report(&out, "unreal-agent", false)
+	if strings.Contains(out.String(), "machine check") {
+		t.Fatalf("unchecked child = %q", out.String())
+	}
+}
+
+// The check the manager kept on the child's handle reaches the report through
+// the same decoding the list and show commands use.
+func TestSubagentDecodesTheMachineCheckFromTheHandle(t *testing.T) {
+	spec, err := subagent.NewSpec(subagent.Plan{Version: 1, Action: "start", ParentID: "parent", Template: "worker", Text: "task", Configuration: &subagent.Template{Workspace: t.TempDir(), Runtime: []byte(`{}`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op := operation.Operation{ID: "handle", ToolName: "SubagentStart", Type: spec.Type, Version: spec.Version, State: spec.State, MaxOutputLength: spec.MaxOutputLength, Status: operation.StatusCompleted}
+	state, err := operation.DecodeRemoteJobState(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := machinecheck.Result{Passed: true, Command: "go test ./...", Changed: []string{"harness/a.go"}, OutputTail: "ok"}
+	data, err := json.Marshal(subagent.Handle{Version: 1, ParentID: "parent", ChildID: subagent.ChildID("parent", op.ID), OperationID: op.ID, Check: &check})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Handle = data
+	step, err := operation.UpdateRemoteJob(op, state, operation.StatusCompleted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, ok := decodeChildState("parent", *step.Operation)
+	if !ok || child.Check == nil || !child.Check.Passed {
+		t.Fatalf("child = %+v", child)
+	}
+	var out bytes.Buffer
+	child.report(&out, "unreal-agent", false)
+	if !strings.Contains(out.String(), "machine check: passed") || !strings.Contains(out.String(), "  command: go test ./...") {
+		t.Fatalf("report = %q", out.String())
 	}
 }
 

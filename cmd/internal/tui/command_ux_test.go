@@ -360,7 +360,7 @@ func TestRunCommandMenuFilteredNavigationResetAndSelectedTab(t *testing.T) {
 	r := startCommandUXRun(t, [2]int{44, 14}, nil)
 	r.keys <- Key{Text: "/"}
 	waitFor(t, func() bool { return strings.Contains(selectedMenuRow(strings.Split(r.out.text(), "\n")), "/stop") })
-	for range 8 {
+	for range 9 {
 		r.keys <- Key{Name: "down"}
 	}
 	waitFor(t, func() bool {
@@ -368,7 +368,7 @@ func TestRunCommandMenuFilteredNavigationResetAndSelectedTab(t *testing.T) {
 	})
 	r.keys <- Key{Name: "up"}
 	waitFor(t, func() bool {
-		return strings.Contains(selectedMenuRow(strings.Split(r.out.text(), "\n")), "/view")
+		return strings.Contains(selectedMenuRow(strings.Split(r.out.text(), "\n")), "/display")
 	})
 	r.keys <- Key{Text: "e"}
 	waitFor(t, func() bool {

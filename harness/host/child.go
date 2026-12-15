@@ -29,7 +29,7 @@ func (s *Session) commitUnreportedFinish(ctx context.Context, turn session.TurnI
 	}
 	if reportFromReply {
 		if result, ok := childReplyReport(r.Response); ok {
-			f := sessionstore.FinishRecord{Version: 1, ModelTurnID: turn, Result: result}
+			f := sessionstore.FinishRecord{Version: 1, Rework: s.rework, ModelTurnID: turn, Result: result}
 			return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "finish", Finish: &f})
 		}
 	}
@@ -40,7 +40,7 @@ func (s *Session) commitUnreportedFinish(ctx context.Context, turn session.TurnI
 	if r.Response.Failure != nil {
 		reason += ": " + r.Response.Failure.Code
 	}
-	f := sessionstore.FinishRecord{Version: 1, ModelTurnID: turn, Result: sessionstore.FinishResult{Status: "failed", Summary: reason, Blockers: []string{reason}}}
+	f := sessionstore.FinishRecord{Version: 1, Rework: s.rework, ModelTurnID: turn, Result: sessionstore.FinishResult{Status: "failed", Summary: reason, Blockers: []string{reason}}}
 	return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "finish", Finish: &f})
 }
 
@@ -210,7 +210,7 @@ func (s *Session) commitTextFinish(ctx context.Context, turn session.TurnID) err
 	case llm.StopMaxOutputTokens:
 		result.Status, result.Blockers = "failed", []string{"model response reached its output limit"}
 	}
-	f := sessionstore.FinishRecord{Version: 1, ModelTurnID: turn, Result: result}
+	f := sessionstore.FinishRecord{Version: 1, Rework: s.rework, ModelTurnID: turn, Result: result}
 	return s.store.AppendHostRecord(ctx, s.ID, sessionstore.HostRecord{Version: 1, Kind: "finish", Finish: &f})
 }
 
@@ -281,12 +281,12 @@ func (s *Session) HasChildReport(id operation.ID) bool {
 // CommitFinish commits a canonical report before a child can stop. The
 // invoking Finish operation is the only permitted unfinished operation.
 func (s *Session) CommitFinish(ctx context.Context, id operation.ID, result sessionstore.FinishResult) error {
-	r := sessionstore.FinishRecord{Version: 1, OperationID: id, Result: result}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := sessionstore.FinishRecord{Version: 1, OperationID: id, Result: result, Rework: s.rework}
 	if err := r.Validate(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.lifecycle != "child" {
 		return fmt.Errorf("Finish requires child lifecycle")
 	}
@@ -318,6 +318,7 @@ func (s *Session) CancelOperation(ctx context.Context, generation string, inputI
 }
 
 func (s *Session) CancelChildOperation(ctx context.Context, generation string, inputID inbox.ID, id operation.ID) (Receipt, error) {
+	id, _ = s.ChildAttempt(id)
 	return s.cancelOperation(ctx, generation, inputID, id, "coordinator")
 }
 
@@ -339,6 +340,27 @@ func (s *Session) SubmitPeer(ctx context.Context, generation, sender, handle str
 		return Receipt{}, fmt.Errorf("peer channel identity mismatch")
 	}
 	return s.submit(ctx, generation, input)
+}
+
+// Caller holds s.mu. Only submissions not yet handed off to the canonical
+// projection can compete with an otherwise valid continuation.
+func (s *Session) pendingContinuation(handle operation.ID) bool {
+	if s.pendingSubmissions == 0 {
+		return false
+	}
+	for _, entry := range s.submissions {
+		if entry.pending == nil || entry.pending.err != nil {
+			continue
+		}
+		op, err := sessionstore.DecodeOperationIntent(entry.pending.input)
+		if err != nil || op.ToolName != "SubagentStart" {
+			continue
+		}
+		if p, ok := childArchivePlan(op); ok && p.Action == "continue" && p.Handle == handle {
+			return true
+		}
+	}
+	return false
 }
 
 // SubmitOperation commits an inert host command with caller-stable input and

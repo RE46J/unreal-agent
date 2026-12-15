@@ -114,6 +114,12 @@ type AnswerNote struct {
 	Source record.Locator `json:"source"`
 }
 
+// StateSelection changes the projection, not the canonical StateShow receipt.
+type StateSelection struct {
+	Summary bool   `json:"summary,omitzero"`
+	Section string `json:"section,omitzero"`
+}
+
 type RecordSelection struct {
 	Locator   record.Locator `json:"locator"`
 	PageBytes int64          `json:"page_bytes,omitempty"`

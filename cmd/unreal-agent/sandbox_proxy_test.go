@@ -115,13 +115,16 @@ func TestDockerSandboxForwardProxyHostCanonicalResults(t *testing.T) {
 				}
 			} else if responseCount(view) != 0 || !strings.Contains(view.Failure, test.code) {
 				t.Fatal("Host denial was not safe and typed")
+			} else if kept := strings.Contains(view.Failure, `message="fixture-response"`); kept != (test.status >= 400) {
+				// A 4xx failure names the provider's own message (2026-12-07).
+				t.Fatal("only a 4xx keeps the provider's message", view.Failure)
 			}
 			encoded, err := json.Marshal(view)
 			if err != nil {
 				t.Fatal(err)
 			}
-			assertNoCredentialLeak(t, string(encoded), openaicodex.SandboxAccessSentinel, "proxy-managed", "private-fixture-response", "private-fixture-code")
-			assertNoStoredCredentials(t, store, openaicodex.SandboxAccessSentinel, "proxy-managed", "private-fixture-response", "private-fixture-code")
+			assertNoCredentialLeak(t, string(encoded), openaicodex.SandboxAccessSentinel, "proxy-managed", "private-fixture-code")
+			assertNoStoredCredentials(t, store, openaicodex.SandboxAccessSentinel, "proxy-managed", "private-fixture-code")
 			expected := int32(1)
 			if test.code == "provider: proxy_unavailable" {
 				expected = 0

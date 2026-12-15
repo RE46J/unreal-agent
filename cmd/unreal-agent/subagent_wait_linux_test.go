@@ -8,14 +8,16 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/internal/testclaude"
 )
 
-func TestClaudeRunningSubagentWaitYieldsToUserInput(t *testing.T) {
+func TestClaudeRunningSubagentWaitDeliversUserInputAtBatch(t *testing.T) {
 	t.Parallel()
 	for _, form := range []string{"literal", "variable", "timeout", "pipe"} {
 		t.Run(form, func(t *testing.T) {
@@ -28,9 +30,10 @@ func TestClaudeRunningSubagentWaitYieldsToUserInput(t *testing.T) {
 func testClaudeRunningSubagentWait(t *testing.T, form string) {
 	h := startGPTHost(t, false)
 	hold := make(chan struct{})
-	defer close(hold)
+	release := sync.OnceFunc(func() { close(hold) })
+	defer release()
 	h.gpt.mu.Lock()
-	h.gpt.leadHold = hold
+	h.gpt.leadHold, h.gpt.routingOnly = hold, true
 	h.gpt.mu.Unlock()
 	wait := h.binary + " subagent wait --timeout 60s"
 	switch form {
@@ -62,9 +65,9 @@ func testClaudeRunningSubagentWait(t *testing.T, form string) {
 	submitInteractive(t, h.client, view, "delegate", "Delegate the implementation.")
 	// Observe the actual wait process among this fixture's descendants, after
 	// its PreToolUse handshake, before sending the user input.
-	waitInteractiveContext(t, func(context.Context) bool {
+	waiting := func(context.Context) bool {
 		calls := h.claude.Calls(t)
-		if len(calls) == 0 {
+		if len(calls) != 1 {
 			return false
 		}
 		commandName := h.binary
@@ -72,15 +75,32 @@ func testClaudeRunningSubagentWait(t *testing.T, form string) {
 			commandName = "unreal-agent"
 		}
 		return descendantCommand(calls[0].PID, commandName+"\x00subagent\x00wait\x00")
-	})
-	submitInteractive(t, h.client, view, "user-input", "Answer this user input first.")
-	inspectInteractive(t, h.client, "designer", func(v host.View) bool {
-		data, _ := json.Marshal(v.History.Items)
-		return strings.Contains(string(data), "user input answered")
-	})
-	calls := h.claude.Calls(t)
-	if len(calls) != 2 || !strings.Contains(calls[1].Input, "Answer this user input first.") {
-		t.Fatalf("user turn did not replace the running wait: calls=%d", len(calls))
+	}
+	waitInteractiveContext(t, waiting)
+	const message = "Answer this user input first."
+	submitInteractive(t, h.client, view, "user-input", message)
+	if !waiting(t.Context()) {
+		t.Fatal("user input ended the running wait")
+	}
+	release()
+	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
+	defer cancel()
+	end, err := waitSubscribedView(ctx, h.client, "designer", func(v host.View) bool { return hasFinalText(v, "user input answered") })
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(end.History.Items)
+	if err != nil || !strings.Contains(string(data), "summary: lead done") {
+		t.Fatal("the wait did not return the lead's report", err)
+	}
+	batches := h.claude.BatchContexts(t)
+	if len(batches) != 2 || strings.Contains(batches[0], message) || strings.Count(batches[1], message) != 1 {
+		t.Fatalf("expected one delivery at the wait boundary: %q", batches)
+	}
+	for i, call := range h.claude.Calls(t) {
+		if i > 0 && strings.Contains(call.Input, message) {
+			t.Fatal("steered input was resent on resume")
+		}
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/openai"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/openaicodex"
 	"github.com/unreallabsai/unreal-agent/harness/llm/responsesapi"
@@ -45,10 +46,11 @@ type Selection struct {
 	Source            string               `json:"source"`
 }
 type BuildConfig struct {
-	Selection   Selection
-	Resolver    credential.Resolver
-	HTTPClient  *http.Client
-	ClaudeAgent claudeagent.Config
+	Selection    Selection
+	Resolver     credential.Resolver
+	HTTPClient   *http.Client
+	ClaudeAgent  claudeagent.Config
+	CopilotAgent copilotagent.Config
 	// RequestEffort resolves a selected effort, including legacy ultra, to the
 	// one the backend accepts. It is set for CatalogModels providers.
 	RequestEffort func(ctx context.Context, model string, selected llm.ReasoningEffort) llm.ReasoningEffort
@@ -194,8 +196,12 @@ func (r *Registry) Resolve(s Selection) (Selection, error) {
 		if s.Endpoint != "" {
 			return Selection{}, &Error{Code: "invalid_endpoint"}
 		}
-		if d.ExternalAuth && s.Auth.ID != "external-claude-code" {
-			return Selection{}, &Error{Code: "unsupported_auth_reference"}
+		// An external-auth CLI route names the login it runs on; Unreal holds
+		// no credential material for it.
+		if externalAuthIDs := map[string]string{claudeagent.ProviderID: "external-claude-code", copilotagent.ProviderID: "external-copilot-cli"}; d.ExternalAuth {
+			if id, ok := externalAuthIDs[s.Provider]; !ok || s.Auth.ID != id {
+				return Selection{}, &Error{Code: "unsupported_auth_reference"}
+			}
 		}
 		return s, nil
 	}
@@ -372,11 +378,13 @@ func (a *adapter) requestClient(ctx context.Context, req llm.Request) (Client, e
 
 func (a *adapter) Idle(ctx context.Context, req llm.Request, opt llm.RequestOptions) {
 	if !a.idleMaintenance {
+		slog.Info("cache keep-alive skipped", "session", opt.Identity.SessionID, "provider", a.config.Selection.Provider, "reason", "provider_not_enabled")
 		return
 	}
 	if a.processes != nil {
 		requestCtx, release, err := a.processes.begin(ctx)
 		if err != nil {
+			slog.Info("cache keep-alive skipped", "session", opt.Identity.SessionID, "provider", a.config.Selection.Provider, "reason", "provider_closed")
 			return
 		}
 		defer release()
@@ -392,7 +400,44 @@ func (a *adapter) Idle(ctx context.Context, req llm.Request, opt llm.RequestOpti
 	defer client.Close()
 	if idle, ok := client.(llm.IdleAdapter); ok {
 		idle.Idle(ctx, req, a.usageOptions(opt))
+	} else {
+		slog.Info("cache keep-alive skipped", "session", opt.Identity.SessionID, "provider", a.config.Selection.Provider, "reason", "no_idle_client")
 	}
+}
+
+var _ llm.Replier = (*adapter)(nil)
+
+// Reply forks the working conversation through the underlying client when it
+// can. It is independent of idle maintenance: a provider without keep-alive
+// can still answer, and one with it is not required to reply here.
+func (a *adapter) Reply(ctx context.Context, req llm.ReplyRequest) (llm.ReplyResult, error) {
+	if a.processes != nil {
+		requestCtx, release, err := a.processes.begin(ctx)
+		if err != nil {
+			return llm.ReplyResult{}, err
+		}
+		defer release()
+		ctx = requestCtx
+	}
+	client, err := a.requestClient(ctx, req.Request)
+	if err != nil {
+		return llm.ReplyResult{}, normalize(err)
+	}
+	defer client.Close()
+	replier, ok := client.(llm.Replier)
+	if !ok {
+		return llm.ReplyResult{}, errors.ErrUnsupported
+	}
+	req.Options = a.usageOptions(req.Options)
+	result, err := replier.Reply(ctx, req)
+	if err != nil {
+		if errors.Is(err, errors.ErrUnsupported) {
+			return llm.ReplyResult{}, err
+		}
+		return llm.ReplyResult{}, normalize(err)
+	}
+	result.Usage.AuthMethod = string(a.config.Selection.Auth.Method)
+	return result, nil
 }
 
 type Error struct {
@@ -416,6 +461,12 @@ func (e *Error) Error() string {
 	if e.Diagnostic != nil {
 		d := e.Diagnostic.Safe()
 		message += fmt.Sprintf(" stage=%s status=%d reason=%s retryable=%t", d.Stage, d.Status, d.Reason, d.Retryable)
+		if d.Type != "" {
+			message += " type=" + d.Type
+		}
+		if d.Message != "" {
+			message += fmt.Sprintf(" message=%q", d.Message)
+		}
 	}
 	return message
 }
@@ -431,13 +482,18 @@ func normalize(err error) error {
 	}
 	var ce *credential.Error
 	var agent *claudeagent.Error
+	var copilot *copilotagent.Error
 	var proxy *openaicodex.SandboxProxyError
 	if errors.As(err, &proxy) {
 		return &Error{Code: "proxy_unavailable"}
 	}
-	// Claude Code's own short reason, such as a usage limit, reaches the user (U18).
+	// Claude Code's and the Copilot CLI's own short reasons, such as a usage
+	// limit or a missing login, reach the user (U18, U21).
 	if errors.As(err, &agent) {
 		return agent
+	}
+	if errors.As(err, &copilot) {
+		return copilot
 	}
 	if errors.As(err, &ce) {
 		return ce

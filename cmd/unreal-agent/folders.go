@@ -326,7 +326,7 @@ func (c foldersCommand) createFolderConfig(ctx context.Context, state folderStat
 	config.Runtime.Provider = identity.Provider
 	config.Runtime.Profile = identity.Profile
 	config.Runtime.ReasoningEffort = identity.ReasoningEffort
-	config.Runtime.Claude = identity.Claude
+	config.Runtime.Claude, config.Runtime.Copilot = identity.Claude, identity.Copilot
 	if err = makePrivateDirectory(entry.State); err != nil {
 		return err
 	}

@@ -41,8 +41,7 @@ type storedTreeNode struct {
 	start      operation.ID
 	proved     bool
 	bytes      int64
-	// archive is the child's location index. Once published it never
-	// changes, so later reads need not reread it.
+	// The archive location is stable. Its end changes after a continuation.
 	archive *localfile.ArchiveEntry
 	// edges replaces starts while the projection is frozen.
 	edges *summaryEdges
@@ -304,12 +303,20 @@ func (r *TreeReader) read(ctx context.Context, root session.ID, now time.Time, r
 			}
 			o.ArchivedEnd = node.projection.archivedEnd
 		} else {
-			if i > 0 && (node.archive == nil || node.archive.Pending) {
-				if archived, err := store.ArchiveIndex(e.id); err == nil {
-					node.archive = &archived
+			var rework uint64
+			if i > 0 {
+				parent := cache.nodes[o.Parent].projection.metrics()
+				rework = uint64(parent.reviews[string(o.Handle)].continuations)
+				// Reuse the index until a new attempt ends. The parent may
+				// have its receipt before the archive writer publishes it.
+				ended := o.Status == operation.StatusCompleted || o.Status == operation.StatusCanceled || o.Status == operation.StatusFailed
+				if node.archive == nil || node.archive.Pending || ended && node.archive.Rework < rework {
+					if archived, err := store.ArchiveIndex(e.id); err == nil {
+						node.archive = &archived
+					}
 				}
 			}
-			if a := node.archive; a != nil && a.ParentID == o.Parent && a.OperationID == o.Handle {
+			if a := node.archive; a != nil && a.Rework == rework && a.ParentID == o.Parent && a.OperationID == o.Handle {
 				o.ArchivedEnd = a.EndedAt
 				if !a.Pending && !node.summarized && node.projection.frozen == nil {
 					summarize = append(summarize, summaryWrite{e.id, node})

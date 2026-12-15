@@ -147,10 +147,10 @@ func topologyOperationStatus(status operation.Status, uncertain bool) (string, b
 // BuildOrchestration consumes indexed viewer state and the already bounded TUI
 // snapshot. It never reads canonical history or schedules provider/Operation work.
 // Active nodes sort before a bounded recent tail; rendering is O(node limit).
-func BuildOrchestration(s Snapshot, panel viewer.PanelSnapshot, now time.Time, limit int) OrchestrationSnapshot {
+func BuildOrchestration(s Snapshot, panel viewer.PanelSnapshot, now time.Time, limit int, names ...map[string]string) OrchestrationSnapshot {
 	limit = max(1, min(limit, 512))
 	out := OrchestrationSnapshot{Session: topologyText(string(s.ID), 128), Turn: topologyText(string(s.TurnID), 128), UpdatedAt: now}
-	out.cards, out.beads = buildWorkCards(s, panel, now)
+	out.cards, out.beads = buildWorkCards(s, panel, now, names...)
 	parent := agentNode(s.ID, s.Selection)
 	parent.Kind, parent.Label, parent.Status = "parent_agent", "parent "+parent.Label, runtime(s)
 	parent.Active = s.Connected && s.Running && (s.WaitingForModel || s.Progress != nil)

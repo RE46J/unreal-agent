@@ -20,6 +20,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/mutation"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
@@ -54,7 +55,7 @@ func runtimeProviders(identity agentrunner.RuntimeIdentity) (*provider.Registry,
 // the same credential sources as the Host; defaultCredentialDirectory is the
 // launcher's store for OpenCode Go's key. subagentModelFile supplies initial
 // role defaults for built-in templates.
-func withParentSubagents(c agentrunner.RuntimeConfig, configured map[string]childTemplate, parentPolicy *permission.Policy, credentialDirectory, defaultCredentialDirectory, codexAuthFile, subagentModelFile string) (agentrunner.RuntimeConfig, map[string]subagent.Template, error) {
+func withParentSubagents(c agentrunner.RuntimeConfig, configured map[string]childTemplate, parentPolicy *permission.Policy, credentialDirectory, defaultCredentialDirectory, codexAuthFile, subagentModelFile string, modelVersionsFiles ...string) (agentrunner.RuntimeConfig, map[string]subagent.Template, error) {
 	if len(configured) == 0 {
 		return c, nil, nil
 	}
@@ -128,13 +129,22 @@ func withParentSubagents(c agentrunner.RuntimeConfig, configured map[string]chil
 			}
 			arguments = append(arguments, "--subagent-model-file", modelFile)
 		}
+		for _, modelVersionsFile := range modelVersionsFiles {
+			if modelVersionsFile != "" {
+				versionsFile, err := filepath.Abs(modelVersionsFile)
+				if err != nil {
+					return c, nil, err
+				}
+				arguments = append(arguments, "--model-versions-file", versionsFile)
+			}
+		}
 		// Pass the same registered, nonsecret connections to nested starts.
 		backends := maps.Clone(c.Backends)
 		if backends == nil {
 			backends = map[string]agentrunner.ProviderRuntime{}
 		}
 		if c.Identity.Provider.Provider != loginProvider {
-			backends[c.Identity.Provider.Provider] = agentrunner.ProviderRuntime{Provider: c.Identity.Provider, ReasoningEffort: c.Identity.ReasoningEffort, Claude: c.Identity.Claude}
+			backends[c.Identity.Provider.Provider] = agentrunner.ProviderRuntime{Provider: c.Identity.Provider, ReasoningEffort: c.Identity.ReasoningEffort, Claude: c.Identity.Claude, Copilot: c.Identity.Copilot}
 		}
 		for _, id := range c.Discovered.IDs() {
 			if b, ok := c.Discovered.Lookup(id); ok {
@@ -167,7 +177,7 @@ func withParentSubagents(c agentrunner.RuntimeConfig, configured map[string]chil
 	// An explicit nonempty, nonsecret environment prevents os/exec's nil-env
 	// inheritance, including provider tokens, .env overlays and proxy credentials.
 	models := subagentModelScope{defaultFile: subagentModelFile, sessionDirectory: directory}
-	resolve := childRuntimeResolverForLayer(c, models, "main", templates["lead"].Default)
+	resolve := childRuntimeResolverForLayer(c, models, "main")
 	if !c.BuiltinSubagents && len(c.Backends) == 0 && c.Discovered == nil {
 		// Operator templates with a single Host connection previously ran
 		// their configured runtime verbatim. Bind only explicit requests.
@@ -288,6 +298,7 @@ func runChild(ctx context.Context, args []string, diagnostics io.Writer) error {
 	contextJSON := flags.String("context-config", "", "parent Host context configuration (internal)")
 	builtin := flags.Bool("builtin-subagents", false, "validate role selections of built-in worker templates (internal)")
 	modelFile := flags.String("subagent-model-file", "", "shared default for Session role selections (internal)")
+	modelVersionsFile := flags.String("model-versions-file", "", "latest/all switch for older model versions (internal)")
 	backendsJSON := flags.String("subagent-backends", "", "nonsecret registered connections for worker starts (internal)")
 	directory := flags.String("credential-directory", "", "explicit managed credential store, never credential material")
 	defaultDirectory := flags.String("default-credential-directory", "", "the launcher's store OpenCode Go's key is read from, when it exists; never created")
@@ -320,7 +331,7 @@ func runChild(ctx context.Context, args []string, diagnostics io.Writer) error {
 			return err
 		}
 	}
-	base := agentrunner.RuntimeConfig{Context: contextConfig, Credentials: credential.WithSources(resolver, sources, os.Getenv)}
+	base := agentrunner.RuntimeConfig{ModelVersions: childModelVersionFilter(*modelVersionsFile), Context: contextConfig, Credentials: credential.WithSources(resolver, sources, os.Getenv)}
 	return subagent.Serve(ctx, os.Stdin, os.Stdout, childFactory(base, *codexFile, *builtin, *modelFile, backends, sources))
 }
 
@@ -377,7 +388,7 @@ func childFactory(base agentrunner.RuntimeConfig, codexFile string, builtin bool
 		if runtime.BuiltinSubagents {
 			configureWorkerModels(runtime, modelFile, sources, c)
 		}
-		if claudeagent.IsProvider(runtime.Identity.Provider.Provider) {
+		if claudeagent.IsProvider(runtime.Identity.Provider.Provider) || runtime.Identity.Provider.Provider == copilotagent.ProviderID {
 			return configureClaudeChildCommands(runtime, c, modelFile)
 		}
 		return nil

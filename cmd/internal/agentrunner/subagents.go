@@ -6,8 +6,8 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"github.com/unreallabsai/unreal-agent/harness/host"
-	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/projectinstructions"
 	"github.com/unreallabsai/unreal-agent/harness/provider"
@@ -174,7 +174,7 @@ func NewChildFactory(base RuntimeConfig, configure func(subagent.ChildConfig, *R
 			}
 			return built, err
 		}}
-		claudeChild := claudeagent.IsProvider(identity.Provider.Provider)
+		cliChild := claudeagent.IsProvider(identity.Provider.Provider) || identity.Provider.Provider == copilotagent.ProviderID
 		baseline, maximum := c.Policy, (*permission.Policy)(nil)
 		ceiling := c.Policy
 		if link.Mode != "" {
@@ -182,8 +182,8 @@ func NewChildFactory(base RuntimeConfig, configure func(subagent.ChildConfig, *R
 				baseline = *c.Baseline
 			}
 		}
-		if claudeChild {
-			baseline, ceiling = WithClaudeCodeRecord(baseline), WithClaudeCodeRecord(ceiling)
+		if cliChild {
+			baseline, ceiling = WithCLIRecords(baseline), WithCLIRecords(ceiling)
 		}
 		if link.Mode != "" {
 			if maximum, err = permission.New(ceiling); err != nil {
@@ -233,7 +233,7 @@ func NewChildFactory(base RuntimeConfig, configure func(subagent.ChildConfig, *R
 		if c.ProjectInstructions != nil {
 			snapshot = *c.ProjectInstructions
 		}
-		current, err := owner.Open(ctx, host.Options{TextOnlyChild: c.TextOnly, ChildReportFromReply: claudeChild, ProjectInstructions: &snapshot, Workspace: c.Workspace, ID: c.ChildID, Lifecycle: "child", Policy: policy, Configuration: configuration, Initial: []inbox.Input{c.InitialInput()}, Heartbeat: 0, PermissionMode: link.Mode})
+		current, err := owner.Open(ctx, host.Options{TextOnlyChild: c.TextOnly, ChildReportFromReply: cliChild, ProjectInstructions: &snapshot, Workspace: c.Workspace, ID: c.ChildID, Lifecycle: "child", Policy: policy, Configuration: configuration, Initial: link.InitialInputs(c), Heartbeat: 0, PermissionMode: link.Mode})
 		if err != nil {
 			closeOwner.Close()
 			return nil, nil, err
@@ -242,11 +242,15 @@ func NewChildFactory(base RuntimeConfig, configure func(subagent.ChildConfig, *R
 	}
 }
 
-// WithClaudeCodeRecord permits receipts for tool calls already handled by the
-// Claude route's permission hooks.
-func WithClaudeCodeRecord(c permission.Config) permission.Config {
-	if !slices.Contains(c.Tools, tool.ClaudeCodeName) {
-		c.Tools = append(slices.Clone(c.Tools), tool.ClaudeCodeName)
+// WithCLIRecords permits receipts for tool calls the Claude Code route and the
+// Copilot CLI route already handled through their own permission hooks. Neither
+// record tool is offered to a model, so this grants no execution.
+func WithCLIRecords(c permission.Config) permission.Config {
+	c.Tools = slices.Clone(c.Tools)
+	for _, name := range []string{tool.ClaudeCodeName, tool.CopilotCLIName} {
+		if !slices.Contains(c.Tools, name) {
+			c.Tools = append(c.Tools, name)
+		}
 	}
 	return c
 }

@@ -36,6 +36,7 @@ type Request struct {
 	ContextLines int                `json:"context_lines,omitempty"`
 	Limit        int                `json:"limit,omitempty"`
 	MaxBytes     int                `json:"max_bytes,omitempty"`
+	Summary      bool               `json:"summary,omitzero"` // display only; execution still captures the original result
 }
 
 func (r Request) Validate() error {
@@ -69,6 +70,9 @@ func (r Request) Validate() error {
 			}
 		}
 	case "write", "edit":
+		if r.Summary {
+			return errors.New("summary applies to read, grep and glob")
+		}
 		if r.Expected == nil {
 			return errors.New("expected revision is required")
 		}
@@ -222,6 +226,9 @@ func MatchGlob(pattern, path string) (bool, error) {
 	}
 	return match(0, 0), nil
 }
+
+// search walks a directory for glob, and searches a directory or one file for
+// grep: a path that is not a directory names the one file to search.
 func (e Executor) search(ctx context.Context, r Request) Result {
 	out := Result{Version: Version, Code: "ok"}
 	if r.ContextLines > 0 {
@@ -243,6 +250,16 @@ func (e Executor) search(ctx context.Context, r Request) Result {
 		queue = queue[1:]
 		entries, err := e.Files.ReadDir(ctx, dir)
 		if err != nil {
+			// grep's path may name one file instead of a directory.
+			if r.Action == "grep" && dir == r.Path {
+				if full, taken := e.grepFile(ctx, &out, r, regex, &bytes); taken {
+					out.Truncated = full
+					if full {
+						return out
+					}
+					continue
+				}
+			}
 			out.Code = errorCode(ctx, err)
 			out.Denial = permission.Failure(err)
 			return out
@@ -276,39 +293,66 @@ func (e Executor) search(ctx context.Context, r Request) Result {
 				out.Skipped++
 				continue
 			}
-			text := string(snap.Data)
-			if r.ContextLines > 0 {
-				text = strings.TrimSuffix(text, "\n")
-			}
-			lines := strings.Split(text, "\n")
-			for i, line := range lines {
-				if !regex.MatchString(line) {
-					continue
-				}
-				if len(out.Matches) >= r.Limit || bytes+len(relative) >= r.MaxBytes {
-					out.Truncated = true
-					return out
-				}
-				remaining := r.MaxBytes - bytes - len(relative)
-				text, truncated := BoundText(line, remaining)
-				match := Match{Path: relative, Line: i + 1, Text: text}
-				remaining -= len(text)
-				if !truncated && r.ContextLines > 0 {
-					before, cutBefore := grepContext(lines[max(0, i-r.ContextLines):i], true, &remaining)
-					after, cutAfter := grepContext(lines[i+1:i+1+min(r.ContextLines, len(lines)-i-1)], false, &remaining)
-					match.Before, match.After = before, after
-					truncated = cutBefore || cutAfter
-				}
-				out.Matches = append(out.Matches, match)
-				bytes = r.MaxBytes - remaining
-				if truncated {
-					out.Truncated = true
-					return out
-				}
+			if grepMatches(&out, relative, string(snap.Data), regex, r, &bytes) {
+				out.Truncated = true
+				return out
 			}
 		}
 	}
 	return out
+}
+
+// grepFile searches the one file r.Path may name. taken reports a path the
+// search answered as the one file to read, and full a bounded output the
+// caller must return as it is. A path that names no file keeps the directory
+// error: grep answers a path that does not exist as it answers a directory
+// that does not exist, without marking the empty output truncated.
+func (e Executor) grepFile(ctx context.Context, out *Result, r Request, regex *regexp.Regexp, bytes *int) (full, taken bool) {
+	snap, err := e.Files.Snapshot(ctx, r.Path)
+	if err != nil {
+		return false, false // not a file: the directory error stands
+	}
+	if !snap.Revision.Exists {
+		return false, false // not a file: the directory error stands
+	}
+	if !utf8.Valid(snap.Data) || strings.IndexByte(string(snap.Data), 0) >= 0 {
+		out.Skipped++
+		return false, true
+	}
+	return grepMatches(out, r.Path, string(snap.Data), regex, r, bytes), true
+}
+
+// grepMatches appends the matches in one file's text, charging its path and
+// text to bytes, and reports whether the bounded output is full.
+func grepMatches(out *Result, path, text string, regex *regexp.Regexp, r Request, bytes *int) bool {
+	if r.ContextLines > 0 {
+		text = strings.TrimSuffix(text, "\n")
+	}
+	lines := strings.Split(text, "\n")
+	for i, line := range lines {
+		if !regex.MatchString(line) {
+			continue
+		}
+		if len(out.Matches) >= r.Limit || *bytes+len(path) >= r.MaxBytes {
+			return true
+		}
+		remaining := r.MaxBytes - *bytes - len(path)
+		text, truncated := BoundText(line, remaining)
+		match := Match{Path: path, Line: i + 1, Text: text}
+		remaining -= len(text)
+		if !truncated && r.ContextLines > 0 {
+			before, cutBefore := grepContext(lines[max(0, i-r.ContextLines):i], true, &remaining)
+			after, cutAfter := grepContext(lines[i+1:i+1+min(r.ContextLines, len(lines)-i-1)], false, &remaining)
+			match.Before, match.After = before, after
+			truncated = cutBefore || cutAfter
+		}
+		out.Matches = append(out.Matches, match)
+		*bytes = r.MaxBytes - remaining
+		if truncated {
+			return true
+		}
+	}
+	return false
 }
 
 func grepContext(lines []string, backwards bool, remaining *int) ([]string, bool) {

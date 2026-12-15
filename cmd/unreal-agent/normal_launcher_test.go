@@ -40,6 +40,8 @@ func normalFixture(t *testing.T, codex, claude bool) (*launcherFixture, *testcla
 	if err := os.WriteFile(filepath.Join(cli.Directory, "codex"), []byte("#!/bin/sh\nexit 0\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	// The synthetic CLIs come first; TestMain's stub copilot keeps any CLI the
+	// machine has out of every discovery (U21, U32).
 	t.Setenv("PATH", cli.Directory+string(os.PathListSeparator)+os.Getenv("PATH"))
 	t.Setenv("UNREAL_HARNESS_LLM_PROVIDER", "")
 	t.Setenv("UNREAL_HARNESS_LLM_MODEL", "")
@@ -69,16 +71,16 @@ func TestNormalLauncherFirstRunTwoProvidersDefaultPathsReuseAndResume(t *testing
 		return "openai-codex", nil
 	}}
 	var before host.View
-	l.attach = func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l.attach = func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		v, err := c.Inspect(ctx, id, 0, 256)
 		if err != nil || !v.Running {
 			t.Fatal("normal session not running", err)
 		}
 		providers, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.providers", ID: id})
-		if err != nil || len(providers.Providers) != 2 {
+		if err != nil || len(listedRoutes(t, providers.Providers)) != 2 {
 			t.Fatal("normal Host missing multiple providers", err)
 		}
-		for _, p := range providers.Providers {
+		for _, p := range listedRoutes(t, providers.Providers) {
 			if p.Availability != "available" || !p.Tools || p.ID == "claude-code" && p.ToolBridge != "available" {
 				t.Fatalf("wrong registration: %s %s %s tools=%v", p.ID, p.Availability, p.ToolBridge, p.Tools)
 			}
@@ -123,7 +125,7 @@ func TestNormalLauncherFirstRunTwoProvidersDefaultPathsReuseAndResume(t *testing
 	c := gateway.NewClient(f.o.socket)
 	defer c.Close()
 	stopMultiSession(t, c, before)
-	l.attach = func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l.attach = func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		v, e := c.Inspect(ctx, id, 0, 256)
 		selection := multiReport(t, v).Selection
 		if e != nil || !v.Running || v.Generation == before.Generation || selection == nil || selection.Provider != "openai-codex" {
@@ -159,17 +161,17 @@ func TestNormalLauncherFirstRunProviderAvailabilityAndExplicitInitialOverride(t 
 			l := launcher{start: f.start, choose: func([]string) (string, error) {
 				t.Fatal("sole provider or explicit override unexpectedly prompted")
 				return "", nil
-			}, attach: func(ctx context.Context, c *gateway.Client, id session.ID) error {
+			}, attach: func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 				v, err := c.Inspect(ctx, id, 0, 256)
 				selection := multiReport(t, v).Selection
 				if err != nil || selection == nil || selection.Provider != tc.initial {
 					t.Fatal("wrong initial provider", err)
 				}
 				p, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.providers", ID: id})
-				if err != nil || len(p.Providers) != 2 {
+				if err != nil || len(listedRoutes(t, p.Providers)) != 2 {
 					t.Fatal("supported provider missing", err)
 				}
-				for _, entry := range p.Providers {
+				for _, entry := range listedRoutes(t, p.Providers) {
 					wantAvailable := tc.codex && entry.ID == "openai-codex" || tc.claude && entry.ID == claudeagent.ProviderID
 					if (entry.Availability == "available") != wantAvailable || !wantAvailable && (entry.Reason == "" || entry.Reason.Hint() == "" || len(entry.Catalog.Models) != 0) {
 						t.Fatal("availability or safe reason incorrect")
@@ -202,7 +204,7 @@ func TestNormalLauncherConcurrentBootstrapNoOverwriteAndMalformedConfiguration(t
 	errs := make(chan error, 4)
 	for range 4 {
 		group.Go(func() {
-			l := launcher{start: f.start, attach: func(context.Context, *gateway.Client, session.ID) error { return nil }}
+			l := launcher{start: f.start, attach: func(context.Context, *gateway.Client, session.ID, string) error { return nil }}
 			errs <- l.run(t.Context(), []string{"concurrent"}, io.Discard)
 		})
 	}
@@ -245,7 +247,7 @@ func TestNormalLauncherMissingCatalogStartsWithLoginInstructions(t *testing.T) {
 	if err := os.Remove(filepath.Join(os.Getenv("HOME"), ".codex", "models_cache.json")); err != nil {
 		t.Fatal(err)
 	}
-	err := (launcher{start: f.start, attach: func(ctx context.Context, client *gateway.Client, id session.ID) error {
+	err := (launcher{start: f.start, attach: func(ctx context.Context, client *gateway.Client, id session.ID, _ string) error {
 		view, err := client.Inspect(ctx, id, 0, 256)
 		if err != nil || multiReport(t, view).Selection.Provider != loginProvider {
 			t.Fatal("missing catalog guessed an inference model", err)
@@ -281,7 +283,7 @@ func TestNormalBootstrapDoesNotGrantReadsOfPrivateWorkspace(t *testing.T) {
 				}
 			}
 			t.Chdir(workspace)
-			l := launcher{start: f.start, attach: func(context.Context, *gateway.Client, session.ID) error { return nil }}
+			l := launcher{start: f.start, attach: func(context.Context, *gateway.Client, session.ID, string) error { return nil }}
 			if err := l.run(t.Context(), nil, io.Discard); err != nil {
 				t.Fatal("private working directory prevented text startup", err)
 			}
@@ -300,14 +302,14 @@ func TestNormalLauncherPreservesExistingConfigAndRejectsIncompatibleHostReuse(t 
 	f, cli := normalFixture(t, true, true)
 	f.writeConfig(t) // legacy single-provider operator config; remains byte-for-byte unchanged
 	before, _ := os.ReadFile(f.o.config)
-	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		v, err := c.Inspect(ctx, id, 0, 256)
 		selection := multiReport(t, v).Selection
 		if err != nil || selection == nil || selection.Provider != f.config.Runtime.Provider.Provider || selection.Model != f.config.Runtime.Provider.Model.ID || selection.Effort != string(f.config.Runtime.ReasoningEffort) {
 			t.Fatal("explicit startup runtime changed", err)
 		}
 		out, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.providers", ID: id})
-		if err != nil || len(out.Providers) != 2 {
+		if err != nil || len(listedRoutes(t, out.Providers)) != 2 {
 			t.Fatal("legacy default config did not gain independent registration", err)
 		}
 		return nil
@@ -342,7 +344,7 @@ func TestNormalLauncherExplicitOverridesDoNotReadOrOverwriteDefaultConfig(t *tes
 	state := filepath.Join(privateCLIDirectory(t), "state")
 	socket := filepath.Join(privateCLIDirectory(t), "custom.sock")
 	var args launchOptions
-	l := launcher{start: func(o launchOptions) (*backgroundHost, error) { args = o; return f.start(o) }, attach: func(context.Context, *gateway.Client, session.ID) error { return nil }}
+	l := launcher{start: func(o launchOptions) (*backgroundHost, error) { args = o; return f.start(o) }, attach: func(context.Context, *gateway.Client, session.ID, string) error { return nil }}
 	if err := l.run(t.Context(), []string{"explicit", "--config", configPath, "--state-directory", state, "--socket", socket}, io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -363,16 +365,16 @@ func TestNormalDiscoveryTeamTrustAndRestartRetainsCanonicalSelection(t *testing.
 	f.writeConfig(t)
 	cli.Set(t, testclaude.Config{Subscription: "team", Catalog: hostClaudeCatalog})
 	var before host.View
-	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		v, err := c.Inspect(ctx, id, 0, 256)
 		if err != nil {
 			return err
 		}
 		out, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.providers", ID: id})
-		if err != nil || len(out.Providers) != 2 {
+		if err != nil || len(listedRoutes(t, out.Providers)) != 2 {
 			t.Fatal("normal trust discovery missing providers", err)
 		}
-		for _, p := range out.Providers {
+		for _, p := range listedRoutes(t, out.Providers) {
 			if p.ID == claudeagent.ProviderID && (p.Availability != "available" || !p.Tools) {
 				t.Fatal("the Claude Code route was not registered from the Team login", p.Availability, p.Tools)
 			}
@@ -398,7 +400,7 @@ func TestNormalDiscoveryTeamTrustAndRestartRetainsCanonicalSelection(t *testing.
 	case <-time.After(5 * time.Second):
 		t.Fatal("normal Host did not stop")
 	}
-	l.attach = func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l.attach = func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		v, err := c.Inspect(ctx, id, 0, 256)
 		if err != nil {
 			return err
@@ -426,7 +428,7 @@ func TestNormalRegisteredUnavailableInitialProviderNeverAutomaticallyFallsBack(t
 	f.config.Launcher.ClaudeBinary = cli.Binary
 	f.writeConfig(t) // initial Codex retained even though only Claude is healthy
 	var v host.View
-	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		v, _ = c.Inspect(ctx, id, 0, 256)
 		return nil
 	}}

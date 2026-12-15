@@ -50,15 +50,45 @@ func childStalled(r viewer.Row, s Snapshot, now time.Time) bool {
 	return r.ModelPhase == "" && r.Runtime != viewer.RuntimeRunning && childVisualState(r, s) == stateWorking && !r.LastActivityAt.IsZero() && now.Sub(r.LastActivityAt) >= 5*time.Minute
 }
 
-func cardModel(r viewer.Row) string {
+func cardModel(r viewer.Row, names ...map[string]string) string {
 	if r.Selection == nil {
 		return ""
 	}
+	// Optional second map: provider (route) ID -> mark, put in front of
+	// the model text. The short-name map stays keyed by model ID alone.
+	var marks map[string]string
+	if len(names) > 1 {
+		marks = names[1]
+	}
+	mark := ""
+	if marks != nil {
+		mark = marks[r.Selection.Provider]
+	}
 	value := r.Selection.Model
+	// Job 4, section 5: a child started on a kept old model version (recorded
+	// in the parent Session's history, projected as Row.OldModel) shows the
+	// mark after the model text. The route mark and short name keep their
+	// existing behaviour.
+	old := ""
+	if r.OldModel {
+		old = " 旧"
+	}
+	if len(names) > 0 {
+		if name := names[0][value]; name != "" {
+			value = name
+			if r.Selection.Effort != "" {
+				value += "/" + string(r.Selection.Effort)
+			}
+			return safeCardText(mark + value + old)
+		}
+	}
 	if r.Selection.Effort != "" {
 		value += " · " + string(r.Selection.Effort)
 	}
-	return safeCardText(value)
+	if mark != "" {
+		value = mark + value
+	}
+	return safeCardText(value + old)
 }
 
 // cardStats displays the child's latest context size and output speed, and
@@ -178,14 +208,14 @@ type workCardIndex struct {
 	at               time.Time
 }
 
-func buildWorkCards(s Snapshot, panel viewer.PanelSnapshot, now time.Time) ([]workCard, []workBead) {
-	index := newWorkCardIndex(s, panel, now)
+func buildWorkCards(s Snapshot, panel viewer.PanelSnapshot, now time.Time, names ...map[string]string) ([]workCard, []workBead) {
+	index := newWorkCardIndex(s, panel, now, names...)
 	return index.cards, index.beads
 }
 
 // Ordering, retention, safe strings and completion beads depend on data, not
 // the clock. Keep them until the source projection changes.
-func newWorkCardIndex(s Snapshot, panel viewer.PanelSnapshot, now time.Time) *workCardIndex {
+func newWorkCardIndex(s Snapshot, panel viewer.PanelSnapshot, now time.Time, names ...map[string]string) *workCardIndex {
 	u := UIState{Viewer: panel, Now: now}
 	rows := children(u, s)
 	marks := childMarks(rows)
@@ -210,7 +240,7 @@ func newWorkCardIndex(s Snapshot, panel viewer.PanelSnapshot, now time.Time) *wo
 	if main.Selection == nil {
 		main.Selection = s.Selection
 	}
-	cards := []workCard{{id: s.ID, title: "◆ メイン", main: true, model: cardModel(main), now: mainCardPulse(s, main, rows, now), observed: observed(main), activity: activityBuckets(main, now)}}
+	cards := []workCard{{id: s.ID, title: "◆ メイン", main: true, model: cardModel(main, names...), now: mainCardPulse(s, main, rows, now), observed: observed(main), activity: activityBuckets(main, now)}}
 	if main.Elapsed.Known {
 		cards[0].elapsed = coarseDuration(main.Elapsed.Value)
 	}
@@ -249,7 +279,7 @@ func newWorkCardIndex(s Snapshot, panel viewer.PanelSnapshot, now time.Time) *wo
 		seen[r.ID] = true
 		depth = max(depth, max(0, r.Depth-1))
 		nowText, fromModel := currentChildOperation(r)
-		card := workCard{id: r.ID, mark: marks[r.ID], title: childTitle(r), state: states[r.ID], depth: depth, elapsed: childElapsed(r, s, u), model: cardModel(r), stats: cardStats(r), now: nowText, observed: observed(r), activity: activityBuckets(r, now)}
+		card := workCard{id: r.ID, mark: marks[r.ID], title: childTitle(r), state: states[r.ID], depth: depth, elapsed: childElapsed(r, s, u), model: cardModel(r, names...), stats: cardStats(r), now: nowText, observed: observed(r), activity: activityBuckets(r, now)}
 		if fromModel {
 			card.nowModelBytes = len(card.now)
 		}

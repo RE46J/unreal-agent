@@ -3,6 +3,7 @@ package provider
 import (
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/fireworks"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/ollama"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/openai"
@@ -24,8 +25,14 @@ func Defaults(catalog map[string][]Model) []Descriptor {
 			return claudeagent.NewAPIClient(c.ClaudeAgent, m)
 		}},
 		// Claude Code runs its own tools; Unreal approves and records them (U21).
-		{ID: claudeagent.ProviderID, AuthMethods: []credential.Method{credential.OAuth}, Capabilities: []string{"reasoning"}, Models: catalog[claudeagent.ProviderID], LocalProcess: true, ExternalAuth: true, WindowPrompt: claudeagent.WindowPromptLine, CatalogModels: true, ToolCapability: func(c BuildConfig) bool { return c.ClaudeAgent.Binary != "" }, New: func(c BuildConfig, _ credential.Material) (Client, error) {
+		// Idle maintenance keeps the parent's prompt cache warm (1-E).
+		{ID: claudeagent.ProviderID, AuthMethods: []credential.Method{credential.OAuth}, Capabilities: []string{"reasoning"}, Models: catalog[claudeagent.ProviderID], LocalProcess: true, ExternalAuth: true, IdleMaintenance: true, WindowPrompt: claudeagent.WindowPromptLine, CatalogModels: true, ToolCapability: func(c BuildConfig) bool { return c.ClaudeAgent.Binary != "" }, New: func(c BuildConfig, _ credential.Material) (Client, error) {
 			return claudeagent.NewClient(c.ClaudeAgent)
+		}},
+		// The Copilot CLI runs its own tools on the user's Copilot login, and
+		// Unreal approves and records them; it holds no key (U21, U32).
+		{ID: copilotagent.ProviderID, AuthMethods: []credential.Method{credential.OAuth}, Capabilities: []string{"reasoning"}, Models: catalog[copilotagent.ProviderID], LocalProcess: true, ExternalAuth: true, WindowPrompt: copilotagent.WindowPromptLine, CatalogModels: true, ToolCapability: func(c BuildConfig) bool { return c.CopilotAgent.Binary != "" }, New: func(c BuildConfig, _ credential.Material) (Client, error) {
+			return copilotagent.NewClient(c.CopilotAgent)
 		}},
 		{ID: "openai", Endpoint: "https://api.openai.com/v1", AuthMethods: []credential.Method{credential.APIKey}, Capabilities: caps, Models: catalog["openai"], CatalogModels: true, New: func(c BuildConfig, m credential.Material) (Client, error) {
 			return openai.NewClient(openai.Config{APIKey: m.Token.Reveal(), BaseURL: c.Selection.Endpoint, MaxAttempts: &c.Selection.MaxAttempts, HTTPClient: c.HTTPClient})

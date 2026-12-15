@@ -172,7 +172,19 @@ func (o *contextObserver) observeItem(r itemRecord) {
 	case sessionstore.ToolCallStatus:
 		v.Operations = r.Operations
 		item.Data = v
-		o.queueChildReports(o.reports.ObserveItem(item), false, false)
+		delivered := o.reports.ObserveItem(item)
+		for i, id := range delivered {
+			for _, op := range r.Operations {
+				if op.ID == id {
+					job, _ := operation.DecodeRemoteJobState(op)
+					if plan, ok := decodeChildPlan(job); ok && plan.Action == "continue" {
+						delivered[i] = operation.ID(plan.Handle)
+					}
+					break
+				}
+			}
+		}
+		o.queueChildReports(delivered, false, false)
 		for _, op := range r.Operations {
 			o.operationIntent(op)
 		}

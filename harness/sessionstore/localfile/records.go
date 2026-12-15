@@ -65,7 +65,7 @@ func readRecordLog(id session.ID, encoded []byte) (*RecordLog, error) {
 // settlement and source attribution). Keep that replay confined to explicit
 // ContextIndex requests and to the same committed prefix as the query.
 func (v *RecordQueryView) ContextIndex(slot string) ([]byte, error) {
-	encoded, err := readRecordSection(io.NewSectionReader(v.file, 0, v.size))
+	encoded, err := readRecordSection(io.NewSectionReader(v.file, 0, v.index.Size))
 	if err != nil {
 		return nil, err
 	}
@@ -83,6 +83,7 @@ func (l *RecordLog) ContextIndex(slot string) ([]byte, error) {
 	}
 	if slot == "children" {
 		type child struct {
+			Rework  uint64 `json:",omitzero"`
 			Handle  operation.ID
 			Status  operation.Status
 			Locator record.Locator
@@ -98,7 +99,7 @@ func (l *RecordLog) ContextIndex(slot string) ([]byte, error) {
 				continue
 			}
 			plan, ok := decodeChildPlan(job)
-			if !ok || plan.Action != "start" || plan.ParentID != string(l.ID) {
+			if !ok || plan.Action != "start" && plan.Action != "continue" || plan.ParentID != string(l.ID) {
 				continue
 			}
 			loc := l.index.operations[i]
@@ -111,7 +112,11 @@ func (l *RecordLog) ContextIndex(slot string) ([]byte, error) {
 			if handle.FinishLocator == "" && handle.Finish != nil {
 				handle.FinishLocator = source
 			}
-			children = append(children, child{Handle: op.ID, Status: op.Status, Locator: source, Report: handle.FinishLocator})
+			id := op.ID
+			if plan.Action == "continue" {
+				id = operation.ID(plan.Handle)
+			}
+			children = append(children, child{Rework: plan.Rework, Handle: id, Status: op.Status, Locator: source, Report: handle.FinishLocator})
 		}
 		return json.Marshal(children)
 	}

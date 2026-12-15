@@ -4,11 +4,16 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/unreallabsai/unreal-agent/harness/llm"
+	"github.com/unreallabsai/unreal-agent/harness/permission"
+	"github.com/unreallabsai/unreal-agent/harness/tool/observed"
 )
 
 func TestAncestorInstructionsExcludeOnlyExistingFilesAboveWorkspace(t *testing.T) {
@@ -155,5 +160,52 @@ func TestGateDeniesForegroundAndBackgroundDelegation(t *testing.T) {
 				t.Fatalf("%s %s: %v", name, input, answer)
 			}
 		}
+	}
+}
+
+// A one-stage read or search inside the workspace is denied at the gate with
+// the file tools named, before Claude Code runs it (2-1). The Host's own
+// commands and every other command pass as they did, and the refused call is
+// not handed back to Unreal's shell (U22): markDenied runs for the gate's deny.
+func TestGateAnswersWorkspaceReadsWithoutRunningThem(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a.go", "go.mod"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("text\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const cli = "/opt/unreal/bin/unreal"
+	a := approver{cli: cli, dir: dir}
+	for _, command := range []string{"cat a.go", "grep -rn text", "sed -n '1,20p' a.go", "cd " + dir + " && cat go.mod", "rg -n text", "find . -name '*.go'"} {
+		input, _ := json.Marshal(map[string]string{"command": command})
+		out, _ := a.gate(t.Context(), hookInput{ToolName: "Bash", ToolInput: input})["hookSpecificOutput"].(map[string]any)
+		if out["permissionDecision"] != "deny" || out["permissionDecisionReason"] != permission.WorkspaceReadMessage(workspaceReadAnswer) {
+			t.Fatalf("%q: %v", command, out)
+		}
+	}
+	for _, command := range []string{"git log --oneline -5", "go test ./harness/", "cat /etc/hostname", "grep -c text a.go", "ls", "head -n 5 go.mod | cat", cli + " subagent wait H", cli + " state show"} {
+		input, _ := json.Marshal(map[string]string{"command": command})
+		answer := a.gate(t.Context(), hookInput{ToolName: "Bash", ToolInput: input})
+		if out, ok := answer["hookSpecificOutput"].(map[string]any); ok && out["permissionDecision"] == "deny" && out["permissionDecisionReason"] == permission.WorkspaceReadMessage(workspaceReadAnswer) {
+			t.Fatalf("%q was answered with the file tools", command)
+		}
+	}
+}
+
+// The gate's deny is Unreal's, so U22 leaves the call alone and Unreal never
+// runs the command a second time in its own shell.
+func TestWorkspaceReadDenyIsNotHandedBackToUnrealShell(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte("text\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	round := newTurn(t.Context(), func() {}, llm.RequestOptions{}, &writer{w: io.Discard}, observed.NewResults(), &approver{dir: dir}, dir, "session")
+	input, _ := json.Marshal(map[string]string{"command": "cat a.go"})
+	round.hook("gate", gateHook, hookInput{ToolName: "Bash", ToolInput: input, ToolUseID: "toolu_read"})
+	round.mu.Lock()
+	denied, refused := round.denied["toolu_read"], round.refused["toolu_read"]
+	round.mu.Unlock()
+	if !denied || refused {
+		t.Fatalf("denied=%v refused=%v: the gate's deny must be Unreal's alone", denied, refused)
 	}
 }

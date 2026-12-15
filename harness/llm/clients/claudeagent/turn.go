@@ -36,6 +36,8 @@ type turn struct {
 	directory string
 	session   string
 	echoed    bool // Claude Code took up Unreal's message
+	keepAlive bool // cache keep-alive: no tool runs, no conversation recorded
+	reply     bool // forked one-shot answer: read-only tools, nothing recorded
 
 	usageLimit subscriptionLimit // observed and read by the stream reader
 
@@ -77,6 +79,7 @@ type turn struct {
 }
 
 type stepStats struct {
+	creation                  cacheCreation
 	known                     bool
 	input, cached, cacheWrite int64
 	contextTokens             int64
@@ -196,6 +199,7 @@ func (t *turn) handle(f frame) *frame {
 				t.steps.known = true
 				t.steps.input += u.InputTokens + read + write
 				t.steps.cached += read
+				t.steps.creation = t.steps.creation.add(t.steps.cacheWrite, u.CacheCreation, write)
 				t.steps.cacheWrite += write
 				t.steps.output += u.OutputTokens
 				if reasoning, known := u.reasoningTokens(); known {
@@ -337,6 +341,26 @@ func (t *turn) handle(f frame) *frame {
 }
 
 func (t *turn) approve(id string, req controlRequest) {
+	if t.reply {
+		// The reply path reads only: Read/Grep/Glob are allowed without
+		// asking a human, and every other tool is refused.
+		if replyToolAllowed(req.ToolName) {
+			input := req.Input
+			if len(input) == 0 {
+				input = jsontext.Value("{}")
+			}
+			_ = t.out.reply(id, map[string]any{"behavior": "allow", "updatedInput": input})
+			return
+		}
+		_ = t.out.reply(id, map[string]any{"behavior": "deny", "message": replyDenied})
+		return
+	}
+	if t.keepAlive {
+		// A cache keep-alive runs no tool, so it asks nobody: Unreal's
+		// approver (and its TUI) stays untouched.
+		_ = t.out.reply(id, map[string]any{"behavior": "deny", "message": keepAliveDenied})
+		return
+	}
 	allowed, reason := t.approver.decide(t.ctx, req.ToolName, req.Input, req.ToolUseID)
 	if !allowed {
 		t.markDenied(req.ToolUseID)
@@ -353,6 +377,30 @@ func (t *turn) approve(id string, req controlRequest) {
 }
 
 func (t *turn) hook(id, callback string, in hookInput) {
+	if t.reply {
+		// Same read-only rule as approve, at the PreToolUse gate; the
+		// batch boundary records nothing and injects nothing.
+		if callback == gateHook {
+			if replyToolAllowed(in.ToolName) {
+				_ = t.out.reply(id, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PreToolUse", "permissionDecision": "allow", "permissionDecisionReason": replyAllowed}})
+				return
+			}
+			_ = t.out.reply(id, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": replyDenied}})
+			return
+		}
+		_ = t.out.reply(id, map[string]any{})
+		return
+	}
+	if t.keepAlive {
+		// The gate denies every tool before Claude Code's own rules, and the
+		// batch boundary records nothing.
+		if callback == gateHook {
+			_ = t.out.reply(id, map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": keepAliveDenied}})
+			return
+		}
+		_ = t.out.reply(id, map[string]any{})
+		return
+	}
 	switch callback {
 	case gateHook:
 		if in.ToolName == "Bash" && subagentWait(inputFields(in.ToolInput).Command) && t.opt.BeginTools != nil {
@@ -454,7 +502,7 @@ func (t *turn) batch(in hookInput) (answer map[string]any) {
 		return map[string]any{}
 	}
 	// A policy refusal can reach PostToolBatch without PreToolUse. Its wait
-	// runs through Unreal's Bash and must yield to the user as well.
+	// runs through Unreal's Bash, so report the same wait transition here.
 	for _, call := range in.ToolCalls {
 		if call.ToolName == "Bash" && subagentWait(inputFields(call.ToolInput).Command) && t.opt.BeginTools != nil {
 			if err := t.opt.BeginTools(t.ctx, true); err != nil {
@@ -644,6 +692,9 @@ func (t *turn) finish(result *frame) llm.Response {
 		if response.Generation == nil {
 			response.Usage = *mainUsage
 		}
+		if len(response.Usage.Raw) == 0 && response.Usage.CacheWriteInputTokens == mainUsage.CacheWriteInputTokens {
+			response.Usage.Raw = mainUsage.Raw
+		}
 		if !slices.Contains(mainUsage.Unknown, llm.UsageReasoning) {
 			response.Usage.ReasoningTokens = mainUsage.ReasoningTokens
 			response.Usage.Unknown = slices.DeleteFunc(response.Usage.Unknown, func(f llm.UsageField) bool { return f == llm.UsageReasoning })
@@ -682,6 +733,7 @@ func (s stepStats) report(model string) (llm.Usage, *llm.GenerationStatistics) {
 		return unknownUsage(), nil
 	}
 	u := llm.Usage{InputTokens: s.input, CachedInputTokens: s.cached, CacheWriteInputTokens: s.cacheWrite, OutputTokens: s.output, ReasoningTokens: s.reasoning}
+	u.Raw = s.creation.raw()
 	if s.reasoningUnknown {
 		u.Unknown = []llm.UsageField{llm.UsageReasoning}
 	}
@@ -698,6 +750,9 @@ func unknownUsage() llm.Usage {
 func reportedUsage(u usage) llm.Usage {
 	read, write := u.cacheTokens()
 	r := llm.Usage{InputTokens: u.InputTokens + read + write, CachedInputTokens: read, CacheWriteInputTokens: write, OutputTokens: u.OutputTokens}
+	if u.CacheCreation != nil {
+		r.Raw = u.CacheCreation.raw()
+	}
 	if reasoning, known := u.reasoningTokens(); known {
 		r.ReasoningTokens = reasoning
 	} else {

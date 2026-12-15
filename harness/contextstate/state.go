@@ -12,7 +12,7 @@ import (
 
 const Version uint32 = 1
 
-// State has the thirteen L2 slots. A zero-valued field is unknown until a
+// State has the fourteen L2 slots. A zero-valued field is unknown until a
 // recorded event supplies it. State contains neither prompts nor thinking.
 type State struct {
 	Version         uint32              `json:"version"`
@@ -27,6 +27,7 @@ type State struct {
 	QuestionsToUser Entries[Question]   `json:"questions_to_user"`
 	Artifacts       Entries[Artifact]   `json:"artifacts"`
 	Issues          Entries[Issue]      `json:"issues"`
+	DoneWhileIdle   Entries[IdleDone]   `json:"done_while_idle"`
 	RecentEvents    []RecentEvent       `json:"recent_events"`
 	Metrics         Metrics             `json:"metrics"`
 	LastHumanInput  uint64              `json:"last_human_input,omitzero"` // replay bookkeeping
@@ -200,6 +201,7 @@ type Child struct {
 	Outputs             string           `json:"outputs,omitempty"`
 	Verification        string           `json:"verification,omitempty"`
 	AcceptanceCriteria  string           `json:"acceptance_criteria,omitempty"`
+	ReviewedBy          string           `json:"reviewed_by,omitempty"`
 	Template            string           `json:"template"`
 	Model               string           `json:"model"`
 	Effort              string           `json:"effort"`
@@ -231,20 +233,21 @@ type ChildSummary struct {
 	State        ChildStatus    `json:"state"`
 	Accept       Acceptance     `json:"accept"`
 	ReviewReason string         `json:"review_reason,omitempty"`
+	ReviewedBy   string         `json:"reviewed_by,omitempty"`
 	Report       record.Locator `json:"report,omitempty"`
 	LastEvent    record.Locator `json:"last_event,omitempty"`
 }
 
 func (c Child) summary() ChildSummary {
 	return ChildSummary{
-		Title: c.Title, State: c.State, Accept: c.Accept, ReviewReason: c.ReviewReason,
+		Title: c.Title, State: c.State, Accept: c.Accept, ReviewReason: c.ReviewReason, ReviewedBy: c.ReviewedBy,
 		Report: c.Report, LastEvent: c.LastEvent,
 	}
 }
 
 func (s ChildSummary) child(handle string) Child {
 	return Child{
-		Handle: handle, Title: s.Title, State: s.State, Accept: s.Accept, ReviewReason: s.ReviewReason,
+		Handle: handle, Title: s.Title, State: s.State, Accept: s.Accept, ReviewReason: s.ReviewReason, ReviewedBy: s.ReviewedBy,
 		Report: s.Report, LastEvent: s.LastEvent,
 	}
 }
@@ -332,6 +335,17 @@ type Issue struct {
 	Text    string         `json:"text"`
 	Status  IssueStatus    `json:"status"`
 	Locator record.Locator `json:"locator"`
+}
+
+// IdleDone is one child's work that the harness checked and accepted while the
+// parent was not running. Line is the notice's own one line; the parent reads
+// it with the next request it makes for another reason.
+type IdleDone struct {
+	Evidence
+	Handle string         `json:"handle"`
+	Title  string         `json:"title,omitempty"`
+	Line   string         `json:"line"`
+	Report record.Locator `json:"report,omitempty"`
 }
 
 type RecentEvent struct {

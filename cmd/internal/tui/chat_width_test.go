@@ -31,7 +31,9 @@ func TestChatViewUsesTheWholeWidth(t *testing.T) {
 	if got := widest(ViewChat, 80); got > 80 {
 		t.Fatalf("Chat at 80 columns overflows to %d columns", got)
 	}
-	if got := widest(ViewSplit, 200); got > 110 {
+	// The new default gives Split chat 116 of 199 at width 200, so the
+	// widest run can reach ~116 (was capped at 100 before).
+	if got := widest(ViewSplit, 200); got > 120 {
 		t.Fatalf("Split at 200 columns lost its reading width: %d columns", got)
 	}
 }

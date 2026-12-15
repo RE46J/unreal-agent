@@ -3,6 +3,7 @@ package viewer
 import (
 	"context"
 	"encoding/json/v2"
+	"log/slog"
 	"reflect"
 	"slices"
 	"time"
@@ -32,6 +33,31 @@ type subscriptionNode struct {
 	unreadable bool
 	bytes      int64
 	scan       uint64
+	// sealed is set for an archived child projected from the summary beside
+	// its record. order then replaces starts and the cursor's Operation order.
+	sealed bool
+	order  []subagent.SubscriptionChildStart
+	// summarized is set once a summary of the archived record matched or was
+	// written. Reading any bytes of the record clears it.
+	summarized bool
+}
+
+// childStarts returns n's own child starts in the order of their Operations.
+func (n *subscriptionNode) childStarts() []subagent.SubscriptionChildStart {
+	if n.sealed {
+		return n.order
+	}
+	starts := n.starts.Ordered()
+	slices.SortFunc(starts, func(a, b subagent.SubscriptionChildStart) int { return n.cursor.OperationOrder(a.Handle, b.Handle) })
+	return starts
+}
+
+// Immediate fields and occupied index slots only. String backing and
+// allocator metadata are not included, as in the other diagnostics.
+func (n *subscriptionNode) estimatedBytes() int64 {
+	return int64(unsafe.Sizeof(*n)) + n.starts.EstimatedRetainedBytes() +
+		n.cursor.EstimatedRetainedBytes() +
+		slots[llm.SubscriptionObservation](cap(n.latest)) + slots[subagent.SubscriptionChildStart](cap(n.order))
 }
 
 func (n *subscriptionNode) observe(item sessionstore.Item) {
@@ -80,6 +106,14 @@ type subscriptionTree struct {
 
 func (r *subscriptionTree) refresh(ctx context.Context, n *subscriptionNode) {
 	n.scan = r.scan
+	if n.bytes == 0 && r.thaw(n) {
+		// Never read before: projected without opening the archived record.
+		r.dirty = true
+		r.metrics.Subscription().SummaryRead()
+		n.bytes = n.estimatedBytes()
+		r.metrics.Subscription().ObserveEntries(1, n.bytes)
+		return
+	}
 	oldLineage, oldUnreadable := n.lineage, n.unreadable
 	var oldLatest llm.SubscriptionObservations
 	observed := false
@@ -88,6 +122,7 @@ func (r *subscriptionTree) refresh(ctx context.Context, n *subscriptionNode) {
 		r.dirty = true
 		n.lineage, n.provider, n.latest = subscriptionLineage{}, "", nil
 		n.starts = subagent.SubscriptionChildStarts{}
+		n.sealed, n.order, n.summarized = false, nil, false
 	}, func(item sessionstore.Item) {
 		if !observed {
 			// A shallow copy suffices for comparing immutable window payloads.
@@ -104,11 +139,10 @@ func (r *subscriptionTree) refresh(ctx context.Context, n *subscriptionNode) {
 	if changed {
 		r.metrics.Subscription().Miss()
 		r.metrics.Subscription().Read(read)
-		// Immediate fields and occupied index slots only. String backing and
-		// allocator metadata are not included, as in the other diagnostics.
-		bytes := int64(unsafe.Sizeof(*n)) + n.starts.EstimatedRetainedBytes() +
-			n.cursor.EstimatedRetainedBytes() +
-			slots[llm.SubscriptionObservation](cap(n.latest))
+		if read > 0 {
+			n.summarized = false
+		}
+		bytes := n.estimatedBytes()
 		var entries int64
 		if n.bytes == 0 {
 			entries = 1
@@ -120,6 +154,15 @@ func (r *subscriptionTree) refresh(ctx context.Context, n *subscriptionNode) {
 	}
 	r.metrics.Reinterpreted(interpreted)
 	n.unreadable = err != nil
+	// The footer must drop an unreadable branch without losing observations
+	// from its siblings. Surface archive failures once per changed log, not
+	// on every one-second check of the same cached error.
+	if err != nil && ctx.Err() == nil && changed && n.cursor.Archived() {
+		slog.WarnContext(ctx, "read archived subscription usage", "session", n.id, "error", err)
+	}
+	if err == nil && !n.sealed && !n.summarized && n.cursor.Archived() && r.summarize(n) {
+		r.metrics.Subscription().SummaryWritten()
+	}
 	if oldUnreadable != n.unreadable || oldLineage != n.lineage || observed && !reflect.DeepEqual(oldLatest, n.latest) {
 		r.dirty = true
 	}
@@ -195,9 +238,7 @@ func (r *subscriptionTree) merge(ctx context.Context) (llm.SubscriptionObservati
 		}
 		seen[id] = true
 		latest.Merge(n.latest)
-		starts := n.starts.Ordered()
-		slices.SortFunc(starts, func(a, b subagent.SubscriptionChildStart) int { return n.cursor.OperationOrder(a.Handle, b.Handle) })
-		for _, start := range starts {
+		for _, start := range n.childStarts() {
 			queue = append(queue, edge{id, start})
 		}
 	}

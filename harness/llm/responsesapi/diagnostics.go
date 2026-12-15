@@ -1,15 +1,25 @@
 package responsesapi
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode"
 
 	"github.com/unreallabsai/unreal-agent/harness/primitives"
 )
 
-// FailureDiagnostic contains only closed categories and an HTTP status. It is
-// safe to retain at the public provider boundary; it contains no error body,
-// URL, headers, request IDs, arguments or wrapped transport error.
+// FailureDiagnostic contains closed categories and an HTTP status. For a 4xx
+// status it also keeps the provider's error type and message, so a failed
+// child shows why it failed (for example an account's region setting) instead
+// of reason=unknown. The message is shortened, keeps no control characters and
+// masks anything shaped like a credential (safeErrorMessage); the adapter masks
+// its own request header values before that. Bodies of other statuses, URLs,
+// headers, request IDs, arguments and the wrapped transport error are never
+// retained, so it is safe to retain at the public provider boundary.
 // Retryable describes the existing model-request retry policy, never permission
 // to replay an Operation. It does not initiate a retry.
 type FailureDiagnostic struct {
@@ -17,6 +27,8 @@ type FailureDiagnostic struct {
 	Status    int    `json:"status,omitempty"`
 	Reason    string `json:"reason"`
 	Retryable bool   `json:"retryable"`
+	Type      string `json:"type,omitempty"`
+	Message   string `json:"message,omitempty"`
 }
 
 func (d FailureDiagnostic) Safe() FailureDiagnostic {
@@ -29,6 +41,11 @@ func (d FailureDiagnostic) Safe() FailureDiagnostic {
 		d.Status = 0
 	}
 	d.Reason = safeFailureReason(d.Reason)
+	if d.Stage != "http_status" || d.Status < http.StatusBadRequest || d.Status >= http.StatusInternalServerError {
+		d.Type, d.Message = "", ""
+	}
+	d.Type = safeErrorType(d.Type)
+	d.Message = safeErrorMessage(d.Message)
 	return d
 }
 
@@ -49,6 +66,65 @@ func safeFailureReason(value string) string {
 	default:
 		return "unknown"
 	}
+}
+
+// maxErrorMessageRunes bounds a kept 4xx message. Provider explanations such as
+// OpenCode Go's region notice fit well inside it.
+const maxErrorMessageRunes = 300
+
+const diagRedacted = "[redacted]"
+
+var (
+	diagErrorTypePattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
+	diagBearerPattern    = regexp.MustCompile(`(?i)\bbearer\s+\S+`)
+	// Keys, tokens and account or workspace identifiers: long runs of letters,
+	// digits, '-', '_', '+' or '=' that mix letters and digits.
+	diagSecretPattern = regexp.MustCompile(`[A-Za-z0-9_+=-]{24,}`)
+)
+
+func safeErrorType(value string) string {
+	if diagErrorTypePattern.MatchString(value) {
+		return value
+	}
+	return ""
+}
+
+// safeErrorMessage keeps a provider's message readable but bounded: control
+// characters become spaces, runs of spaces collapse, a bearer value and
+// anything shaped like a key or identifier is masked, and the text is cut to
+// maxErrorMessageRunes. Applying it again changes nothing.
+func safeErrorMessage(value string) string {
+	value = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, value)
+	value = strings.Join(strings.Fields(value), " ")
+	value = diagBearerPattern.ReplaceAllString(value, "Bearer "+diagRedacted)
+	value = diagSecretPattern.ReplaceAllStringFunc(value, func(run string) string {
+		if strings.ContainsAny(run, "0123456789") && strings.IndexFunc(run, unicode.IsLetter) >= 0 {
+			return diagRedacted
+		}
+		return run
+	})
+	if runes := []rune(value); len(runes) > maxErrorMessageRunes {
+		value = string(runes[:maxErrorMessageRunes-1]) + "…"
+	}
+	return value
+}
+
+// maskValues replaces each credential value of at least four bytes in message,
+// longest first, so a whole "Bearer <token>" goes before its token alone.
+func maskValues(message string, values []string) string {
+	values = slices.Clone(values)
+	slices.SortStableFunc(values, func(a, b string) int { return cmp.Compare(len(b), len(a)) })
+	for _, value := range values {
+		if len(strings.TrimSpace(value)) >= 4 {
+			message = strings.ReplaceAll(message, value, diagRedacted)
+		}
+	}
+	return message
 }
 
 type diagnosticError struct {
@@ -80,6 +156,7 @@ func diagnosed(err error, d FailureDiagnostic) error {
 		if d.Reason == "unknown" {
 			d.Reason = safeFailureReason(api.Type)
 		}
+		d.Type, d.Message = api.Type, api.Message
 	}
 	return &diagnosticError{diagnostic: d.Safe(), cause: err}
 }
@@ -96,7 +173,7 @@ func Diagnose(err error) (FailureDiagnostic, bool) {
 		if api.StatusCode >= http.StatusOK && api.StatusCode < http.StatusMultipleChoices {
 			stage = "stream_error"
 		}
-		d := FailureDiagnostic{Stage: stage, Status: api.StatusCode, Reason: safeFailureReason(api.Code), Retryable: retryableResponseError(api, primitives.DefaultRemoteRequest("", "", "").RetryPolicy.RetryableStatusCodes)}
+		d := FailureDiagnostic{Stage: stage, Status: api.StatusCode, Reason: safeFailureReason(api.Code), Retryable: retryableResponseError(api, primitives.DefaultRemoteRequest("", "", "").RetryPolicy.RetryableStatusCodes), Type: api.Type, Message: api.Message}
 		if d.Reason == "unknown" {
 			d.Reason = safeFailureReason(api.Type)
 		}

@@ -8,6 +8,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -239,7 +240,7 @@ func TestSubagentRoleSelectionRoutingAndRestart(t *testing.T) {
 	}{
 		{"lead", "openai-codex", leadModel, "max"},
 		{"worker", opencodego.ProviderID, "deepseek-v4.1-flash", "max"},
-		{"collector", opencodego.ProviderID, "kimi-k2.7-code", ""},
+		{"collector", opencodego.ProviderID, "minimax-m3", ""},
 	} {
 		if out, err := h.chooseRole(t, c.role, c.provider, c.model, c.effort); err != nil || out.Pending {
 			t.Fatalf("%s: %+v, %v", c.role, out, err)
@@ -262,9 +263,16 @@ func TestSubagentRoleSelectionRoutingAndRestart(t *testing.T) {
 		if err != nil || child.Configuration == nil {
 			t.Fatal("missing direct child configuration", err)
 		}
+		// A direct start keeps its own role's settings and the template's effort.
+		provider, model, effort := opencodego.ProviderID, "deepseek-v4.1-flash", "max"
+		if name == "lead" {
+			provider, model, effort = "openai-codex", leadModel, "max"
+		} else if name == "collector" {
+			model, effort = "minimax-m3", ""
+		}
 		selection := sessionstore.SelectionFromConfiguration(child.Configuration.Runtime)
-		if child.Configuration.Layer != "lead" || selection == nil || selection.Provider != "openai-codex" || selection.Model != leadModel || selection.Effort != "max" {
-			t.Fatalf("main -> %s must use the lead selection: layer=%q runtime=%+v", name, child.Configuration.Layer, selection)
+		if child.Configuration.Layer != "lead" || selection == nil || selection.Provider != provider || selection.Model != model || string(selection.Effort) != effort {
+			t.Fatalf("main -> %s must use its own role: layer=%q runtime=%+v; want %s/%s %s", name, child.Configuration.Layer, selection, provider, model, effort)
 		}
 	}
 	// A collector's own selection is used when a lead starts it.
@@ -295,7 +303,7 @@ func TestSubagentRoleSelectionRoutingAndRestart(t *testing.T) {
 	h.server.mu.Lock()
 	models := slices.Clone(h.server.models)
 	h.server.mu.Unlock()
-	if !slices.Contains(models, "deepseek-v4.1-flash") || !slices.Contains(models, "kimi-k2.7-code") || slices.Contains(models, leadModel) {
+	if !slices.Contains(models, "deepseek-v4.1-flash") || !slices.Contains(models, "minimax-m3") || slices.Contains(models, leadModel) {
 		t.Fatalf("Go wire models: %v", models)
 	}
 	before := h.mustCLI(t, "", "model", "show")
@@ -333,12 +341,14 @@ func TestSubagentRoleSelectionRoutingAndRestart(t *testing.T) {
 		t.Fatal("partial analysis tree")
 	}
 	var direct, workersBelowLead, collectorsBelowLead int
+	directRoles := map[string]int{}
 	for _, metric := range report.Sessions {
 		if metric.ParentID == "designer" {
 			direct++
-			if metric.Layer != "lead" || metric.LayerSource != "measured" || metric.Provider != "openai-codex" || metric.Model != leadModel || metric.Effort != "max" {
+			if metric.Layer != "lead" || metric.LayerSource != "measured" {
 				t.Fatalf("/analyze mislabeled a direct child: %+v", metric)
 			}
+			directRoles[metric.Provider+" "+metric.Model+" "+string(metric.Effort)]++
 		} else if metric.ParentID != "" {
 			if metric.LayerSource != "measured" || metric.Provider != opencodego.ProviderID {
 				t.Fatalf("/analyze lost the nested child's role: %+v", metric)
@@ -351,7 +361,7 @@ func TestSubagentRoleSelectionRoutingAndRestart(t *testing.T) {
 				}
 			case "collector":
 				collectorsBelowLead++
-				if metric.Model != "kimi-k2.7-code" || metric.Effort != "" {
+				if metric.Model != "minimax-m3" || metric.Effort != "" {
 					t.Fatalf("nested collector runtime: %+v", metric)
 				}
 			default:
@@ -362,15 +372,22 @@ func TestSubagentRoleSelectionRoutingAndRestart(t *testing.T) {
 	if direct != 11 || workersBelowLead != 2 || collectorsBelowLead != 1 {
 		t.Fatalf("analysis sessions: direct=%d worker=%d collector=%d", direct, workersBelowLead, collectorsBelowLead)
 	}
-	// Explicit Codex overrides bind the resolved lead role first, preserving
-	// fields that the CLI did not override and the workers' separate selections.
+	// Each direct start kept its own role: 3 leads on Codex, 6 workers on
+	// Flash at the worker's effort, and 2 collectors on MiniMax.
+	wantDirect := map[string]int{"openai-codex " + leadModel + " max": 3, opencodego.ProviderID + " deepseek-v4.1-flash max": 6, opencodego.ProviderID + " minimax-m3 ": 2}
+	if !maps.Equal(directRoles, wantDirect) {
+		t.Fatalf("direct roles: %v; want %v", directRoles, wantDirect)
+	}
+	// A per-start request overrides only what it names, on the template's own
+	// role, and keeps the fields it does not name.
 	for _, override := range []struct {
-		template, model, effort string
-		flags                   []string
+		template, provider, model, effort string
+		flags                             []string
 	}{
-		{"worker-max", leadModel, "high", []string{"--effort", "high"}},
-		{"worker-low", "gpt-6-astra", "max", []string{"--model", "gpt-6-astra"}},
-		{"collector", "gpt-6-astra", "high", []string{"--model", "gpt-6-astra", "--effort", "high"}},
+		{"worker-max", opencodego.ProviderID, "deepseek-v4.1-flash", "high", []string{"--effort", "high"}},
+		// A model-only request on another connection takes that model's default effort.
+		{"worker-low", "openai-codex", "gpt-6-astra", "high", []string{"--model", "gpt-6-astra"}},
+		{"collector", "openai-codex", "gpt-6-astra", "high", []string{"--model", "gpt-6-astra", "--effort", "high"}},
 	} {
 		started := h.mustCLI(t, "Keep explicit overrides.", append([]string{"start", "--template", override.template}, override.flags...)...)
 		handle := childHandle.FindStringSubmatch(started)[1]
@@ -384,7 +401,7 @@ func TestSubagentRoleSelectionRoutingAndRestart(t *testing.T) {
 			t.Fatal("missing override child configuration", err)
 		}
 		selection := sessionstore.SelectionFromConfiguration(child.Configuration.Runtime)
-		if child.Configuration.Layer != "lead" || selection == nil || selection.Provider != "openai-codex" || selection.Model != override.model || string(selection.Effort) != override.effort {
+		if child.Configuration.Layer != "lead" || selection == nil || selection.Provider != override.provider || selection.Model != override.model || string(selection.Effort) != override.effort {
 			t.Fatalf("explicit override changed: layer=%q runtime=%+v", child.Configuration.Layer, selection)
 		}
 	}
@@ -604,7 +621,7 @@ func TestSubagentUnavailableWorkerDoesNotFallback(t *testing.T) {
 	if _, err := h.chooseRole(t, "worker", opencodego.ProviderID, "deepseek-v4.1-flash", "max"); err != nil {
 		t.Fatal(err)
 	}
-	// A direct worker uses the lead selection, so make that route unavailable.
+	// A direct worker uses its own role's route, so make that route unavailable.
 	if _, err := h.chooseRole(t, "lead", opencodego.ProviderID, "deepseek-v4.1-flash", "max"); err != nil {
 		t.Fatal(err)
 	}
@@ -663,7 +680,7 @@ func TestSubagentRoleClaudeGuidance(t *testing.T) {
 		"lead: openai-codex · gpt-6.2-sol · max effort · Templates: lead",
 		"worker: opencode-go · deepseek-v4.1-flash · max effort · Templates: worker-high, worker-low, worker-max, worker-medium, worker-xhigh",
 		"collector: claude · claude-configured-a · Templates: collector. Use these through a lead.",
-		"Worker and collector templates started directly by the main Session run on the lead model and effort",
+		"Worker and collector templates you start directly use their own role's provider, model and effort",
 		"Send hands-on work through a lead",
 	} {
 		if !strings.Contains(prompt, text) {
@@ -821,6 +838,8 @@ func TestOpenCodeGoSubagentSelectionAndRuntimeRouting(t *testing.T) {
 	if list := h.mustCLI(t, "", "list", "--all"); !strings.Contains(list, string(handle)+"  lead (deepseek-v4.1-flash max)  completed  lead done") {
 		t.Fatal(list)
 	}
+	h.mustCLI(t, "re-review the feature", "continue", string(handle))
+	h.waitReport(t, string(handle), "re-reviewed")
 	// Both real model transports must carry the chosen model and effort,
 	// including the worker launched by this lead, not just a top-level worker.
 	h.gpt.mu.Lock()
@@ -1008,13 +1027,15 @@ func TestOpenCodeGoSubagentsWithoutCodexAfterHostRestart(t *testing.T) {
 	}
 	h.mustCLI(t, "", "approve", handle[1], request[1], "allow")
 	h.waitReport(t, handle[1], "worker done")
-	if list := h.mustCLI(t, "", "list", "--all"); !strings.Contains(list, handle[1]+"  worker-low (deepseek-v4.1-flash max)  completed  worker done") {
+	// The worker role names Flash without an effort, so worker-low keeps its
+	// template's own effort on it.
+	if list := h.mustCLI(t, "", "list", "--all"); !strings.Contains(list, handle[1]+"  worker-low (deepseek-v4.1-flash low)  completed  worker done") {
 		t.Fatal(list)
 	}
 	h.gpt.mu.Lock()
 	efforts := slices.Clone(h.gpt.workerEffort)
 	h.gpt.mu.Unlock()
-	if len(efforts) == 0 || slices.ContainsFunc(efforts, func(e string) bool { return e != "max" }) {
+	if len(efforts) == 0 || slices.ContainsFunc(efforts, func(e string) bool { return e != "low" }) {
 		t.Fatal("worker efforts", efforts)
 	}
 	h.server.check(t)

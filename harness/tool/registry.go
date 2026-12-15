@@ -21,6 +21,9 @@ const (
 	// ClaudeCodeName records a call Claude Code ran itself (U21). Unreal keeps
 	// its reported result as a receipt and never executes the call.
 	ClaudeCodeName = "claude_code"
+	// CopilotCLIName records a call the Copilot CLI ran itself, as
+	// ClaudeCodeName does for Claude Code.
+	CopilotCLIName = "copilot_cli"
 )
 
 type registry struct {
@@ -42,6 +45,7 @@ type StaticTranslators struct {
 	Bash                          Translator
 	ViewImage                     Translator
 	ClaudeCode                    Translator
+	CopilotCLI                    Translator
 }
 
 func NewRegistry(configured StaticTranslators, enabled ...string) Registry {
@@ -62,11 +66,15 @@ func NewRegistry(configured StaticTranslators, enabled ...string) Registry {
 	if configured.ClaudeCode == nil {
 		configured.ClaudeCode = unavailableTranslator{name: ClaudeCodeName}
 	}
+	if configured.CopilotCLI == nil {
+		configured.CopilotCLI = unavailableTranslator{name: CopilotCLIName}
+	}
 	current.staticTranslators = map[string]Translator{
 		BashName:       configured.Bash,
 		ViewImageName:  configured.ViewImage,
 		SkillUseName:   &skillUseTranslator{registry: current},
 		ClaudeCodeName: configured.ClaudeCode,
+		CopilotCLIName: configured.CopilotCLI,
 	}
 	for name, translator := range map[string]Translator{ASTGrepName: configured.ASTGrep, ASTEditName: configured.ASTEdit, ReadName: configured.Read, WriteName: configured.Write, EditName: configured.Edit, GrepName: configured.Grep, GlobName: configured.Glob} {
 		if translator == nil {

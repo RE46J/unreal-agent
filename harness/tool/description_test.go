@@ -7,9 +7,11 @@ import (
 
 func TestConciseDescriptionsRetainToolContracts(t *testing.T) {
 	wants := map[string][]string{
-		ReadName:  {"whole-file SHA-256 revision", "range reads", "Binary files"},
+		ReadName:  {"whole-file SHA-256 revision", "range reads", "Binary files", `files=[{"path":"a.go","ranges":[{"start_line":10`},
 		WriteName: {"shared mutation lock", "Full Access", "Absolute paths", "parent directory must exist", "expected:{exists:false}"},
 		EditName:  {"Full Access", "expected whole-file revision", "replace_all:true", "stale edits"},
+		GrepName:  {"one file or under a directory", "context_lines", "glob", "e.g."},
+		GlobName:  {"instead of find -name"},
 	}
 	for _, d := range nativeDefinitions() {
 		for _, want := range wants[d.Tool.Name] {

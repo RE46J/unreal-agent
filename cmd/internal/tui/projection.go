@@ -28,10 +28,13 @@ const transcriptDisplayEntries = 1024
 type Entry struct {
 	Role, Text, Code string
 	PeerID, PeerKind string
-	TurnID           session.TurnID
-	At               time.Time
-	Sequence         sessionstore.Sequence
-	Clipped          bool
+	// PeerQuiet marks a child's notice of work the harness already checked and
+	// accepted: it never starts a parent turn, as ready and progress do not.
+	PeerQuiet bool
+	TurnID    session.TurnID
+	At        time.Time
+	Sequence  sessionstore.Sequence
+	Clipped   bool
 	// Sanitization must not turn a rejected provider URL into a clickable one.
 	UnsafeLinks bool
 	Calls       []Receipt
@@ -83,6 +86,13 @@ func projectEntries(item host.HistoryItem, scopes *llm.ToolScopes) []Entry {
 			result[len(result)-1].TurnID = session.TurnID(a.ID)
 		} else if a != nil && a.Kind == llm.ActivityFastUnsupported {
 			add("host", a.Reason, "")
+		} else if a != nil && (a.Kind == llm.ActivityModelVersionRewrite || a.Kind == llm.ActivityModelVersionOld) && a.Reason != "" {
+			// Job 4, sections 4-a/5: the one-line notice in the conversation,
+			// built from the canonical record the resolver wrote.
+			add("host", a.Reason, "")
+		}
+		if d.Kind == sessionstore.HostReply && d.Reply != nil && d.Reply.Text != "" {
+			add("agent", d.Reply.Text, "reply")
 		}
 		if d.Kind == sessionstore.HostContext && d.Context != nil && d.Context.Conversation != nil {
 			r := d.Context.Conversation
@@ -111,6 +121,7 @@ func projectEntries(item host.HistoryItem, scopes *llm.ToolScopes) []Entry {
 			if peer, err := d.DecodePeerMessage(); err == nil {
 				add("peer", peer.Text, "")
 				result[0].PeerID, result[0].PeerKind = SafeText(peer.Sender), SafeText(peer.Kind)
+				result[0].PeerQuiet = peer.Kind == "ended" && peer.AutoAccepted
 			}
 		case inbox.InputControl:
 			if control, err := d.DecodeControlMessage(); err == nil {

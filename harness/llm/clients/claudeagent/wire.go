@@ -69,13 +69,19 @@ type noResponseRetry struct {
 	RetryWaitMS int64 `json:"retry_wait_ms"`
 }
 
+type cacheCreation struct {
+	Five *int64 `json:"ephemeral_5m_input_tokens,omitzero"`
+	Hour *int64 `json:"ephemeral_1h_input_tokens,omitzero"`
+}
+
 type usage struct {
-	InputTokens                   int64  `json:"input_tokens"`
-	CacheCreationInputTokens      *int64 `json:"cache_creation_input_tokens"`
-	CacheReadInputTokens          *int64 `json:"cache_read_input_tokens"`
-	OutputTokens                  int64  `json:"output_tokens"`
-	ReasoningTokens               *int64 `json:"reasoning_tokens"`
-	ThinkingTokens                *int64 `json:"thinking_tokens"`
+	CacheCreation                 *cacheCreation `json:"cache_creation"`
+	InputTokens                   int64          `json:"input_tokens"`
+	CacheCreationInputTokens      *int64         `json:"cache_creation_input_tokens"`
+	CacheReadInputTokens          *int64         `json:"cache_read_input_tokens"`
+	OutputTokens                  int64          `json:"output_tokens"`
+	ReasoningTokens               *int64         `json:"reasoning_tokens"`
+	ThinkingTokens                *int64         `json:"thinking_tokens"`
 	inputReported, outputReported bool
 }
 
@@ -130,6 +136,9 @@ func (u usage) merge(next usage) usage {
 	}
 	if next.CacheReadInputTokens != nil {
 		u.CacheReadInputTokens = next.CacheReadInputTokens
+	}
+	if next.CacheCreation != nil {
+		u.CacheCreation = next.CacheCreation
 	}
 	if next.CacheCreationInputTokens != nil {
 		u.CacheCreationInputTokens = next.CacheCreationInputTokens

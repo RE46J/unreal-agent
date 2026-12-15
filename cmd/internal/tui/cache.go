@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"maps"
 	"reflect"
 	"sort"
 	"strings"
@@ -53,6 +54,8 @@ type bodyCache struct {
 	work                       *workCardIndex
 	workKey                    projectionKey
 	workSecond                 int64
+	names                      map[string]string
+	routeMarks                 map[string]string
 	cards                      []workCard
 	beads                      []workBead
 	rendered                   frameCache
@@ -396,6 +399,9 @@ func (c *bodyCache) inputFrame(s Snapshot, u UIState, width, height int) (Frame,
 		return Frame{}, false
 	}
 	l := makeLayout(width, height)
+	if u.View.effective(width) == ViewSplit {
+		l = applySplitWidths(l, u.splitConfig)
+	}
 	if height < 16 {
 		return Frame{}, false
 	}
@@ -480,10 +486,15 @@ func (c *bodyCache) end() {
 	}
 }
 
+func mapsClone(m map[string]string) map[string]string { return maps.Clone(m) }
+func mapsEqual(a, b map[string]string) bool           { return maps.Equal(a, b) }
+
 func (c *bodyCache) workCards(s Snapshot, u UIState) ([]workCard, []workBead) {
 	k := renderProjection(s, u)
-	if c.work == nil || !k.reusable() || c.workKey != k {
-		c.work = newWorkCardIndex(s, u.Viewer, u.Now)
+	if c.work == nil || !k.reusable() || c.workKey != k || !mapsEqual(c.names, u.displayNames) || !mapsEqual(c.routeMarks, u.displayRouteMarks) {
+		c.work = newWorkCardIndex(s, u.Viewer, u.Now, u.displayNames, u.displayRouteMarks)
+		c.names = mapsClone(u.displayNames)
+		c.routeMarks = mapsClone(u.displayRouteMarks)
 		c.workKey, c.workSecond = k, u.Now.Unix()
 		c.cards, c.beads = c.work.cards, c.work.beads
 	} else if c.workSecond != u.Now.Unix() {

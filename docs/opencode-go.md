@@ -1,12 +1,12 @@
 # OpenCode Go 接続
 
-OpenCode Go のモデル（取り込み元が実機で確かめた 24 個。先頭は DeepSeek V4.1 Flash）を、Claude の下で実装と調査を
+OpenCode Go のモデル（取り込み元が実機で確かめた 24 個のうち、公開の一覧に残る 18 個。先頭は DeepSeek V4.1 Flash）を、Claude の下で実装と調査を
 担当するモデルの選択肢として使うための接続の仕様です。
 
 ## 目的
 
 現在の機能に影響を与えず、Claude の下で実装・調査を担当するモデルの選択肢として
-OpenCode のモデルを追加します。使えるのは、取り込み元が実機で確かめた 24 個のモデルで、先頭は DeepSeek V4.1 Flash
+OpenCode のモデルを追加します。使えるのは、取り込み元が実機で確かめた 24 個のうち公開の一覧に残る 18 個のモデルで、先頭は DeepSeek V4.1 Flash
 （`deepseek-v4.1-flash`）です。何も設定しなければ、動作は今までと同じです。
 
 ## 使い方
@@ -57,7 +57,7 @@ Mac のランチャーは同じ保存先を使い、同じ環境の全ワーク�
 出れば使えます。Unreal を起動し直す必要はありません。Unreal が動いていなければ、`unreal` を起動すると
 最初から出ます。
 
-`/model` で「OpenCode Go」を選ぶと、モデルの一覧が出ます。取り込み元が実機で確かめた 24 個から選び、effort の段階が
+`/model` で「OpenCode Go」を選ぶと、モデルの一覧が出ます。取り込み元が実機で確かめたモデル（今は 18 個）から選び、effort の段階が
 あるモデルは続けて effort も選びます（一覧に effort がないモデルは、その段階が出ません）。選んだモデルは
 現在のツール一式が完了したあとのリクエストから適用し、話している相手（指揮者）が替わります。実装者（サブエージェント）は各自のモデルで作業を続けます。[モデルの選択と切り替え](ja/providers.md#モデルの選択と切り替え-model)
 
@@ -163,7 +163,8 @@ Codex 無効・自動検出なしの Host でも、利用可能な Go または 
 - 管理ストアに `opencode-go` / `api_key` / `primary` があるときだけ、公開のモデル一覧
   （`https://opencode.ai/inference/go/v1/models`）を読んで `opencode-go` を登録します。一覧はキーを
   送らず、リダイレクトを拒否し、20 秒で打ち切ります。
-- 選択肢に出すのは、取り込み元が実機で確かめた 24 個のモデルです。先頭が `deepseek-v4.1-flash` で、残りは一覧の順
+- 選択肢に出すのは、取り込み元が実機で確かめたモデルのうち、公開の一覧に残る 18 個です。2026-12-07 に、一覧から
+  消えた `glm-5.2`、`hy3`、`hy4-preview`、`kimi-k2.7-code`、`longcat-2.0`、`step-5-preview` を外しました。先頭が `deepseek-v4.1-flash` で、残りは一覧の順
   です（一覧の順は OpenCode が決めているので、並べ替えません）。名前、effort、文脈長を読みます。一覧に
   既定の effort がないので、`high` があれば `high` を既定にします。
 - 一覧に Unreal の effort（`low`〜`max`）がないモデルは、effort を選ばせず、要求にも `reasoning` を
@@ -223,6 +224,12 @@ OpenAI の名前で固定されています。OpenCode が枯渇を別のコー�
 `Retry-After`、`try again in` の解除ヒントを使い、TUI に `usage limit — waiting until <時刻>` を表示します。
 ヒントがない場合は既存バックオフの最長段階（30 秒）を使います。待機回数の上限はなく、`/stop` は直ちに反映されます。
 `insufficient_quota` など、利用上限以外の恒久エラーは従来どおり失敗を返します。
+
+4xx の失敗では、提供元の `error.type` と `message` を失敗の理由（子なら親への終了の知らせ）と記録に残します
+（2026-12-07。Codex など同じ経路の接続も同じ）。例は、組織の地域の設定で使えないモデルの 400
+（`invalid_request_error`、`This OpenCode Go model is hosted outside Europe and the United States. …`）です。
+送ったヘッダーの値（キーなど）と、キーや ID に見える長い英数字は `[redacted]` に置き換え、300 文字で切ります。
+`code` と `param`、5xx とストリーム中のエラーの本文は残しません。
 
 ### 接続検証（2026-11-02）
 

@@ -109,7 +109,7 @@ func TestCoordinatorStopsAfterCancellationIsRecorded(t *testing.T) {
 }
 
 func TestCoordinatorCancelsCompactionWithoutRecordingAResponse(t *testing.T) {
-	for _, mode := range []inbox.ControlMode{inbox.StopHard, "steer"} {
+	for _, mode := range []inbox.ControlMode{inbox.StopHard, inbox.InterruptAgent} {
 		t.Run(string(mode), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				run := newStopTestRun(t, 0)
@@ -122,10 +122,9 @@ func TestCoordinatorCancelsCompactionWithoutRecordingAResponse(t *testing.T) {
 				run.start(t)
 				run.input(t, externalEvent(t, 0, "first", "hello"))
 				run.current.state.currentTurnType = session.TurnCompaction
-				if mode == "steer" {
+				run.input(t, stopInput(t, "stop", mode))
+				if mode == inbox.InterruptAgent {
 					run.input(t, externalEvent(t, 0, "second", "change course"))
-				} else {
-					run.input(t, stopInput(t, "stop", mode))
 				}
 				wantType := session.TurnRegular
 				if mode == inbox.StopHard {

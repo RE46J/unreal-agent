@@ -263,6 +263,12 @@ func restoreLog(t *testing.T, dir string, id session.ID, data []byte) {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(err)
 	}
+	// This fixture rewinds the log to an earlier crash boundary. Discard
+	// the compressed copy of the later history too, or the next append
+	// would correctly reject the two conflicting transcripts.
+	if err := os.Remove(path + ".gz"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
 	if len(data) == 0 {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)

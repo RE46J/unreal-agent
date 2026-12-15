@@ -53,7 +53,13 @@ func TelemetryLines(r Report, kinds ...string) []string {
 				line += fmt.Sprintf(" reason=%s call_id=%s before_bytes=%d after_bytes=%d", viewer.SafeText(a.Redaction.Reason), viewer.SafeText(a.Redaction.CallID), a.Redaction.BeforeBytes, a.Redaction.AfterBytes)
 			}
 		case "claude_usage":
-			lines = append(lines, "Claude Code turn usage "+viewer.SafeText(a.ID)+" at="+timestamp(a.EndedAt)+" (turn total)")
+			head := "Claude Code turn usage " + viewer.SafeText(a.ID) + " at=" + timestamp(a.EndedAt) + " (turn total)"
+			if a.Reason == "cache_keepalive" {
+				// The keep-alive repeats the last call to hold the cache; it
+				// is usage of no turn, and /analyze keeps that apart.
+				head = "Claude Code cache keep-alive usage " + viewer.SafeText(a.ID) + " at=" + timestamp(a.EndedAt) + " reason=" + viewer.SafeText(a.Reason)
+			}
+			lines = append(lines, head)
 			if a.Usage == nil {
 				lines = append(lines, "usage unknown")
 			} else {

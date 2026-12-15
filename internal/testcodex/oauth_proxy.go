@@ -129,7 +129,9 @@ func newNativeOAuthProxy(t *testing.T, publicSentinel string, handler, directHan
 		status := int(fixture.Status.Load())
 		if status != http.StatusOK {
 			w.WriteHeader(status)
-			io.WriteString(w, `{"error":{"message":"private-fixture-response","code":"private-fixture-code"}}`)
+			// A 4xx keeps the provider's message (2026-12-07), so only the code
+			// is a value that must never show.
+			io.WriteString(w, `{"error":{"message":"fixture-response","code":"private-fixture-code"}}`)
 			return
 		}
 		if handler != nil {

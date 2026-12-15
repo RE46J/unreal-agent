@@ -36,18 +36,17 @@ const toolCallRunGracePeriod = time.Second
 const interruptedOperationResult = "中断されたため結果は不明。必要なら状態を確かめてから続けること"
 
 type coordinator struct {
-	dependencies   Dependencies
-	state          loopState
-	stop           stopState
-	cancelModel    context.CancelFunc
-	pendingCancels map[operation.ID]string
-	bridgeRequests chan bridgeRequest
-	bridge         *bridgeRound
-	bridgeActive   bool
-	// backgroundTurn: the model call in flight was started by agents'
-	// messages, not by new user input (turnExternals counts those seen).
-	backgroundTurn     bool
-	waitingForChildren bool
+	dependencies Dependencies
+	state        loopState
+	stop         stopState
+	cancelModel  context.CancelFunc
+	// modelCallStarted is when the running model call began. A Claude Code
+	// call spans its whole turn, tools included, so the reply path's status
+	// counts the busy time from here rather than from the last call's end.
+	modelCallStarted   time.Time
+	pendingCancels     map[operation.ID]string
+	bridgeRequests     chan bridgeRequest
+	bridge             *bridgeRound
 	turnExternals      int
 	modelOrigin        session.TurnID
 	modelWindow        record.Locator
@@ -58,15 +57,37 @@ type coordinator struct {
 	contextRetry       bool
 	recordedInputIDs   map[inbox.ID]bool
 	childReports       *reporting.Index // only needed to suppress interrupted-child notices during restore
-	idleRequest        llm.Request
-	idleOptions        llm.RequestOptions
-	idlePending        bool
-	cancelIdle         context.CancelCauseFunc
-	idleDone           chan struct{}
-	modelRetry         <-chan time.Time
-	usageRetryAt       time.Time
-	completedChildren  []operation.Operation
-	failedModel        *failedModelTurn
+	// idleRequest and idleOptions are the last real request's shape, kept
+	// until the next real call replaces them: the cache keep-alive reuses them.
+	idleRequest llm.Request
+	idleOptions llm.RequestOptions
+	// idlePending reports that idleRequest came from a real call, so the
+	// keep-alive has a request to repeat.
+	idlePending bool
+	cancelIdle  context.CancelCauseFunc
+	idleDone    chan struct{}
+	// replyRunningID names the user input the forked reply path is answering
+	// now (empty when none runs). Stage E keeps that input out of the working
+	// path until the reply call finishes.
+	replyRunningID inbox.ID
+	cancelReply    context.CancelFunc
+	replyDone      chan struct{}
+	replyResults   chan replyPathResult
+	// answeredReplies is the InputID → class/text table of inputs the reply
+	// path already answered. applyItem rebuilds it from kind=reply records in
+	// sequence order, so replay after a restart reaches the same table and an
+	// answered input is never handed to the working path a second time.
+	answeredReplies map[inbox.ID]sessionstore.Reply
+	// lastModelCallEnd is when the last model call, real or keep-alive,
+	// returned. keepAliveExpired gives up on a ring that came too late, and
+	// keepAliveRungAt names the deadline already rung so it rings once.
+	lastModelCallEnd  time.Time // wall clock, monotonic stripped
+	keepAliveRungAt   time.Time
+	keepAliveExpired  bool
+	modelRetry        <-chan time.Time
+	usageRetryAt      time.Time
+	completedChildren []operation.Operation
+	failedModel       *failedModelTurn
 
 	restoringOperations bool // replay and restore callbacks can still need the full snapshots
 }
@@ -88,10 +109,14 @@ type loopState struct {
 	deliveredInputs int
 	// Peer and quiet counts cover inputs still awaiting a model response. The
 	// per-turn counts capture only those included in the current request.
-	peerInputs        int
-	quietInputs       int
-	turnPeerInputs    int
-	turnQuietInputs   int
+	peerInputs      int
+	quietInputs     int
+	turnPeerInputs  int
+	turnQuietInputs int
+	// quietAccepted counts the quiet inputs that are a harness-accepted
+	// child's ended notice, still undelivered to the model.
+	quietAccepted     int
+	turnQuietAccepted int
 	currentTurnInputs int
 	callModel         bool
 	grace             <-chan time.Time
@@ -244,6 +269,10 @@ func (current *coordinator) runLoop(ctx context.Context) error {
 	defer cancelModels()
 	defer current.interruptModel()
 	defer current.stopIdle("session_stopped")
+	defer current.stopReplyPath("session_stopped")
+	// The reply path's results return here; the coordinator writes every record.
+	current.replyResults = make(chan replyPathResult)
+	defer func() { current.replyResults = nil }()
 	modelResponses := make(chan modelResponseResult)
 	current.bridgeRequests = make(chan bridgeRequest)
 
@@ -296,11 +325,24 @@ func (current *coordinator) runLoop(ctx context.Context) error {
 		return setIdle == nil || setIdle(false)
 	}
 	var heartbeat <-chan time.Time
+	var keepAlive <-chan time.Time
+	var keepAliveAt time.Time
 	for {
 		if !current.isWaitingForOnlyToolCalls() {
 			heartbeat = nil
 		} else if heartbeat == nil && current.dependencies.ToolHeartbeatInterval > 0 {
 			heartbeat = time.After(current.dependencies.ToolHeartbeatInterval)
+		}
+		// The cache keep-alive clock runs only while a child is still working
+		// or an accepted notice waits, and re-arms from the last call's end.
+		if reason := current.keepAliveBlocker(); reason != "" || current.keepAliveAlreadyRung() {
+			if keepAlive != nil { // Log disarming once, not on every event while idle.
+				current.logKeepAliveSkip(reason, current.now())
+			}
+			keepAlive = nil
+		} else if at := current.keepAliveDeadline(); keepAlive == nil || !at.Equal(keepAliveAt) {
+			keepAlive = current.keepAliveTimer()
+			keepAliveAt = at
 		}
 		if idle && setIdle != nil && !setIdle(true) {
 			return ctx.Err()
@@ -309,12 +351,32 @@ func (current *coordinator) runLoop(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 
+		case received := <-current.replyResults:
+			if !wake() {
+				return ctx.Err()
+			}
+			if err := current.acceptReplyPath(ctx, received); err != nil {
+				return err
+			}
+
+		case <-keepAlive:
+			keepAlive = nil
+			now := current.now()
+			if now.Before(keepAliveAt) {
+				continue // Wall-clock check only; leave the Session asleep.
+			}
+			if !wake() {
+				return ctx.Err()
+			}
+			current.ringKeepAlive(modelContext, now)
+
 		case <-current.idleDone:
 			if !wake() {
 				return ctx.Err()
 			}
 			current.cancelIdle = nil
 			current.idleDone = nil
+			current.noteModelCallEnd()
 
 		case <-current.modelRetry:
 			if !wake() {
@@ -393,6 +455,8 @@ func (current *coordinator) runLoop(ctx context.Context) error {
 					if current.held() || current.stop.request.Mode == inbox.StopHard || current.cancelModel == nil {
 						break
 					}
+					// The overflowing call has returned. Release its context before retrying.
+					current.interruptModel()
 					if err := current.requestModelResponse(modelContext, modelResponses, true); err != nil {
 						return err
 					}
@@ -437,9 +501,6 @@ func (current *coordinator) runLoop(ctx context.Context) error {
 		if current.stop.request.Mode == inbox.StopWhenIdle && idle {
 			return ctx.Err()
 		}
-		if idle && !current.held() && current.stop.request.Mode == "" {
-			current.startIdle(modelContext)
-		}
 	}
 }
 
@@ -451,12 +512,12 @@ func (current *coordinator) startIdle(ctx context.Context) {
 	if !ok {
 		return
 	}
-	current.idlePending = false
+	// The last real request stays available for the cache keep-alive clock
+	// until the next real call replaces it.
 	idleCtx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
 	current.cancelIdle, current.idleDone = cancel, done
 	request, options := current.idleRequest, current.idleOptions
-	current.idleRequest, current.idleOptions = llm.Request{}, llm.RequestOptions{}
 	go func() {
 		defer close(done)
 		idle.Idle(idleCtx, request, options)
@@ -496,13 +557,13 @@ func (current *coordinator) processEvents(ctx context.Context) (bool, error) {
 	if err := current.recordContextRedactions(ctx); err != nil {
 		return false, err
 	}
-	if current.cancelModel == nil {
-		if err := current.recordChildCompletions(ctx); err != nil {
-			return false, err
-		}
-	}
-	if current.cancelModel != nil && current.bridgeActive {
+	// While Respond owns this turn, only a tool rendezvous may read new
+	// inputs. A regular request must wait for the response to be committed.
+	if current.cancelModel != nil {
 		return false, nil
+	}
+	if err := current.recordChildCompletions(ctx); err != nil {
+		return false, err
 	}
 	if llm.RequiresToolBatch(current.dependencies.LLM) && len(current.state.toolCalls) != 0 {
 		return false, nil
@@ -518,7 +579,15 @@ func (current *coordinator) processEvents(ctx context.Context) (bool, error) {
 	if current.idleDone != nil || current.modelRetry != nil {
 		return false, nil
 	}
-	callModel := current.state.callModel || (current.wakingInputs() > 0 && current.cancelModel == nil && len(current.state.graceToolCalls) == 0)
+	callModel := current.state.callModel || (current.wakingInputs() > 0 && len(current.state.graceToolCalls) == 0)
+	if callModel && current.replyHoldsQueue() {
+		// The reply path is answering an input still waiting in the queue, so
+		// this boundary cannot deliver the queue. A turn now would count the
+		// held input read without it, losing it, so the turn waits for the
+		// forked call to end; the class then decides — an answer stays quiet,
+		// a forward, a stop and a failed reply all wake the working path.
+		callModel = false
+	}
 	if callModel {
 		if err := current.drainInbox(ctx); err != nil {
 			return false, err
@@ -607,6 +676,8 @@ func (current *coordinator) processOperations(ctx context.Context, updates []ope
 
 func (current *coordinator) processModelResponse(ctx context.Context, modelResponse modelResponseResult) error {
 	current.interruptModel()
+	// Respond has returned: the cache keep-alive clock counts from here.
+	current.noteModelCallEnd()
 	if modelResponse.err != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -662,7 +733,9 @@ func (current *coordinator) processModelResponse(ctx context.Context, modelRespo
 			}
 		}
 	}
-	if !current.state.callModel && len(statuses) > 0 {
+	// Input received before this response ends tool grace just like input
+	// received after dispatch. A batch that already read it advanced turnExternals.
+	if !current.state.callModel && len(statuses) > 0 && current.state.externalInputs == current.turnExternals {
 		for _, status := range statuses {
 			current.state.graceToolCalls[toolCallKey{turnID: status.TurnID, callID: status.CallID}] = struct{}{}
 		}
@@ -673,7 +746,6 @@ func (current *coordinator) processModelResponse(ctx context.Context, modelRespo
 			return err
 		}
 	}
-	current.idlePending = true
 	return nil
 }
 
@@ -732,8 +804,7 @@ func (current *coordinator) postHeartbeat(ctx context.Context) error {
 }
 
 func (current *coordinator) interruptModel() {
-	current.bridge, current.bridgeActive = nil, false
-	current.waitingForChildren = false
+	current.bridge = nil
 	if current.cancelModel != nil {
 		current.cancelModel()
 		current.cancelModel = nil
@@ -766,7 +837,46 @@ func (current *coordinator) wakingInputs() int {
 	if current.waitingForOwnToolBatch() {
 		quiet = peers
 	}
+	// Inputs the reply path owns join the same quiet count: they alone start
+	// no turn, and a turn begun for another reason reads them.
+	quiet += current.replyQuietInputs()
 	return max(pending-quiet, 0)
+}
+
+// replyQuietInputs counts the deferred inputs the reply path keeps out of the
+// working path's wake decision: the one it is answering now and the ones it
+// answered with class answer, which the person has already read. Only inputs
+// still waiting in the deferred queue count, so a handed-over input stops
+// counting in the request that carried it.
+func (current *coordinator) replyQuietInputs() int {
+	if !current.dependencies.ReplyPath {
+		return 0
+	}
+	quiet := 0
+	for _, queued := range current.deferredContext {
+		input, ok := queued.Data.(inbox.Input)
+		if !ok || input.Kind != inbox.InputExternal {
+			continue
+		}
+		if current.replyOwnsInput(input.ID) {
+			quiet++
+		}
+	}
+	return quiet
+}
+
+// replyOwnsInput reports an input the reply path owns: it is answering it now,
+// or it answered it with class answer. A forward, a stop or a failed reply
+// leaves the input to the working path as usual.
+func (current *coordinator) replyOwnsInput(id inbox.ID) bool {
+	if !current.dependencies.ReplyPath || id == "" {
+		return false
+	}
+	if current.replyRunningID == id {
+		return true
+	}
+	reply, answered := current.answeredReplies[id]
+	return answered && reply.Class == sessionstore.ReplyClassAnswer
 }
 
 // Peer input alone never starts inference during the parent's tool batch.
@@ -786,13 +896,23 @@ func (current *coordinator) waitingForOwnToolBatch() bool {
 	return false
 }
 
-// Ready notices and progress updates never wake an idle parent.
+// Ready notices, progress updates and a child's notice of work the harness
+// already checked and accepted never wake an idle parent. The parent reads
+// them with the next request it makes for another reason.
 func quietPeer(input inbox.Input) bool {
 	peer, err := input.DecodePeerMessage()
-	return err == nil && quietPeerKind(peer.Kind)
+	return err == nil && quietPeerMessage(peer)
 }
 
-func quietPeerKind(kind string) bool { return kind == "ready" || kind == "progress" }
+func quietPeerMessage(peer inbox.PeerMessage) bool {
+	return peer.Kind == "ready" || peer.Kind == "progress" || peer.Kind == "ended" && peer.AutoAccepted
+}
+
+// acceptedNotice marks the quiet notice that counts toward the keep-alive
+// clock: a child's end that the harness checked and accepted.
+func acceptedNotice(peer inbox.PeerMessage) bool {
+	return peer.Kind == "ended" && peer.AutoAccepted
+}
 
 func (current *coordinator) hasPendingOperations() bool {
 	for _, value := range current.state.operations {
@@ -850,14 +970,13 @@ func (current *coordinator) requestModelResponse(
 	}
 	// A pending switch waits for the model's own tool batch. A running child
 	// can still send a question and receive an answer on the new selection.
-	boundary := current.cancelModel == nil
+	boundary := !providerOverflow
 	if boundary && current.waitingForOwnToolBatch() {
 		if current.pendingRuntimeChange() {
 			return nil
 		}
 		boundary = false
 	}
-	current.interruptModel()
 	var runtimeRevision uint64
 	if current.dependencies.BeforeTurn != nil {
 		var err error
@@ -938,6 +1057,7 @@ func (current *coordinator) requestModelResponse(
 
 	requestContext, cancel := context.WithCancel(ctx)
 	current.cancelModel = cancel
+	current.modelCallStarted = current.now()
 	current.contextRetry = providerOverflow
 	current.modelOrigin, current.modelRevision, current.modelInputs = turn.ID, turn.RuntimeRevision, current.state.currentTurnInputs
 	current.modelWindow = ""
@@ -1010,10 +1130,9 @@ func (current *coordinator) persistContext(ctx context.Context, r sessionstore.C
 func (current *coordinator) handleInboxInput(ctx context.Context, input inbox.Input) error {
 	// Capture deferral when the input is written so replay can use the same
 	// projection boundary even though no provider or executor is live then.
-	modelActive := current.cancelModel != nil
-	deferPeer := input.Kind == inbox.InputPeer && (modelActive || current.waitingForOwnToolBatch())
 	input.Deferred = (input.Kind == inbox.InputExternal || input.Kind == inbox.InputPeer) &&
-		(len(current.deferredContext) > 0 || modelActive && current.bridgeActive || deferPeer)
+		(current.cancelModel != nil || len(current.deferredContext) > 0 ||
+			input.Kind == inbox.InputPeer && current.waitingForOwnToolBatch())
 	if input.Kind == inbox.InputPeer {
 		if b, ok := current.dependencies.ContextBuilder.(interface {
 			PeerInputFormatRecord() *sessionstore.ContextRecord
@@ -1038,6 +1157,11 @@ func (current *coordinator) handleInboxInput(ctx context.Context, input inbox.In
 	}
 	if err := current.storeItemInSessionStore(ctx, item); err != nil {
 		return err
+	}
+	// The reply path forks only after this input is durable and deferred;
+	// every failure below leaves it for the working path to read as usual.
+	if current.replyResults != nil && current.replyPathEligible(input, input.Deferred) {
+		current.startReplyPath(ctx, input, current.replyResults)
 	}
 	if current.recordedInputIDs == nil {
 		current.recordedInputIDs = map[inbox.ID]bool{}
@@ -1083,7 +1207,7 @@ func (current *coordinator) handleInboxInputs(ctx context.Context, inputs []inbo
 		if err := current.handleInboxInput(ctx, input); err != nil {
 			return err
 		}
-		if input.Kind == inbox.InputExternal {
+		if input.Kind == inbox.InputExternal && current.cancelModel == nil && !current.replyOwnsInput(input.ID) {
 			current.state.callModel = true
 		}
 		if input.Kind == inbox.InputPeer && !quietPeer(input) && current.cancelModel == nil && !current.waitingForOwnToolBatch() {
@@ -1092,10 +1216,6 @@ func (current *coordinator) handleInboxInputs(ctx context.Context, inputs []inbo
 				current.modelRetry = nil
 			}
 			current.state.callModel = true
-		}
-		// A background turn or child wait on the tool bridge yields to user input.
-		if input.Kind == inbox.InputExternal && (current.backgroundTurn || current.waitingForChildren) && current.bridgeActive && current.cancelModel != nil {
-			current.interruptModel()
 		}
 	}
 	return nil
@@ -1533,6 +1653,16 @@ func (current *coordinator) applyItem(item sessionstore.Item, decodedPeer *inbox
 				current.windowContinuation = true
 			}
 		}
+		if r.Kind == sessionstore.HostReply && r.Reply != nil && r.Reply.InputID != "" {
+			if current.answeredReplies == nil {
+				current.answeredReplies = map[inbox.ID]sessionstore.Reply{}
+			}
+			// The reply record for an input is written once; a repeated
+			// record keeps the first, so replay cannot change the hand-off.
+			if _, seen := current.answeredReplies[r.Reply.InputID]; !seen {
+				current.answeredReplies[r.Reply.InputID] = *r.Reply
+			}
+		}
 		if b, ok := current.dependencies.ContextBuilder.(interface{ SetHistoryRuntime(string, string) }); ok {
 			if r.Kind == "configuration" {
 				if s := sessionstore.SelectionFromConfiguration(r.Configuration); s != nil {
@@ -1622,8 +1752,11 @@ func (current *coordinator) applyItem(item sessionstore.Item, decodedPeer *inbox
 			}
 			current.state.availableInputs++
 			current.state.peerInputs++
-			if quietPeerKind(peer.Kind) {
+			if quietPeerMessage(peer) {
 				current.state.quietInputs++
+				if acceptedNotice(peer) {
+					current.state.quietAccepted++
+				}
 			}
 		}
 		if input.Kind == inbox.InputControl {
@@ -1673,11 +1806,7 @@ func (current *coordinator) applyItem(item sessionstore.Item, decodedPeer *inbox
 		current.state.currentTurnInputs = current.state.availableInputs
 		if turn.Type == session.TurnRegular && turn.ToolContinuation == "" {
 			current.state.turnPeerInputs, current.state.turnQuietInputs = current.state.peerInputs, current.state.quietInputs
-			// Peer-initiated work yields to new user input. A fresh Claude
-			// conversation continues the previous turn's scheduling priority.
-			if !current.windowContinuation || current.state.externalInputs != current.turnExternals {
-				current.backgroundTurn = current.state.externalInputs == current.turnExternals
-			}
+			current.state.turnQuietAccepted = current.state.quietAccepted
 			current.turnExternals = current.state.externalInputs
 		}
 
@@ -1720,7 +1849,9 @@ func (current *coordinator) applyItem(item sessionstore.Item, decodedPeer *inbox
 			current.state.deliveredInputs = current.state.currentTurnInputs
 			current.state.peerInputs -= current.state.turnPeerInputs
 			current.state.quietInputs -= current.state.turnQuietInputs
+			current.state.quietAccepted -= current.state.turnQuietAccepted
 			current.state.turnPeerInputs, current.state.turnQuietInputs = 0, 0
+			current.state.turnQuietAccepted = 0
 		}
 		current.addToolCallsToLocalState(response)
 

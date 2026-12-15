@@ -127,6 +127,8 @@ func (g *fakeGPT) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.leadEfforts = append(g.leadEfforts, effort)
 		g.leadModels = append(g.leadModels, request.Model)
 		switch {
+		case calls["lead-finish"] && strings.Contains(all, "re-review the feature"):
+			output = call("lead-rework", "Finish", map[string]any{"status": "completed", "summary": "re-reviewed", "changedFiles": []string{}, "tests": []string{}, "blockers": []string{}})
 		case !g.routingOnly && g.leadRuns && !calls["lead-bash"]:
 			output = call("lead-bash", "Bash", map[string]string{"command": "printf lead > " + g.leadMarker})
 		case !g.routingOnly && !calls["lead-start-lead"]:
@@ -329,6 +331,18 @@ func TestSubagentCommandRunsLeadAndWorkers(t *testing.T) {
 	}
 	if _, err := os.Stat(h.gpt.leadMarker); err != nil {
 		t.Fatal("the lead's approved command did not run", err)
+	}
+	if out := cli("re-review the feature", "continue", handle[1]); !strings.Contains(out, "Continued "+handle[1]+" (rework 1)") {
+		t.Fatal(out)
+	}
+	if out := cli("", "wait", handle[1], "--timeout", "30s"); !strings.Contains(out, "re-reviewed") {
+		t.Fatal(out)
+	}
+	if out := cli("", "show", handle[1]); !strings.Contains(out, "rework: 1") || !strings.Contains(out, "re-reviewed") {
+		t.Fatal(out)
+	}
+	if out := cli("", "list", "--all"); strings.Count(out, handle[1]) != 1 || !strings.Contains(out, "re-reviewed") {
+		t.Fatal(out)
 	}
 	h.check(t)
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
+	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/tool"
 )
 
@@ -22,6 +23,9 @@ type translator struct {
 	config Config
 }
 
+// bashToolsMessage names Unreal's own tools to the model it answers.
+const bashToolsMessage = `Use read instead (files=[{"path":...,"ranges":[...]}] reads several files and ranges in one call), grep (a file or a directory, with glob and context_lines) or glob, and put independent calls in one response.`
+
 func New(config Config) tool.Translator {
 	return &translator{config: config}
 }
@@ -34,6 +38,11 @@ func (translator *translator) Translate(ctx tool.Context, call llm.ToolCall) too
 	command, limit, err := validateArguments(call.Arguments)
 	if err != nil {
 		return tool.ErrorStatus(err.Error(), limit)
+	}
+	if permission.WorkspaceReadCommand(command, translator.config.Directory, "") {
+		// The file tools read or search this one without a shell (2-1). No
+		// Operation is submitted, so nothing runs.
+		return tool.ErrorStatus(permission.WorkspaceReadMessage(bashToolsMessage), limit)
 	}
 	spec, err := translator.buildOperation(command, limit)
 	if err != nil {

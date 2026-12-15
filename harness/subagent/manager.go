@@ -18,6 +18,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/projectinstructions"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"github.com/unreallabsai/unreal-agent/harness/subagent/machinecheck"
 	"github.com/unreallabsai/unreal-agent/harness/usage"
 	"io/fs"
 	"path/filepath"
@@ -29,6 +30,7 @@ import (
 )
 
 type Config struct {
+	continuation      *inbox.Input
 	Owner             *host.Session
 	TreeRoot          session.ID
 	MaxActiveChildren int
@@ -44,13 +46,14 @@ type Config struct {
 	ResolveRuntime    RuntimeResolver
 }
 type job struct {
-	ctx        context.Context
-	operation  operation.Operation
-	done       chan struct{}
-	cancel     chan struct{}
-	once       sync.Once
-	connection *processChannel
-	approvals  []Approval // the child's requests waiting for this parent
+	continuation *inbox.Input
+	ctx          context.Context
+	operation    operation.Operation
+	done         chan struct{}
+	cancel       chan struct{}
+	once         sync.Once
+	connection   *processChannel
+	approvals    []Approval // the child's requests waiting for this parent
 }
 type Manager struct {
 	ctx              context.Context
@@ -128,21 +131,27 @@ func (m *Manager) InterruptedInput(op operation.Operation) (*inbox.Input, error)
 	if err != nil {
 		return nil, nil // a notification must not add a restoration barrier
 	}
-	if p.Action != "start" {
+	if p.Action != "start" && p.Action != "continue" {
 		return nil, nil
 	}
 	sender := p.ChildID
 	if sender == "" {
 		sender = ChildID(p.ParentID, op.ID)
 	}
-	text := fmt.Sprintf("Child %s stopped because Unreal Agent restarted. Its partial report: subagent show %s. Start it again if the work is still needed.", op.ID, op.ID)
+	id := p.ChildHandle(op.ID)
+	text := fmt.Sprintf("Child %s stopped because Unreal Agent restarted. Its partial report: subagent show %s. Start it again if the work is still needed.", id, id)
 	m.mu.Lock()
 	end := m.restartEnds[op.ID]
 	m.mu.Unlock()
 	if end != nil {
 		text += fmt.Sprintf(" ended_by=%s ended_at=%s", end.EndedBy, end.EndedAt.UTC().Format(time.RFC3339Nano))
 	}
-	payload, err := json.Marshal(inbox.PeerMessage{Version: 1, Sender: string(sender), Target: string(p.ParentID), Handle: string(op.ID), Kind: "ended", Text: text})
+	peer := inbox.PeerMessage{Version: 1, Sender: string(sender), Target: string(p.ParentID), Handle: string(id), Kind: "ended", Text: text}
+	if p.Action == "continue" {
+		peer.Attempt, peer.Rework = string(op.ID), p.Rework
+		peer.Text += fmt.Sprintf(" (rework %d)", p.Rework)
+	}
+	payload, err := json.Marshal(peer)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +239,21 @@ func (m *Manager) run(j *job, p Plan) {
 		status = operation.StatusCanceled
 	default:
 		switch p.Action {
-		case "start":
+		case "start", "continue":
+			if p.Action == "continue" {
+				start, e := m.ownedChild(p.Handle)
+				if e != nil {
+					err = e
+					break
+				}
+				// Keep this attempt's intent separate from the original task.
+				p.Configuration, p.Template, p.Brief = start.Configuration, start.Template, start.Brief
+				p.RuntimeBound, p.RuntimeOverride = start.RuntimeBound, start.RuntimeOverride
+				instruction := p.Text
+				p.Text = start.Text
+				data, _ := json.Marshal(inbox.PeerMessage{Version: 1, Sender: string(p.ParentID), Target: string(p.ChildID), Handle: string(p.Handle), Kind: "message", Text: instruction, Rework: p.Rework})
+				j.continuation = &inbox.Input{ID: inbox.ID("continue:" + string(op.ID)), Kind: inbox.InputPeer, Payload: data}
+			}
 			m.mu.Lock()
 			recovering := m.recovering[j.operation.ID]
 			m.mu.Unlock()
@@ -309,7 +332,7 @@ func (m *Manager) run(j *job, p Plan) {
 	default:
 	}
 	if ctx.Err() != nil {
-		if p.Action == "start" && m.ctx.Err() != nil && !m.wasCanceled(j) {
+		if (p.Action == "start" || p.Action == "continue") && m.ctx.Err() != nil && !m.wasCanceled(j) {
 			var h Handle
 			if json.Unmarshal(state.Handle, &h) == nil && h.QueuedAhead != nil && !h.Started {
 				return
@@ -343,6 +366,18 @@ func (m *Manager) run(j *job, p Plan) {
 		state.TerminalResult = ""
 		state.TerminalError = ""
 	}
+	// A child that finished cleanly is checked before its end reaches the
+	// parent, so a pass can travel as one line instead of a turn of its own.
+	if (p.Action == "start" || p.Action == "continue") && err == nil && status == operation.StatusCompleted {
+		m.checkFinishedChild(ctx, j, p, &state)
+		select {
+		case <-j.cancel:
+			status = operation.StatusCanceled
+			state.TerminalResult = ""
+			state.TerminalError = ""
+		default:
+		}
+	}
 	step, updateErr := operation.UpdateRemoteJob(op, state, status)
 	if updateErr == nil {
 		m.emit(*step.Operation)
@@ -357,7 +392,7 @@ func (m *Manager) CompletedInput(op operation.Operation) (*inbox.Input, error) {
 		return nil, nil
 	}
 	p, err := DecodePlan(op)
-	if err != nil || p.Action != "start" {
+	if err != nil || p.Action != "start" && p.Action != "continue" {
 		return nil, nil
 	}
 	if m.parentSaw(op.ID) {
@@ -381,8 +416,23 @@ func (m *Manager) CompletedInput(op operation.Operation) (*inbox.Input, error) {
 	if sender == "" {
 		sender = ChildID(p.ParentID, op.ID)
 	}
-	payload, err := json.Marshal(inbox.PeerMessage{Version: 1, Sender: string(sender), Target: string(p.ParentID), Handle: string(op.ID), Kind: "ended",
-		Text: endedText(op.ID, op.Status, handle.Finish, state.TerminalError), ReportIncluded: handle.Finish != nil, ReportLocator: handle.FinishLocator})
+	id := p.ChildHandle(op.ID)
+	peer := inbox.PeerMessage{Version: 1, Sender: string(sender), Target: string(p.ParentID), Handle: string(id), Kind: "ended",
+		Text: endedText(id, op.Status, handle.Finish, state.TerminalError) + machineCheckText(handle, id), ReportIncluded: handle.Finish != nil, ReportLocator: handle.FinishLocator}
+	// A pass carries one line instead of the report: there is nothing for the
+	// parent to decide, and the full report stays one command away.
+	if handle.Check != nil && handle.Check.Passed {
+		peer.Text, peer.AutoAccepted, peer.ReportIncluded = acceptedText(id, handle), true, false
+	}
+	if p.Action == "continue" {
+		peer.Attempt, peer.Rework = string(op.ID), p.Rework
+		first, rest, more := strings.Cut(peer.Text, "\n")
+		peer.Text = fmt.Sprintf("%s (rework %d)", first, p.Rework)
+		if more {
+			peer.Text += "\n" + rest
+		}
+	}
+	payload, err := json.Marshal(peer)
 	if err != nil {
 		return nil, err
 	}
@@ -428,9 +478,10 @@ func (m *Manager) approve(ctx context.Context, p Plan) error {
 	if err != nil {
 		return err
 	}
+	attempt, _ := m.config.Owner.ChildAttempt(p.Handle)
 	m.mu.Lock()
 	waiting := false
-	if j := m.jobs[p.Handle]; j != nil {
+	if j := m.jobs[attempt]; j != nil {
 		for _, a := range j.approvals {
 			waiting = waiting || a.ID == p.Request
 		}
@@ -448,12 +499,13 @@ func (m *Manager) connection(ctx context.Context, id operation.ID) (*processChan
 	if _, err := m.ownedChild(id); err != nil {
 		return nil, err
 	}
-	if op, ok := m.config.Owner.Operation(id); ok && terminalStatus(op.Status) {
+	attempt, _ := m.config.Owner.ChildAttempt(id)
+	if op, ok := m.config.Owner.Operation(attempt); ok && terminalStatus(op.Status) {
 		return nil, childEnded{id, op.Status}
 	}
 	for {
 		m.mu.Lock()
-		j := m.jobs[id]
+		j := m.jobs[attempt]
 		changed := m.changed
 		var p *processChannel
 		if j != nil {
@@ -489,6 +541,7 @@ func (m *Manager) connection(ctx context.Context, id operation.ID) (*processChan
 	}
 }
 func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.RemoteJobState) (status operation.Status, resultErr error) {
+	id := p.ChildHandle(j.operation.ID)
 	allowed, ok := m.config.Templates[p.Template]
 	actual, _ := json.Marshal(p.Configuration)
 	expected, _ := json.Marshal(allowed)
@@ -534,7 +587,7 @@ func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.Re
 	if err != nil {
 		return operation.StatusFailed, err
 	}
-	child := ChildConfig{MutationStateDirectory: allowed.MutationStateDirectory, ProjectInstructions: &snapshot, Version: 1, ParentID: p.ParentID, Template: p.Template, Layer: allowed.Layer, ChildID: p.ChildID, OperationID: j.operation.ID, SessionDirectory: m.config.Directory, Workspace: allowed.Workspace, Runtime: allowed.Runtime, Policy: allowed.Policy, Baseline: allowed.Baseline, Subagents: allowed.Subagents, ReadyID: inbox.ID("ready:" + string(j.operation.ID)), Task: p.Text}
+	child := ChildConfig{MutationStateDirectory: allowed.MutationStateDirectory, ProjectInstructions: &snapshot, Version: 1, ParentID: p.ParentID, Template: p.Template, Layer: allowed.Layer, ChildID: p.ChildID, OperationID: id, SessionDirectory: m.config.Directory, Workspace: allowed.Workspace, Runtime: allowed.Runtime, Policy: allowed.Policy, Baseline: allowed.Baseline, Subagents: allowed.Subagents, ReadyID: inbox.ID("ready:" + string(id)), Task: p.Text}
 	if child.Layer == "" {
 		parentLayer := "main"
 		if parent := m.config.Child; parent != nil {
@@ -576,8 +629,9 @@ func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.Re
 		}
 	}
 	handle, err := DecodeHandle(j.operation)
-	if err != nil {
-		handle = Handle{Version: 1, ParentID: p.ParentID, ChildID: p.ChildID, OperationID: j.operation.ID, Brief: child.Brief}
+	previous := err == nil
+	if !previous {
+		handle = Handle{Version: 1, ParentID: p.ParentID, ChildID: p.ChildID, OperationID: id, Brief: child.Brief}
 	}
 	if handle.UsageAtStart == nil {
 		handle.UsageAtStart = m.startUsage(ctx)
@@ -607,7 +661,7 @@ func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.Re
 				return false, nil
 			}
 		}
-		if view.Configuration == nil || view.Configuration.ParentID != p.ParentID || view.Configuration.OperationID != j.operation.ID {
+		if view.Configuration == nil || view.Configuration.ParentID != p.ParentID || view.Configuration.OperationID != id {
 			return false, fmt.Errorf("child canonical lineage mismatch")
 		}
 		// Older children have no template metadata. Keep their immutable
@@ -621,7 +675,7 @@ func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.Re
 		// Preserve the original permission/environment snapshot for this ID.
 		child.Brief = view.Configuration.Brief
 		handle.Brief = child.Brief
-		if resumeQueue {
+		if resumeQueue || p.Action == "continue" {
 			child.ProjectInstructions = view.Configuration.ProjectInstructions
 		}
 		// Config bytes bind provider/profile/workspace/policy across restarts.
@@ -630,7 +684,7 @@ func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.Re
 		if !sameJSON(got, want) {
 			return false, fmt.Errorf("child canonical configuration mismatch")
 		}
-		if view.Finish == nil {
+		if view.Finish == nil || view.Finish.Rework != p.Rework {
 			return false, nil
 		}
 		if requireTerminal {
@@ -666,6 +720,14 @@ func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.Re
 			return operation.StatusFailed, err
 		}
 	}
+	// Record the work root once, after the queue admitted this child and
+	// before its process starts: a child that waited must not count what
+	// another child changed while it waited. A resumed or started child
+	// keeps the state it began from; it is never retaken.
+	if p.Brief.MachineCheck.Set() && handle.CheckStart == nil && (!previous || !handle.Started) {
+		snapshot := machinecheck.Snapshot(ctx, child.Workspace)
+		handle.CheckStart = &snapshot
+	}
 	handle.Started = true
 	m.publishStart(j, handle, state)
 	select {
@@ -680,6 +742,7 @@ func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.Re
 		mode = control.Snapshot().Mode
 	}
 	config := m.config
+	config.continuation = j.continuation
 	config.TreeRoot = m.treeRoot(ctx)
 	config.MaxActiveChildren = m.maxActiveChildren()
 	channel := startProcess(ctx, config, child, mode, role)
@@ -702,7 +765,7 @@ func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.Re
 	}
 	usageTick := time.NewTicker(500 * time.Millisecond)
 	defer usageTick.Stop()
-	defer m.checkChildUsage(ctx, p, j.operation.ID, nil)
+	defer m.checkChildUsage(ctx, p, id, nil)
 	var canceled bool
 	var timer <-chan time.Time
 	cancellation := j.cancel
@@ -722,7 +785,7 @@ func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.Re
 				_, _ = channel.send(ctx, inbox.Input{ID: inbox.ID("stop:" + string(j.operation.ID)), Kind: inbox.InputControl, Payload: data})
 			})
 		case <-usageTick.C:
-			m.checkChildUsage(ctx, p, j.operation.ID, channel)
+			m.checkChildUsage(ctx, p, id, channel)
 		case <-timer:
 			channel.cancel()
 			timer = nil

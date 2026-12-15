@@ -60,6 +60,10 @@ func (w *copyMessageWalker) apply(item host.HistoryItem, visit func(MessageChoic
 		if data.Kind == inbox.InputExternal {
 			emit(0, "You", publicUserText(data))
 		}
+	case sessionstore.HostRecord:
+		if data.Kind == sessionstore.HostReply && data.Reply != nil {
+			emit(0, "Agent", exportText(data.Reply.Text))
+		}
 	case sessionstore.ModelResponse:
 		if w.internal[data.TurnID] || publicAgentText(data) == "" {
 			break

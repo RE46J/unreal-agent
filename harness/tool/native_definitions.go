@@ -23,7 +23,7 @@ func nativeDefinitions() []Definition {
 		description := ""
 		switch name {
 		case ReadName:
-			description = "Read text with a whole-file SHA-256 revision per file. Prefer one batched call with files and 1-based ranges over many small range reads. Use path for a single file. The batch shares max_bytes. Binary files return metadata."
+			description = `Read text with a whole-file SHA-256 revision per file. Read several files or ranges in one call: files=[{"path":"a.go","ranges":[{"start_line":10,"lines":40},{"start_line":200,"lines":60}]},{"path":"b.go"}]. Use path for a single file. Prefer one batched call with 1-based ranges over many small range reads. The batch shares max_bytes. Binary files return metadata.`
 			startLine := map[string]any{"type": "integer", "minimum": 1}
 			lines := map[string]any{"type": "integer", "minimum": 1, "maximum": 10000}
 			properties["start_line"], properties["lines"] = startLine, lines
@@ -46,7 +46,7 @@ func nativeDefinitions() []Definition {
 			properties["replace_all"] = map[string]any{"type": "boolean"}
 			required = append(required, "expected", "old_text", "new_text")
 		case GrepName:
-			description = "Search UTF-8 text by RE2 regular expression in a directory. Prefer one call with context_lines before and after each match over many small reads. Glob uses slash paths and ** for recursive matching. Results are bounded."
+			description = `Search UTF-8 text by RE2 regular expression in one file or under a directory. Prefer one call with context_lines before and after each match over many small reads, e.g. {"path":"harness","pattern":"func Test","glob":"**/*.go","context_lines":3}. Glob uses slash paths and ** for recursive matching. Results are bounded.`
 			properties["pattern"] = text()
 			properties["glob"] = text()
 			properties["context_lines"] = map[string]any{"type": "integer", "minimum": 0}
@@ -54,10 +54,13 @@ func nativeDefinitions() []Definition {
 			properties["max_bytes"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 65536}
 			required = append(required, "pattern")
 		case GlobName:
-			description = "List matching regular file paths under a directory, in stable traversal order. ** matches recursive directories; symlinks are not followed."
+			description = "List matching regular file paths under a directory, in stable traversal order: use it instead of find -name. ** matches recursive directories; symlinks are not followed."
 			properties["glob"] = text()
 			properties["limit"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 1000}
 			properties["max_bytes"] = map[string]any{"type": "integer", "minimum": 1, "maximum": 65536}
+		}
+		if name == ReadName || name == GrepName || name == GlobName {
+			properties["summary"] = map[string]any{"type": "boolean", "description": "Return metadata and revisions or captured match count instead of bodies. RecordShow can read the original result via locator."}
 		}
 		if required != nil {
 			parameters["required"] = required

@@ -33,8 +33,8 @@ type Turn struct {
 	ContextStrategy  string            `json:",omitzero"`
 	// A continuation remains inside the original model request. Its input
 	// watermark excludes queued inputs until a provider delivers them at a
-	// tool batch boundary. ExternalInputWatermark also preserves foreground vs
-	// background scheduling after restoration.
+	// tool batch boundary. ExternalInputWatermark counts the human inputs
+	// included through that boundary.
 	ToolContinuation       TurnID `json:",omitzero"`
 	InputWatermark         int    `json:",omitzero"`
 	ExternalInputWatermark int    `json:",omitzero"`

@@ -120,6 +120,8 @@ func windowStateSections(s *contextstate.State) []windowStateSection {
 		}),
 		windowStateSlice(&s.Plan.Steps, false, func(v contextstate.PlanStep) bool { return stateEvidence("", v.Sources).indexed }),
 		windowStateMap(&s.Issues.Current, func(v contextstate.Issue) stateOrder { return stateEvidence(v.Locator, v.Sources) }),
+		// Rows the parent has not read yet come before recorded history.
+		windowStateMap(&s.DoneWhileIdle.Current, func(v contextstate.IdleDone) stateOrder { return stateEvidence(v.Report, v.Sources) }),
 		windowStateMap(&s.Rules, func(v contextstate.Rule) stateOrder { return stateEvidence(v.Locator, v.Sources) }),
 		windowStateMap(&s.Decisions, func(v contextstate.Decision) stateOrder { return stateEvidence(v.Locator, v.Sources) }),
 		windowStateMap(&s.Artifacts.Current, func(v contextstate.Artifact) stateOrder { return stateEvidence(v.Locator, v.Sources) }),

@@ -11,7 +11,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/record"
 )
 
-// Projection includes replay bookkeeping outside the thirteen-slot State.
+// Projection includes replay bookkeeping outside the fourteen-slot State.
 // Checkpoints keep event identities so a retry across restore remains idempotent.
 type Projection struct {
 	State            State                     `json:"state"`
@@ -93,6 +93,16 @@ func (p *Projection) apply(e Event) error {
 				child.Evidence = e.evidence(child.Evidence)
 				s.Children.Current[handle] = child
 			}
+			// The parent read the notice, so the row it woke to read goes too.
+			if row, ok := s.DoneWhileIdle.Current[handle]; ok {
+				delete(s.DoneWhileIdle.Current, handle)
+				s.DoneWhileIdle.Processed.add(e.evidence(row.Evidence))
+			}
+		})
+	case IdleDoneAdded:
+		return applyValue(e, func(v IdleDone) {
+			v.Evidence = e.evidence(v.Evidence, v.Report)
+			put(&s.DoneWhileIdle.Current, v.Handle, v)
 		})
 	case ApprovalChanged:
 		return applyValue(e, func(v ApprovalUpdate) {
@@ -261,6 +271,19 @@ func (p *Projection) updateChild(e Event, update ChildUpdate) {
 	if v.Accept == "" {
 		v.Accept = AcceptPending
 	}
+	if update.Reopened {
+		if settled, ok := p.SettledChildren[v.Handle]; ok {
+			delete(p.SettledChildren, v.Handle)
+			delete(s.Children.Settled, v.Handle)
+			s.Children.count(settled, -1)
+			s.Children.Processed.Count--
+		}
+		delete(s.Children.Current, v.Handle)
+		if row, ok := s.DoneWhileIdle.Current[v.Handle]; ok {
+			delete(s.DoneWhileIdle.Current, v.Handle)
+			s.DoneWhileIdle.Processed.add(e.evidence(row.Evidence))
+		}
+	}
 	earlier := s.Children.Current[v.Handle]
 	done := v.Accept == AcceptAccepted || v.Accept == AcceptRejected || update.CancelRecorded ||
 		(v.State == ChildCancelled && (v.EndedBy == EndedByCoordinatorCancel || v.EndedBy == EndedByUserCancel))
@@ -323,6 +346,9 @@ func (c *Children) rememberChild(row ChildSummary, v Child, why string, source r
 		row.Accept, row.ReviewReason = v.Accept, why
 	} else if row.Accept == "" {
 		row.Accept = AcceptPending
+	}
+	if v.ReviewedBy != "" {
+		row.ReviewedBy = v.ReviewedBy
 	}
 	if v.LastEvent != "" {
 		row.LastEvent = v.LastEvent

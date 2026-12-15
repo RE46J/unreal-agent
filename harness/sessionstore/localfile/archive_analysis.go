@@ -11,12 +11,13 @@ import (
 )
 
 // ArchivedAnalysisEnd identifies a whole archived record without opening it.
-// An archived record is never appended to or moved again, so its size (the
-// end of its last committed record) and modification time identify the
-// prefix that a derived analysis summary was built from.
+// An archived record stays in place but a continuation can append to it.
+// Size and modification time identify the prefix a derived summary
+// (analysis, spend or subscription) was built from.
 type ArchivedAnalysisEnd struct {
 	Size    int64
 	ModTime time.Time
+	Gzip    bool `json:",omitzero"`
 }
 
 // The analysis summary is derived data beside the archived record. Removing
@@ -25,10 +26,6 @@ const archivedAnalysisSuffix = ".analysis.json"
 
 func (s *Store) archivedRecordPath(e ArchiveEntry) string {
 	return filepath.Join(s.archiveChildDirectory(e), sessionFilename(e.ChildID))
-}
-
-func (s *Store) archivedAnalysisPath(e ArchiveEntry) string {
-	return filepath.Join(s.archiveChildDirectory(e), string(e.ChildID)+archivedAnalysisSuffix)
 }
 
 // archivedOnly reports whether e is a published index of a record that is no
@@ -48,39 +45,14 @@ func (s *Store) archivedOnly(e ArchiveEntry) (bool, error) {
 // ReadArchivedAnalysis returns the analysis summary kept beside an archived
 // record. It does not open the record.
 func (s *Store) ReadArchivedAnalysis(e ArchiveEntry) ([]byte, error) {
-	if ok, err := s.archivedOnly(e); err != nil {
-		return nil, err
-	} else if !ok {
-		return nil, fs.ErrNotExist
-	}
-	return os.ReadFile(s.archivedAnalysisPath(e))
+	return s.readArchivedSummary(e, archivedAnalysisSuffix)
 }
 
 // WriteArchivedAnalysis replaces the analysis summary beside an archived
 // record. A torn or stale summary is rebuilt from the record, so the file is
 // renamed into place without being synced.
-func (s *Store) WriteArchivedAnalysis(e ArchiveEntry, data []byte) (err error) {
-	if ok, err := s.archivedOnly(e); err != nil {
-		return err
-	} else if !ok {
-		return fs.ErrNotExist
-	}
-	f, err := os.CreateTemp(s.archiveChildDirectory(e), ".analysis-*.tmp")
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if err != nil {
-			err = errors.Join(err, os.Remove(f.Name()))
-		}
-	}()
-	if _, err = f.Write(data); err != nil {
-		return errors.Join(err, f.Close())
-	}
-	if err = f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), s.archivedAnalysisPath(e))
+func (s *Store) WriteArchivedAnalysis(e ArchiveEntry, data []byte) error {
+	return s.writeArchivedSummary(e, archivedAnalysisSuffix, ".analysis-*.tmp", data)
 }
 
 // ArchivedAnalysisEnd returns the identity of the archived record that c has
@@ -94,14 +66,14 @@ func (s *Store) ArchivedAnalysisEnd(e ArchiveEntry, c *AnalysisCursor) (Archived
 	if c.id != e.ChildID || c.sealed || c.log.file == nil || c.log.archived != path {
 		return ArchivedAnalysisEnd{}, false, nil
 	}
-	info, err := os.Stat(path)
+	_, info, err := statArchive(path)
 	if err != nil {
 		return ArchivedAnalysisEnd{}, false, err
 	}
-	if !c.log.matches(info) || info.Size() != c.log.offset {
+	if !c.log.complete() || !sameRecordFile(c.log.file, info) {
 		return ArchivedAnalysisEnd{}, false, nil
 	}
-	return ArchivedAnalysisEnd{Size: info.Size(), ModTime: info.ModTime()}, true, nil
+	return archiveIdentity(info), true, nil
 }
 
 // ResumeArchivedAnalysis places c at the end of an archived record that still
@@ -109,20 +81,10 @@ func (s *Store) ArchivedAnalysisEnd(e ArchiveEntry, c *AnalysisCursor) (Archived
 // prefix's context facts. If the record differs later, the next ReadAnalysis
 // reads it again from its header instead of continuing from c.
 func (s *Store) ResumeArchivedAnalysis(e ArchiveEntry, c *AnalysisCursor, end ArchivedAnalysisEnd, facts sessionstore.ContextFacts) (bool, error) {
-	if ok, err := s.archivedOnly(e); !ok || err != nil {
+	path, info, ok, err := s.archivedRecord(e, end)
+	if !ok || err != nil {
 		return false, err
 	}
-	path := s.archivedRecordPath(e)
-	info, err := os.Stat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	if !info.Mode().IsRegular() || info.Size() != end.Size || !info.ModTime().Equal(end.ModTime) {
-		return false, nil
-	}
-	*c = AnalysisCursor{id: e.ChildID, log: appendCursor{file: info, offset: info.Size(), archived: path}, facts: facts, sealed: true}
+	*c = AnalysisCursor{id: e.ChildID, log: appendCursor{file: info, offset: info.Size(), archived: recordBase(path)}, facts: facts, sealed: true}
 	return true, nil
 }

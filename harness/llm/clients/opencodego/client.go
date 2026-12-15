@@ -29,12 +29,15 @@ const (
 	basePath = "/inference/go/"
 )
 
-// OfferedModels are the models a user can select: Flash, then the 23 models
-// that each passed every scenario of the live probe (docs/opencode-go.md).
-// Excluded: mimo-v2.6-flash (did not call the tool), the two
-// muse-spark-*-contributor models (prompts are used for training) and the Free
-// models. The endpoint, headers, errors and limit classification are the same
-// for every model.
+// OfferedModels are the models a user can select: Flash, then the 17 models
+// that each passed every scenario of the live probe (docs/opencode-go.md) and
+// are still in the public model list, plus the user's Muse Ember choice.
+// Excluded: mimo-v2.6-flash (did not call the tool), the two muse-spark-*
+// contributor models (prompts are used for training), other free models,
+// and glm-5.2, hy3, hy4-preview, kimi-k2.7-code,
+// longcat-2.0 and step-5-preview, which the public list no longer had on
+// 2026-12-07. The endpoint, headers, errors and limit classification are the
+// same for every model.
 func OfferedModels() []string {
 	if !buildfeatures.OpenCodeGoEnabled {
 		return nil
@@ -42,28 +45,25 @@ func OfferedModels() []string {
 	return []string{
 		"deepseek-v4.1-flash",
 		"deepseek-v4-pro",
-		"glm-5.2",
 		"glm-5.3",
 		"grok-4.7",
 		"glm-5.3-flash",
 		"gpt-5.6-luna",
 		"gpt-6-luna",
 		"claude-haiku-5-5",
-		"hy3",
-		"hy4-preview",
-		"kimi-k2.7-code",
 		"kimi-k3",
 		"mimo-v2.6-pro",
 		"minimax-m3",
 		"minimax-m3.1-flash",
-		"longcat-2.0",
-		"step-5-preview",
 		"qwen3.8-max",
 		"qwen3.8-flash",
 		"qwen3.7-plus",
 		"kimi-k3.1-pro",
 		"gemini-4-argon",
 		"hy4",
+		// The user chose this free model for jh until its free period ends
+		// (2026-12-15); OpenCode says it does not train on its input for now.
+		"muse-ember-1.1-free",
 	}
 }
 
@@ -88,6 +88,7 @@ type Client struct {
 }
 
 var _ llm.Adapter = (*Client)(nil)
+var _ llm.Replier = (*Client)(nil)
 
 func NewClient(config Config) (*Client, error) {
 	if !buildfeatures.OpenCodeGoEnabled {
@@ -150,6 +151,16 @@ func (client *Client) Respond(ctx context.Context, request llm.Request, options 
 	response, err := client.adapter.Respond(ctx, request, options)
 	response.Usage.Charge = ReportedCharge(response.Usage.Raw)
 	return response, err
+}
+
+// Reply delegates to the responses adapter, which currently reports
+// ErrUnsupported (no forked conversation); the coordinator then keeps the
+// input on the working path.
+func (client *Client) Reply(ctx context.Context, req llm.ReplyRequest) (llm.ReplyResult, error) {
+	if replier, ok := client.adapter.(llm.Replier); ok {
+		return replier.Reply(ctx, req)
+	}
+	return llm.ReplyResult{}, errors.ErrUnsupported
 }
 
 func (client *Client) Close() error { return client.remote.Close() }

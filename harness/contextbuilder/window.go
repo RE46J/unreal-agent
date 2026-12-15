@@ -269,9 +269,11 @@ func (b *builder) prepareWindow(ctx context.Context, persist func(sessionstore.C
 		if midTurn {
 			estimate = b.estimateRequest()
 		}
-		// Compare estimates in the same window. Provider measurements include
-		// provider-owned context and still decide strict input admission.
-		growth = estimate - b.window.afterTokens
+		// Compare growth inside one window in the provider's reported tokens,
+		// so W means the same for every provider. Provider measurements include
+		// provider-owned context and still decide strict input admission, and
+		// the first rebuild keeps comparing the whole input with W.
+		growth = b.reportedGrowthTokens(estimate - b.window.afterTokens)
 	}
 	atThreshold, overBudget := growth >= threshold, before > budget.Input
 	header, err := b.windowHeader()
@@ -315,7 +317,10 @@ func (b *builder) prepareWindow(ctx context.Context, persist func(sessionstore.C
 	// Keep room for growth between rebuilds, including provider-owned context
 	// that is absent from the fresh prompt estimate.
 	target := config.RebuildTarget(budget.Input)
-	l2Target := min(config.L2TargetTokens, max(1, target-headTokens))
+	// Size the rebuild so the provider's reported input lands near the target,
+	// without changing the estimate that admission compares with the budget.
+	sizingTarget := b.rebuildSizingTarget(target, headTokens)
+	l2Target := min(config.L2TargetTokens, max(1, sizingTarget-headTokens))
 	preferred, minimum := b.windowCuts(units)
 	if providerOverflow {
 		preferred = minimum
@@ -341,31 +346,31 @@ func (b *builder) prepareWindow(ctx context.Context, persist func(sessionstore.C
 	if err := measure(preferred); err != nil {
 		return false, err
 	}
-	if after > target && preferred < minimum {
-		if err := b.fitRecentWindow(units, groups, preferred, minimum, excerpt, target-headTokens, func(through string) (bool, error) {
+	if after > sizingTarget && preferred < minimum {
+		if err := b.fitRecentWindow(units, groups, preferred, minimum, excerpt, sizingTarget-headTokens, func(through string) (bool, error) {
 			err := measure(through)
-			return after <= target, err
+			return after <= sizingTarget, err
 		}); err != nil {
 			return false, err
 		}
-		if after > target {
+		if after > sizingTarget {
 			if err := measure(minimum); err != nil {
 				return false, err
 			}
 		}
 	}
-	if after > target && tail.through != b.lastUnit {
+	if after > sizingTarget && tail.through != b.lastUnit {
 		if err := measure(b.lastUnit); err != nil {
 			return false, err
 		}
 	}
 	requiredInput, requiredTail := after, after-head
-	minimumExceedsTarget := after > target
+	minimumExceedsTarget := after > sizingTarget
 	var fitChars *int
 	fitPreserveInputs := false
-	if after > target {
+	if after > sizingTarget {
 		var fitted int64
-		fitChars, fitted = b.fitWindowTail(&tail, excerpt, l2, headTokens, target, true)
+		fitChars, fitted = b.fitWindowTail(&tail, excerpt, l2, headTokens, sizingTarget, true)
 		if fitChars != nil {
 			after, fitPreserveInputs = fitted, true
 		}

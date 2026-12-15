@@ -30,6 +30,16 @@ func (a *selectedAdapter) Respond(ctx context.Context, r llm.Request, o llm.Requ
 	return c.Respond(ctx, r, o)
 }
 
+func (a *selectedAdapter) Reply(ctx context.Context, req llm.ReplyRequest) (llm.ReplyResult, error) {
+	a.mu.RLock()
+	c := a.client
+	a.mu.RUnlock()
+	if replier, ok := c.(llm.Replier); ok {
+		return replier.Reply(ctx, req)
+	}
+	return llm.ReplyResult{}, errors.ErrUnsupported
+}
+
 func (a *selectedAdapter) Idle(ctx context.Context, r llm.Request, o llm.RequestOptions) {
 	a.mu.RLock()
 	c := a.client
@@ -89,6 +99,13 @@ func selectionClient(c RuntimeConfig, s sessionstore.RuntimeSelection, workspace
 		build.ClaudeAgent.Results = results
 		build.ClaudeAgent.Subagents = c.ClaudeSubagents
 		build.ClaudeAgent.Namespace = c.SessionDirectory
+	}
+	if backend.Copilot != nil {
+		build.CopilotAgent = *backend.Copilot
+		build.CopilotAgent.Directory = workspace
+		build.CopilotAgent.Results = results
+		build.CopilotAgent.Subagents = c.ClaudeSubagents
+		build.CopilotAgent.Namespace = c.SessionDirectory
 	}
 	client, _, err := registry.Build(build)
 	return client, err

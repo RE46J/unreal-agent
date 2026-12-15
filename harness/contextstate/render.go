@@ -184,5 +184,6 @@ func (s *State) ProcessedSlots() map[string]*Processed {
 		"children": &s.Children.Processed, "artifacts": &s.Artifacts.Processed,
 		"approvals": &s.Approvals.Processed, "waiting": &s.Waiting.Processed,
 		"questions_to_user": &s.QuestionsToUser.Processed, "issues": &s.Issues.Processed,
+		"done_while_idle": &s.DoneWhileIdle.Processed,
 	}
 }

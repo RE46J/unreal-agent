@@ -2,12 +2,15 @@ package bash_test
 
 import (
 	"encoding/json/v2"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
+	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/tool"
 	"github.com/unreallabsai/unreal-agent/harness/tool/bash"
 )
@@ -430,4 +433,44 @@ func TestTranslatorReturnsShellConfigurationError(t *testing.T) {
 	if len(ctx.specs) != 0 {
 		t.Fatalf("submitted specs = %d, want 0", len(ctx.specs))
 	}
+}
+
+// A one-stage read or search inside the workspace is answered with the file
+// tools instead of running: no Operation is submitted and the model reads the
+// sentence. Everything else still runs as it did.
+func TestTranslateAnswersWorkspaceReadsWithoutRunning(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a.go", "go.mod"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("text\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	translator := bash.New(bash.Config{Shell: "/bin/sh", Directory: dir, BaseDirectory: t.TempDir()})
+	for _, command := range []string{"cat a.go", "cat " + filepath.Join(dir, "a.go"), "grep -rn text", "sed -n '1,20p' a.go", "head -n 5 go.mod", "cd " + dir + " && cat go.mod", "rg -n text", "find . -name '*.go'"} {
+		ctx := &recordingContext{}
+		status := translator.Translate(ctx, llm.ToolCall{CallID: "call", Name: "Bash", Arguments: `{"command":` + quote(t, command) + `}`})
+		if len(ctx.specs) != 0 {
+			t.Fatalf("%q submitted %d operations", command, len(ctx.specs))
+		}
+		if status.Error != permission.WorkspaceReadMessage("Use read instead (files=[{\"path\":...,\"ranges\":[...]}] reads several files and ranges in one call), grep (a file or a directory, with glob and context_lines) or glob, and put independent calls in one response.") {
+			t.Fatalf("%q answered %q", command, status.Error)
+		}
+	}
+	for _, command := range []string{"go test ./harness/", "git log --oneline -5", "cat /etc/hostname", "grep -c text a.go", "head -n 5 go.mod | cat", "tail -5 a.go", "ls", "cat a.go > out.txt"} {
+		ctx := &recordingContext{}
+		status := translator.Translate(ctx, llm.ToolCall{CallID: "call", Name: "Bash", Arguments: `{"command":` + quote(t, command) + `}`})
+		if status.Error != "" || len(ctx.specs) != 1 {
+			t.Fatalf("%q did not run: error %q, %d operations", command, status.Error, len(ctx.specs))
+		}
+	}
+}
+
+// quote is command as a JSON string.
+func quote(t *testing.T, command string) string {
+	t.Helper()
+	encoded, err := json.Marshal(command)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
 }

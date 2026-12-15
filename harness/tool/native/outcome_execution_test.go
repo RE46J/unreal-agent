@@ -38,7 +38,7 @@ func TestNativeOutcomeMatchesActualMutationReceipts(t *testing.T) {
 	if err := os.Mkdir(workspace, 0700); err != nil {
 		t.Fatal(err)
 	}
-	policy, err := permission.New(permission.Config{Tools: []string{"read", "write", "edit"}, ReadRoots: []string{workspace}, WriteRoots: []string{workspace}})
+	policy, err := permission.New(permission.Config{Tools: []string{"read", "write", "edit", "grep", "glob"}, ReadRoots: []string{workspace}, WriteRoots: []string{workspace}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +66,7 @@ func TestNativeOutcomeMatchesActualMutationReceipts(t *testing.T) {
 			t.Error("native outcome manager cleanup incomplete")
 		}
 	}()
-	registry := tool.NewRegistry(Configure(tool.StaticTranslators{}), tool.ReadName, tool.WriteName, tool.EditName)
+	registry := tool.NewRegistry(Configure(tool.StaticTranslators{}), tool.ReadName, tool.WriteName, tool.EditName, tool.GrepName, tool.GlobName)
 	count := 0
 	run := func(action string, args map[string]any, wantCode string, wantFailed bool) files.Result {
 		t.Helper()
@@ -116,6 +116,29 @@ func TestNativeOutcomeMatchesActualMutationReceipts(t *testing.T) {
 				if err != nil || translated.CallID != id {
 					t.Fatal("native receipt lost Tool Call identity")
 				}
+				if args["summary"] == true {
+					var view struct {
+						files.Result
+						Summary  bool `json:"summary"`
+						Captured *int `json:"captured_matches"`
+					}
+					if err := json.Unmarshal([]byte(translated.Output[0].Value), &view); err != nil || !view.Summary || view.Locator != result.Locator || string(view.Locator) != "rec:synthetic-outcome-session/output/"+id+"/state" {
+						t.Fatal("missing original receipt", view, err)
+					}
+					if view.Content != "" || len(view.Matches) != 0 || view.Truncated != result.Truncated || len(view.Files) != len(result.Files) {
+						t.Fatal("incorrect summary", view)
+					}
+					if action != "read" && (view.Captured == nil || *view.Captured != len(result.Matches)) {
+						t.Fatal("incorrect match count", view)
+					}
+					for i, f := range view.Files {
+						if len(f.Ranges) != 0 || f.Revision == nil || *f.Revision != *result.Files[i].Revision {
+							t.Fatal("missing revision or retained body", f)
+						}
+					}
+				} else if translated.Output[0].Value != string(state.Handle) {
+					t.Fatal("default output changed")
+				}
 				t.Logf("native %s Operation=%s status=%s receipt=%s Failed=%t", action, op.ID, op.Status, result.Code, failed)
 				return result
 			case <-ctx.Done():
@@ -138,5 +161,13 @@ func TestNativeOutcomeMatchesActualMutationReceipts(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(workspace, "sample.txt"))
 	if err != nil || string(data) != "after\n" || count != 6 {
 		t.Fatal("failed edit changed the file or Operation count")
+	}
+	short := run("read", map[string]any{"path": "sample.txt", "summary": true}, "ok", false)
+	batch := run("read", map[string]any{"files": []files.ReadFile{{Path: "sample.txt"}}, "summary": true}, "ok", false)
+	search := run("grep", map[string]any{"path": "sample.txt", "pattern": "after", "summary": true}, "ok", false)
+	list := run("glob", map[string]any{"path": ".", "glob": "*.txt", "summary": true}, "ok", false)
+	if short.Content != "after\n" || len(batch.Files) != 1 || len(batch.Files[0].Ranges) != 1 || batch.Files[0].Ranges[0].Content != short.Content ||
+		len(search.Matches) != 1 || search.Matches[0].Text != "after" || len(list.Matches) != 1 {
+		t.Fatal("summary lost the original evidence", short, batch, search, list)
 	}
 }

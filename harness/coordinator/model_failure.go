@@ -16,6 +16,7 @@ import (
 type failedModelTurn struct {
 	cause                error
 	inputs, peers, quiet int
+	quietAccepted        int
 }
 
 func (current *coordinator) failModelTurn(ctx context.Context, turn session.TurnID, cause error) error {
@@ -56,12 +57,14 @@ func isChildStart(op operation.Operation) bool {
 func (current *coordinator) noteModelFailure(turn session.TurnID, cause error) {
 	state := &current.state
 	inputs, peers, quiet := state.availableInputs, state.peerInputs, state.quietInputs
+	accepted := state.quietAccepted
 	if turn != "" {
 		if turn != state.currentTurnID {
 			return
 		}
 		inputs, peers, quiet = state.currentTurnInputs, state.turnPeerInputs, state.turnQuietInputs
+		accepted = state.turnQuietAccepted
 	}
-	current.failedModel = &failedModelTurn{cause: cause, inputs: inputs - state.deliveredInputs, peers: peers, quiet: quiet}
+	current.failedModel = &failedModelTurn{cause: cause, inputs: inputs - state.deliveredInputs, peers: peers, quiet: quiet, quietAccepted: accepted}
 	state.callModel = false
 }

@@ -22,6 +22,10 @@ type FinishRecord struct {
 	OperationID operation.ID
 	Result      FinishResult
 	ModelTurnID session.TurnID `json:",omitzero"`
+	// Rework numbers the turn that reported. A child that its parent asks to
+	// continue on the same handle reports again with the next number; the
+	// first report is 0.
+	Rework uint64 `json:",omitzero"`
 }
 
 func (r FinishRecord) Validate() error {

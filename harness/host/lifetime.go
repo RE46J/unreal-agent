@@ -150,7 +150,7 @@ func (s *Session) clearStoppedHistory() {
 	s.parentReply = parentReplyProjection{}
 	s.archivedChildren = nil
 	s.instructions, s.boundInstructions = nil, nil
-	s.finish = nil
+	s.finish, s.rework = nil, 0
 	s.descendantChanges.reset()
 	s.memoryStates, s.memoryStateBytes = 0, 0
 }

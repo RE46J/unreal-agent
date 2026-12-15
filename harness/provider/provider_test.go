@@ -14,6 +14,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/tool/observed"
 )
 
 func fixtureSelection(id, endpoint string) Selection {
@@ -137,7 +138,8 @@ func TestErrorsRedactedNoAuthenticationReplay(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(401)
-		fmt.Fprint(w, `{"error":{"message":"echoed-sensitive-token"}}`)
+		// The 4xx message is kept (2026-12-07); the key it echoes is not.
+		fmt.Fprint(w, `{"error":{"message":"key ephemeral was rejected"}}`)
 	}))
 	defer srv.Close()
 	reg, _ := New(Defaults(map[string][]Model{"openai": {{ID: "explicit-model"}}})...)
@@ -149,7 +151,7 @@ func TestErrorsRedactedNoAuthenticationReplay(t *testing.T) {
 	}
 	_, err = c.Respond(t.Context(), llm.Request{Model: llm.Model{ID: "explicit-model"}}, llm.RequestOptions{})
 	var p *Error
-	if !errors.As(err, &p) || p.Code != "unauthenticated" || strings.Contains(err.Error(), "sensitive") || calls.Load() != 1 {
+	if !errors.As(err, &p) || p.Code != "unauthenticated" || strings.Contains(err.Error(), "ephemeral") || !strings.Contains(err.Error(), `message="key [redacted] was rejected"`) || calls.Load() != 1 {
 		t.Fatalf("bad normalized outcome: %v calls=%d", err, calls.Load())
 	}
 }
@@ -208,5 +210,29 @@ func TestSelectionSourceIsOptionalAndRetriesHaveNoUpperBound(t *testing.T) {
 	selection.MaxAttempts = 11
 	if _, err := registry.Resolve(selection); err != nil {
 		t.Fatal("selection refused", err)
+	}
+}
+
+// Only the claude-code route keeps the parent's prompt cache warm; every
+// other provider is left out of owner-scheduled idle work (1-E).
+func TestOnlyClaudeCodeKeepsTheCacheWarmOnIdle(t *testing.T) {
+	registry, err := New(Defaults(map[string][]Model{
+		claudeagent.ProviderID: {{ID: "configured"}}, claudeagent.APIProviderID: {{ID: "configured"}},
+		"openai-codex": {{ID: "configured"}}, "openai": {{ID: "configured"}},
+	})...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, entry := range registry.entries {
+		if entry.IdleMaintenance != (id == claudeagent.ProviderID) {
+			t.Fatalf("provider %q has IdleMaintenance=%t", id, entry.IdleMaintenance)
+		}
+	}
+	built, _, err := registry.Build(BuildConfig{Selection: Selection{Provider: claudeagent.ProviderID, Version: 1, Model: Model{ID: "configured"}, Auth: credential.Reference{Method: credential.OAuth, Provider: claudeagent.ProviderID, ID: "external-claude-code"}, MaxAttempts: 1}, ClaudeAgent: claudeagent.Config{Binary: "/usr/bin/claude", Directory: "/tmp", Results: observed.NewResults()}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a, ok := built.(*adapter); !ok || !a.idleMaintenance {
+		t.Fatalf("built claude-code adapter does not keep the cache warm: %+v", built)
 	}
 }

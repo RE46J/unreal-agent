@@ -95,7 +95,7 @@ print(json.dumps({"args": common.command_for(settings, workspace, paths, "dev")[
 						t.Fatal(err)
 					}
 				}
-				launcher := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID) error {
+				launcher := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 					providers, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.providers", ID: id, Refresh: true})
 					if err != nil {
 						t.Fatal(err)

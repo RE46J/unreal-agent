@@ -30,7 +30,7 @@ func TestRemoteFailureSafeStatusAndStage(t *testing.T) {
 		{502, "remote_failure", "http_status"},
 		{200, "remote_failure", "stream_error"},
 	} {
-		failure := normalize(&responsesapi.APIError{StatusCode: test.status, Code: "private-fixture-code", Message: "private-fixture-body", Param: "private-fixture-param", Type: "private-fixture-type"})
+		failure := normalize(&responsesapi.APIError{StatusCode: test.status, Code: "private-fixture-code", Message: "fixture message", Param: "private-fixture-param", Type: "fixture-type"})
 		var typed *Error
 		if !errors.As(failure, &typed) || typed.Code != test.code || typed.Status != test.status {
 			t.Fatalf("typed failure lost: %v", failure)
@@ -40,7 +40,13 @@ func TestRemoteFailureSafeStatusAndStage(t *testing.T) {
 				t.Fatalf("missing safe diagnostic %q: %v", safe, failure)
 			}
 		}
-		if strings.Contains(failure.Error(), "private-fixture") {
+		// Only a 4xx shows the provider's type and message; codes and params
+		// never do.
+		want4xx := test.status >= 400 && test.status < 500
+		if strings.Contains(failure.Error(), ` type=fixture-type message="fixture message"`) != want4xx {
+			t.Fatalf("4xx type and message: %v", failure)
+		}
+		if strings.Contains(failure.Error(), "private-fixture") || !want4xx && strings.Contains(failure.Error(), "fixture") {
 			t.Fatal("provider body leaked")
 		}
 	}

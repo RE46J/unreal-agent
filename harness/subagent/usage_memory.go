@@ -10,10 +10,14 @@ import (
 // by the reader, including read-ahead and uncommitted tails, not disk I/O.
 // Nodes counts every cached entry, including nodes whose records could not
 // be opened; Samples counts retained response and pending Claude window samples.
+// SummaryReads counts archived children projected for spend from the summary
+// beside their records, and SummaryWrites the summaries kept; both cumulative.
 type UsageMemoryStats struct {
 	Nodes         int            `json:"nodes"`
 	Samples       int            `json:"samples"`
 	BytesRead     UsageReadBytes `json:"bytes_read"`
+	SummaryReads  int64          `json:"summary_reads"`
+	SummaryWrites int64          `json:"summary_writes"`
 	LongestLockNS int64          `json:"longest_lock_ns"` // lock hold for this snapshot, excluding wait
 }
 
@@ -35,11 +39,12 @@ const (
 	usageQueue
 	usageRestart
 	usageChildInspect
+	usageSpend // the TUI spend poll; its bytes are counted as Report
 )
 
 func (b *UsageReadBytes) add(purpose usagePurpose, bytes int64) {
 	switch purpose {
-	case usageReport:
+	case usageReport, usageSpend:
 		b.Report += bytes
 	case usageBudget:
 		b.Budget += bytes
@@ -82,6 +87,19 @@ func (r *UsageReader) observeUsageRead(purpose usagePurpose, newNode bool, sampl
 	usageMemory.Samples += sampleDelta
 	r.memory.BytesRead.add(purpose, bytes)
 	usageMemory.BytesRead.add(purpose, bytes)
+	usageMemory.mu.Unlock()
+	runtime.KeepAlive(r)
+}
+
+func (r *UsageReader) observeUsageSummaries(read, written int64) {
+	if read == 0 && written == 0 {
+		return
+	}
+	usageMemory.mu.Lock()
+	r.memory.SummaryReads += read
+	r.memory.SummaryWrites += written
+	usageMemory.SummaryReads += read
+	usageMemory.SummaryWrites += written
 	usageMemory.mu.Unlock()
 	runtime.KeepAlive(r)
 }

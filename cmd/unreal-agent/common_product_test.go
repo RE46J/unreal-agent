@@ -138,7 +138,7 @@ func testCommonProductRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	providers, err := modelExchange(t.Context(), c.Extension, modelRequest{Action: "model.providers", ID: "common-product"})
-	if err != nil || len(providers.Providers) != 2 {
+	if err != nil || len(listedRoutes(t, providers.Providers)) != 2 {
 		t.Fatal("same product missing provider catalog", err)
 	}
 	multiSelect(t, c, v, 0, "openai-codex", "gpt-6.1-sol", "high")

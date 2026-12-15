@@ -1,0 +1,313 @@
+{
+ "models": [
+  {
+   "id": "auto",
+   "name": "Auto",
+   "capabilities": {},
+   "billing": {}
+  },
+  {
+   "id": "claude-sonnet-5.5",
+   "name": "Claude Sonnet 5.5",
+   "vendor": "Anthropic",
+   "capabilities": {
+    "type": "chat",
+    "family": "claude-sonnet-5.5",
+    "limits": {
+     "max_context_window_tokens": 1000000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 936000
+    },
+    "supports": {
+     "reasoning_effort": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    }
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "billing": {
+    "tokenPrices": {
+     "inputPrice": 200,
+     "outputPrice": 1000,
+     "cacheReadPrice": 10,
+     "cacheWritePrice": 250,
+     "batchSize": 1000000
+    }
+   },
+   "supportedReasoningEfforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "defaultReasoningEffort": "medium"
+  },
+  {
+   "id": "claude-haiku-4.5",
+   "name": "Claude Haiku 4.5",
+   "vendor": "Anthropic",
+   "capabilities": {
+    "type": "chat",
+    "family": "claude-haiku-4.5",
+    "limits": {
+     "max_context_window_tokens": 200000,
+     "max_output_tokens": 64000,
+     "max_prompt_tokens": 136000
+    },
+    "supports": {
+     "streaming": true,
+     "toolCalls": true,
+     "reasoningEffort": false
+    }
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "billing": {
+    "tokenPrices": {
+     "inputPrice": 100,
+     "outputPrice": 500,
+     "cacheReadPrice": 10,
+     "cacheWritePrice": 125,
+     "batchSize": 1000000
+    }
+   }
+  },
+  {
+   "id": "gpt-6.2-sol",
+   "name": "GPT-6.2 Sol",
+   "vendor": "OpenAI",
+   "capabilities": {
+    "type": "chat",
+    "family": "gpt-6.2-sol",
+    "limits": {
+     "max_context_window_tokens": 1050000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 1050000
+    },
+    "supports": {
+     "reasoning_effort": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    }
+   },
+   "billing": {
+    "tokenPrices": {
+     "inputPrice": 200,
+     "outputPrice": 1000,
+     "cacheReadPrice": 10,
+     "cacheWritePrice": 250,
+     "batchSize": 1000000
+    }
+   },
+   "supportedReasoningEfforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "defaultReasoningEffort": "medium"
+  },
+  {
+   "id": "gpt-6-luna",
+   "name": "GPT-6 Luna",
+   "vendor": "OpenAI",
+   "capabilities": {
+    "type": "chat",
+    "family": "gpt-6-luna",
+    "limits": {
+     "max_context_window_tokens": 1000000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 872000
+    },
+    "supports": {
+     "reasoning_effort": [
+      "none",
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    }
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "billing": {
+    "tokenPrices": {
+     "inputPrice": 10,
+     "outputPrice": 50,
+     "cacheReadPrice": 1,
+     "cacheWritePrice": 12.5,
+     "batchSize": 1000000
+    }
+   },
+   "supportedReasoningEfforts": [
+    "none",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "defaultReasoningEffort": "medium"
+  },
+  {
+   "id": "mai-code-2-flash",
+   "name": "MAI Code 2 Flash",
+   "vendor": "Microsoft",
+   "capabilities": {
+    "type": "chat",
+    "family": "vscModelF",
+    "limits": {
+     "max_context_window_tokens": 1050000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 922000
+    },
+    "supports": {
+     "reasoning_effort": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "streaming": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    }
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "billing": {
+    "tokenPrices": {
+     "inputPrice": 10,
+     "outputPrice": 50,
+     "cacheReadPrice": 1,
+     "cacheWritePrice": 0,
+     "batchSize": 1000000
+    },
+    "promo": {
+     "discountPercent": 50,
+     "endsAt": "2027-05-18T00:00:00Z"
+    }
+   },
+   "supportedReasoningEfforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+   ],
+   "defaultReasoningEffort": "medium"
+  },
+  {
+   "id": "grok-4.7",
+   "name": "Grok 4.7",
+   "vendor": "xAI",
+   "capabilities": {
+    "type": "chat",
+    "family": "grok-4.7",
+    "limits": {
+     "max_context_window_tokens": 500000,
+     "max_output_tokens": 128000,
+     "max_prompt_tokens": 372000
+    },
+    "supports": {
+     "reasoning_effort": [
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ],
+     "streaming": true,
+     "toolCalls": true,
+     "reasoningEffort": true
+    }
+   },
+   "billing": {
+    "tokenPrices": {
+     "inputPrice": 200,
+     "outputPrice": 600,
+     "cacheReadPrice": 50,
+     "cacheWritePrice": 0,
+     "batchSize": 1000000
+    }
+   },
+   "supportedReasoningEfforts": [
+    "low",
+    "medium",
+    "high",
+    "xhigh"
+   ],
+   "defaultReasoningEffort": "high"
+  },
+  {
+   "id": "text-embedding-test",
+   "name": "Embedding (test)",
+   "vendor": "Test",
+   "capabilities": {
+    "type": "embeddings",
+    "family": "text-embedding-test",
+    "limits": {
+     "max_prompt_tokens": 8191
+    }
+   },
+   "policy": {
+    "state": "enabled"
+   },
+   "billing": {}
+  }
+ ],
+ "auto": {
+  "defaultTier": "balance",
+  "tiers": [
+   {
+    "id": "balance",
+    "displayName": "Standard",
+    "type": "auto",
+    "fusionTier": "standard"
+   },
+   {
+    "id": "hydrafusion",
+    "displayName": "High",
+    "type": "fusion",
+    "fusionTier": "high"
+   },
+   {
+    "id": "hydrafusion-max",
+    "displayName": "Max",
+    "type": "fusion",
+    "fusionTier": "max"
+   },
+   {
+    "id": "fast",
+    "displayName": "Fast",
+    "type": "auto"
+   }
+  ]
+ }
+}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/openaicodex"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 )
@@ -18,6 +19,7 @@ import (
 // output, credential material and model/source paths are never retained here.
 func providerFailureReason(err error, docker bool) modelcatalog.AvailabilityReason {
 	var ca *claudeagent.Error
+	var pa *copilotagent.Error
 	var ae *credential.Error
 	var ne *normalRuntimeError
 	var pe *openaicodex.SandboxProxyError
@@ -25,6 +27,22 @@ func providerFailureReason(err error, docker bool) modelcatalog.AvailabilityReas
 	case errors.As(err, &ca):
 		switch ca.Code {
 		case "cli_missing":
+			return modelcatalog.CLIMissing
+		case "external_reauth_required":
+			return modelcatalog.AuthRequired
+		case "catalog_unavailable":
+			return modelcatalog.CatalogUnavailable
+		}
+	case errors.As(err, &pa):
+		switch pa.Code {
+		case "cli_missing":
+			return modelcatalog.CLIMissing
+		case "protocol_mismatch":
+			// The installed CLI is unusable until it is updated, and Unreal
+			// keeps the route closed instead of starting it anyway. The
+			// operator's fix (update the CLI) is the same class as installing
+			// it, so the closed reason is the one the picker already knows;
+			// the hint below says which of the two it is.
 			return modelcatalog.CLIMissing
 		case "external_reauth_required":
 			return modelcatalog.AuthRequired

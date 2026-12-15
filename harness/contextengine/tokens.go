@@ -21,10 +21,19 @@ func (e TokenEstimator) Claude() bool {
 	return e.Provider == "claude" || e.Provider == "claude-code" || e.Provider == "claude-api"
 }
 
+// copilot is the Copilot CLI route (copilotagent.ProviderID).
+func (e TokenEstimator) copilot() bool { return e.Provider == "github-copilot" }
+
+// cli says whether a CLI with its own system prompt and tools runs the turn
+// and is sent only the claudeprompt projection: Claude Code or the Copilot CLI.
+func (e TokenEstimator) cli() bool { return e.Claude() || e.copilot() }
+
 func (e TokenEstimator) Profile() string {
 	switch e.Provider {
 	case "claude", "claude-code", "claude-api":
 		return "claudeagent-content"
+	case "github-copilot":
+		return "copilotagent-content"
 	default:
 		return "responsesapi-content:" + e.Provider
 	}
@@ -61,8 +70,8 @@ func (e TokenEstimator) Items(items []llm.Item) int64 {
 func (e TokenEstimator) Item(item llm.Item) int64 {
 	switch v := item.Data.(type) {
 	case llm.Message:
-		if e.Claude() && v.Role == llm.RoleSystem {
-			// claudeagent.planPrompt omits Unreal's system message.
+		if e.cli() && v.Role == llm.RoleSystem {
+			// claudeprompt omits Unreal's system message.
 			return 0
 		}
 		return e.Text(v.Text)
@@ -71,7 +80,7 @@ func (e TokenEstimator) Item(item llm.Item) int64 {
 	case llm.ToolResult:
 		return e.ToolResult(v)
 	case llm.Reasoning:
-		if e.Claude() {
+		if e.cli() {
 			return 0
 		}
 		// Responses replays Raw verbatim. Only its public summary is text;
@@ -109,8 +118,8 @@ func (e TokenEstimator) ToolResult(result llm.ToolResult) int64 {
 }
 
 func (e TokenEstimator) Tools(tools []llm.Tool) int64 {
-	if e.Claude() {
-		// Claude Code supplies its own tools, not Request.Tools.
+	if e.cli() {
+		// The CLI supplies its own tools, not Request.Tools.
 		return 0
 	}
 	var tokens int64
@@ -132,6 +141,9 @@ func (e TokenEstimator) Request(request llm.Request) int64 {
 		// Full includes the historical context already held by a resumed CLI.
 		// New alone is just the appended transport text, not its total context.
 		return e.Text(claudeprompt.Plan(request.Input).Full)
+	}
+	if e.copilot() {
+		return e.Text(claudeprompt.PlanFor(request.Input, claudeprompt.CopilotItemPrefix, false).Full)
 	}
 	return e.Items(request.Input) + e.Tools(request.Tools)
 }

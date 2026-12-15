@@ -41,7 +41,7 @@ S10 には S6 に載る子が報告したパスと、最後の意味上の区切
 
 再構築後は `max(1, floor(PostRebuildRatio × min(W, 入力予算)))` トークンを目指します。必要に応じて長いツール出力とアシスタント発言を抜粋し、この段階では受信したメッセージを原文で保持します。抜粋には先頭・末尾と L3 の locator が付き、抜粋量がゼロの場合は省略表示と locator が残ります。必須部分は目標を超えても入力予算の範囲で保持します。入力予算に収める段階では受信メッセージも抜粋対象になります。画像は元の型と内容を保持します。最小の投影でも入力予算に収まらない場合は推論前にエラーを返し、ヘッダー、L2、末尾のサイズを表示します。
 
-再構築後は会話を記録順で末尾に追加し、前の区切りからの推定増分が W に達すると次の再構築を行います。入力予算の超過やヘッダー変更でも切り替わります。プロバイダ側の上限超過では即座に再構築し、1回だけ再試行します。長いツール結果には先頭・末尾の抜粋と、元のストリームや受領記録の locator を付けます。画像は元の型を保ちます。長い原文は `RecordShow` のバイト範囲やページ指定で抜粋量に収まる大きさに分けて取得できます。
+再構築後は会話を記録順で末尾に追加し、前の区切りからの増分が provider の報告トークンで W に達すると次の再構築を行います。増分はこのビルダーの推定ではなく、完了したリクエストから学んだ「報告トークン ÷ 推定トークン」の比で実トークンに直してから W と比べます。固定分は差で消えるため、比だけで足ります。まだ学んでいない Session は比 1 で今までどおり推定だけを見ます。入力予算の超過やヘッダー変更でも切り替わります。プロバイダ側の上限超過では即座に再構築し、1回だけ再試行します。長いツール結果には先頭・末尾の抜粋と、元のストリームや受領記録の locator を付けます。画像は元の型を保ちます。長い原文は `RecordShow` のバイト範囲やページ指定で抜粋量に収まる大きさに分けて取得できます。
 
 `window_boundary` は起点、写しの取得時点、保持範囲、前後の入力トークン数、必須部分が収まったかを記録します。トークンの推定方法と、再構築前に実測プレフィックスを使ったかも記録します。直後の最初の Turn が区切りを参照し、その応答が provider 報告のキャッシュ read と write を記録します。予算に合わせた境界は `Fit: excerpted`、入力予算、抜粋前の必須入力と末尾のサイズ、選んだ文字数と適用範囲を記録します。復元チェックポイントからも同じ L2 の写し、末尾、抜粋を再生します。
 
@@ -49,14 +49,20 @@ S10 には S6 に載る子が報告したパスと、最後の意味上の区切
 
 | キー | 既定 | 意味 |
 | --- | --- | --- |
-| `WindowThresholdTokens` | `200000` | 初回のしきい値と次の区切りまでの増分を決める正の値 W。 |
+| `WindowThresholdTokens` | `200000` | 初回のしきい値と次の区切りまでの増分を決める正の値 W。増分は provider の報告トークンで数えます。 |
 | `PostRebuildRatio` | `0.5` | 再構築後の目標を決める比率。0 より大きく 1 未満です。 |
 | `L2TargetTokens` | `5000` | 再構築時の L2 のトークン予算。収まらない出典付きの項目は L3 で取得できます。 |
 | `RecentEventCount` | `0` | 前の区切り以降、初回は現在の本人の依頼が始まってからの出来事を写します。正の値で直近 N 件を選べます。出来事の全履歴も取得できます。 |
 | `ToolOutputExcerptChars` | `0` | ツール既存の表示量を使います。正の値でテキスト部分ごとの先頭・末尾の合計文字数を指定します。 |
 | `CacheRewarmMinutes` | `0` | PR7 で比較する任意の温め直し間隔を記録します。実行時の要求は既存の Session の動作に従います。 |
 
-`Context.Routes` にプロバイダ ID を指定すると、表の設定と `InputBudget`、`FallbackWindow`、`ResponseReserve`、`ProtocolReserve` を上書きできます。子 Session は共通設定、現在選択しているプロバイダ設定、`Context.Routes.<provider>.Roles.<role>` の順に適用します。`<role>` には起動時に確定した `lead`・`worker`・`collector` などの役割が入ります。メイン Session には共通設定とプロバイダ設定が適用されます。省略した項目は直前の設定を継承します。各実効設定の `L2TargetTokens` は、W と比率で計算した再構築目標以下に収めます。モデルの入力予算やヘッダーの占有量に応じて、実際の L2 予算はさらに小さくなります。
+`Context.Roles` に役割を指定すると、どのプロバイダでもその役割の設定を上書きできます。`Context.Routes` にプロバイダ ID を指定すると、表の設定と `InputBudget`、`FallbackWindow`、`ResponseReserve`、`ProtocolReserve` を上書きできます。
+
+子 Session は共通設定、`Context.Roles.<role>`、現在選択しているプロバイダ設定、`Context.Routes.<provider>.Roles.<role>` の順に適用します。`<role>` には起動時に確定した `lead`・`worker`・`collector` のいずれかが入ります。メイン Session には役割がないため、共通設定とプロバイダ設定だけが適用されます。
+
+子の役割には、`Context.Roles` や `Context.Routes` を書く前の既定があります。W 170,000、比 50,000 / 170,000 です。再構築直後の報告トークンが約 5万、次の再構築は報告トークンでさらに 17万増えたときなので、再構築直前は約 22万になります。この既定はプロバイダによらず同じで、子は動いているプロバイダで窓の大きさを変えません。メイン Session は W 200,000、比 0.5 のままです。`Context.Roles` や `Context.Routes` に書いた値は既定を項目ごとに上書きし、provider と provider の役割の設定は共通の役割の設定より優先されます。最初の再構築は今までどおり入力全体が W に達したときです。
+
+省略した項目は直前の設定を継承します。各実効設定の `L2TargetTokens` は、W と比率で計算した再構築目標以下に収めます。モデルの入力予算やヘッダーの占有量に応じて、実際の L2 予算はさらに小さくなります。
 
 たとえば、Host の設定ファイルの `Context` に次の値を追加します。
 
@@ -66,6 +72,9 @@ S10 には S6 に載る子が報告したパスと、最後の意味上の区切
     "WindowThresholdTokens": 200000,
     "PostRebuildRatio": 0.5,
     "L2TargetTokens": 5000,
+    "Roles": {
+      "lead": {"WindowThresholdTokens": 160000}
+    },
     "Routes": {
       "claude": {"WindowThresholdTokens": 180000, "PostRebuildRatio": 0.6},
       "opencode-go": {
@@ -105,7 +114,9 @@ Responses 系はネイティブツールを使います。Claude Code の統括�
 
 | `unreal-agent` に続ける CLI | ネイティブツール | 操作 |
 | --- | --- | --- |
-| `state show` | `StateShow` | 未回答の質問 ID と locator を含む現在の状態を読む。 |
+| `state show` | `StateShow` | 未回答の質問 ID と locator を含む現在の状態を読む。引数なしの表示は従来どおり。 |
+| `state show --summary` | `StateShow({"summary":true})` | 現在の件数、進行中・未着手の手順、全文への参照を返す。 |
+| `state show --section plan` | `StateShow({"section":"plan"})` | 最上位の欄を一つ返す。`section` は `summary` より優先。 |
 | `state decide TEXT [--why TEXT]` | `StateDecide` | 決定、任意の根拠、退けた案、関連 ID を記録する。 |
 | `state plan ID --text TEXT [--status STATUS]` | `StatePlan` | 手順を追加・更新する。順序、担当、依存先、決定 ID を指定できる。 |
 | `state rule add EXCERPT --source LOCATOR` | `StateRuleAdd` | 指定した本人発言から原文の引用を登録する。 |
@@ -113,6 +124,8 @@ Responses 系はネイティブツールを使います。Claude Code の統括�
 | `state question TEXT [--id ID] [--source LOCATOR]` | `StateQuestion` | 質問を手記録する。ユーザーには本文で質問する。既存の統括発言も出典に指定できる。 |
 | `state answer ID --source LOCATOR` | `StateAnswer` | 未回答の質問に本人の回答を結び付け、待ちを解消する。 |
 | `state import SESSION --sessions DIR` | （CLI のみ） | 別の Session の記録を読み取り専用で再生し、現在の規則・決定・未完了の手順・未回答の質問を、この Session の L2 に取り込む。ID には元の Session 名を前に付け、locator は元の Session を指したまま残す。同じ取り込みを繰り返しても状態は変わらない。 |
+
+ネイティブの `StateShow` は `max_output_length` で表示文字数も指定できます。短い表示からはその時点の Operation の記録、CLI からは現在の L2（`rec:SESSION/context/state`）を参照できます。ネイティブの `read`・`grep`・`glob` で `summary:true` を指定すると、本文の代わりに版や取得した一致件数（`captured_matches`）と参照を返します。`RecordShow` で取得済みの結果を全文読めます。指定範囲や既存の取得量を超える分は含みません。全件数かどうかは `truncated` を確かめてください。
 
 `state question answer` も使えます。テキストに `-` を渡すと標準入力から原文を読みます。各コマンドの `--help` でフラグを確認できます。
 

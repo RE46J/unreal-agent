@@ -29,6 +29,12 @@ type Dependencies struct {
 	// Child Sessions keep their execution ownership after a transient inference
 	// failure. Other lifecycles retain their configured provider retry policy.
 	RetryModelFailures bool
+	// ReplyPath enables the forked reply path; false keeps current behaviour.
+	ReplyPath bool
+	// ReplyTimeout bounds one forked reply call; zero uses defaultReplyTimeout.
+	// The working path holds its queue while a reply runs, so a reply that
+	// never returns must not hold it for longer than this.
+	ReplyTimeout time.Duration
 	// InterruptedInput supplies a peer notice for work lost with the previous
 	// executor. Restoration persists it before closing the Operation.
 	InterruptedInput func(operation.Operation) (*inbox.Input, error)
@@ -64,6 +70,12 @@ type Dependencies struct {
 	// SetIdle publishes the decision loop's idle boundary to the Host. False
 	// on return means the Host has begun shutting down.
 	SetIdle func(bool) bool
+	// KeepAliveAfter and KeepAliveLatest place the parent's cache keep-alive
+	// clock after the last model call ends. Zero keeps the defaults.
+	KeepAliveAfter  time.Duration
+	KeepAliveLatest time.Duration
+	// Now supplies the wall clock for the keep-alive clock. Nil is time.Now.
+	Now func() time.Time
 	// RestoredStop is a persisted stop whose effect was not completed.
 	RestoredStop          *inbox.ControlMessage
 	ToolHeartbeatInterval time.Duration

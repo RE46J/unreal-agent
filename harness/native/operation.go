@@ -92,7 +92,7 @@ func (h *Handler) AddRemoteJobWithContext(parent context.Context, current operat
 		result := Result{Version: Version, Code: "canceled", Path: request.Path}
 		if current.Status != operation.StatusCanceling {
 			result = h.executor.Execute(ctx, h.namespace+"/"+string(current.ID), request)
-			if (request.Files != nil || request.ContextLines > 0) && result.Code != "canceled" {
+			if (request.Summary || request.Files != nil || request.ContextLines > 0) && result.Code != "canceled" {
 				result.Locator = record.Output(h.namespace, string(current.ID), record.State)
 			}
 		}

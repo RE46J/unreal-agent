@@ -5,6 +5,7 @@ package modelcatalog
 import (
 	"encoding/json/v2"
 	"errors"
+	"maps"
 	"os"
 	"slices"
 	"sort"
@@ -55,6 +56,9 @@ type Catalog struct {
 	Problem       string
 	ProblemCode   string `json:",omitzero"` // closed, nonsecret catalog failure reason
 	Authoritative bool   `json:",omitzero"`
+	// Superseded maps each older version's ID to the newest version in the
+	// same tier, as recorded by ApplyModelVersions.
+	Superseded map[string]string `json:",omitzero"`
 }
 
 // Provider namespaces catalogs: model aliases are not globally unique.
@@ -84,6 +88,26 @@ func (r AvailabilityReason) Hint() string { return r.ProviderHint("") }
 func (r AvailabilityReason) ProviderHint(id string) string {
 	if id == "openai" || id == "claude-api" {
 		return "選択した API キーの参照先と 0600 のファイル権限を確認してください（API は別課金）"
+	}
+	if id == "github-copilot" {
+		// The CLI is the login and the model list, so a missing or old CLI
+		// closes the route: installing and updating are the operator's fixes.
+		switch r {
+		case "":
+			return ""
+		case AuthRequired:
+			return "copilot を起動して /login でログインしてください"
+		case CLIMissing:
+			// A missing CLI and a CLI whose protocol Unreal does not speak
+			// share the closed reason; both fixes are named here.
+			return "GitHub Copilot CLI をインストールしてから copilot を起動して /login でログインしてください。インストール済みで protocol が合わないときは copilot update を実行してください"
+		case CatalogUnavailable:
+			return "GitHub Copilot CLI のモデル一覧を読み取れません。CLI の起動・ログイン状態を確認してください"
+		case ProviderDisabled:
+			return "この接続先は設定で無効になっています"
+		default:
+			return "GitHub Copilot CLI の起動・ログイン状態を確認してください"
+		}
 	}
 	if id == "opencode-go" {
 		switch r {
@@ -181,6 +205,7 @@ func (m Model) AllowsFast(provider string) bool {
 // Clone keeps UI-local appends/navigation from mutating the shared read cache.
 func (c Catalog) Clone() Catalog {
 	c.Models = append([]Model(nil), c.Models...)
+	c.Superseded = maps.Clone(c.Superseded)
 	for i := range c.Models {
 		c.Models[i].Efforts = append([]llm.ReasoningEffort(nil), c.Models[i].Efforts...)
 		for _, field := range []**bool{&c.Models[i].SupportsEffort, &c.Models[i].AdaptiveThinking, &c.Models[i].FastMode} {

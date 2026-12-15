@@ -94,7 +94,7 @@ func (s *Store) ReadAnalysis(ctx context.Context, id session.ID, c *AnalysisCurs
 		if err != nil {
 			return err
 		}
-		if c.log.matches(info) && info.Size() == c.log.offset {
+		if c.log.matches(info) && info.Size() == c.log.file.Size() {
 			return nil
 		}
 		cursor = appendCursor{}

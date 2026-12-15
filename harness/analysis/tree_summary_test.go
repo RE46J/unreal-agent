@@ -35,6 +35,8 @@ import (
 // the current row only when this test's fixture itself changed.
 var summaryVersions = map[int]struct{ types, summaries string }{
 	1: {"7e745d49a1b9ec914e50c0f9fa844be6802cd78a49be7b9f74b995d305ec2f76", "0e33fb630afe240af2227cd021a54f17f075ee36af267d1ba0b9df3db71b84da"},
+	2: {"bafd93d36c2131e11cab0e0d54489c9601f12d06bd6fd6ed6e738df8c7379055", "3126ce14176ede72415e3b0373d3fc25b6d207ed3bdd5003fb8e704ef330e1ad"},
+	3: {"005e859bfce784a46d3d370483f9eeff5d22089e50efcdd6b8b7c3a9da404660", "7057b314ae5f9f70ebba8bc765f05bac245fb2a3b3cef7211f1b0af7fcd76c72"},
 }
 
 // The parent status of each settled worker in the worker tier fixture.
@@ -261,6 +263,26 @@ func TestTreeReaderReportsArchivedChildrenFromSummaries(t *testing.T) {
 	checkSameTree(t, want, got)
 	if counts.RecordReads != 1 || counts.SummaryReads != 7 {
 		t.Fatalf("scrambled records: %+v", counts)
+	}
+}
+
+func TestTreeReaderGzipSummaries(t *testing.T) {
+	s := newSummaryTree(t)
+	s.addHistory(t, s.fixture.Workers["flash-first"])
+	s.archive(t, true)
+	want, _ := s.fresh(t)
+	for _, compress := range []bool{true, false} {
+		checkTreeReaderFixture(t, s.store.ConvertArchives(t.Context(), compress, 0, nil))
+		got, cold := s.fresh(t)
+		checkSameTree(t, want, got)
+		if cold.RecordReads != 8 || cold.SummaryWrites != 7 {
+			t.Fatal("stale summaries after conversion", cold)
+		}
+		got, warm := s.fresh(t)
+		checkSameTree(t, want, got)
+		if warm.RecordReads != 1 || warm.SummaryReads != 7 {
+			t.Fatal("summaries not reused", warm)
+		}
 	}
 }
 

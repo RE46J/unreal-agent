@@ -60,6 +60,8 @@ type VersionReader interface {
 
 // DecodeChild validates a supported canonical plan, never guesses from tool names.
 type Child struct {
+	handle    operation.ID
+	rework    uint64
 	ID        session.ID
 	Label     string
 	Selection *sessionstore.RuntimeSelection
@@ -152,6 +154,11 @@ type Row struct {
 	// OutputTPS is the latest measured speed, using provider or Host timing.
 	OutputTPS      float64 `json:",omitzero"`
 	OutputTPSKnown bool    `json:",omitzero"`
+	// OldModel is true when the parent Session's canonical history records
+	// that this child started on a superseded model version kept under the
+	// "all" setting (Job 4, section 5). It is derived only from those records,
+	// never from a catalog read at render time. The card shows " 旧" for it.
+	OldModel bool `json:",omitzero"`
 }
 type Detail struct {
 	Row         Row

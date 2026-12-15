@@ -126,6 +126,40 @@ func TestRowActivityModelSource(t *testing.T) {
 	check("", false)
 }
 
+func TestOldModelHandleMarksOnlyRecordedChild(t *testing.T) {
+	m := New(Options{DecodeChild: childDecoder})
+	oldRecord := host.HistoryItem{Sequence: 1, RecordedAt: epoch, Kind: sessionstore.ItemHostRecord, Data: sessionstore.HostRecord{Version: 1, Kind: sessionstore.HostActivity, Activity: &llm.ActivityRecord{Kind: llm.ActivityModelVersionOld, VersionOld: &llm.ModelVersionOld{Handle: "op-child", UsedModel: "gpt-6.2-astra", LatestModel: "gpt-6.3-astra"}}}}
+	v := parentView(operation.StatusAwaiting)
+	v.History.Items = []host.HistoryItem{oldRecord}
+	v.History.NextAfter = 1
+	must(t, m.Replace("parent", v))
+	if got := row(t, m, "child"); !got.OldModel {
+		t.Fatalf("recorded old child not marked: %+v", got)
+	}
+	if got := row(t, m, "parent"); got.OldModel {
+		t.Fatalf("parent marked old: %+v", got)
+	}
+	// A rewrite record (no old handle) and a different handle stay unmarked.
+	m2 := New(Options{DecodeChild: childDecoder})
+	v2 := parentView(operation.StatusAwaiting)
+	v2.History.Items = []host.HistoryItem{{Sequence: 1, RecordedAt: epoch, Kind: sessionstore.ItemHostRecord, Data: sessionstore.HostRecord{Version: 1, Kind: sessionstore.HostActivity, Activity: &llm.ActivityRecord{Kind: llm.ActivityModelVersionOld, VersionOld: &llm.ModelVersionOld{Handle: "other-op"}}}}}
+	v2.History.NextAfter = 1
+	must(t, m2.Replace("parent", v2))
+	if got := row(t, m2, "child"); got.OldModel {
+		t.Fatalf("different handle marked old: %+v", got)
+	}
+	// A note about a worker bound below a lead carries the lead's handle but
+	// does not mark the lead's own card.
+	m3 := New(Options{DecodeChild: childDecoder})
+	v3 := parentView(operation.StatusAwaiting)
+	v3.History.Items = []host.HistoryItem{{Sequence: 1, RecordedAt: epoch, Kind: sessionstore.ItemHostRecord, Data: sessionstore.HostRecord{Version: 1, Kind: sessionstore.HostActivity, Activity: &llm.ActivityRecord{Kind: llm.ActivityModelVersionOld, VersionOld: &llm.ModelVersionOld{Handle: "op-child", Source: "role worker (lead)", UsedModel: "gpt-6.2-astra", LatestModel: "gpt-6.3-astra"}}}}}
+	v3.History.NextAfter = 1
+	must(t, m3.Replace("parent", v3))
+	if got := row(t, m3, "child"); got.OldModel {
+		t.Fatalf("lead marked old for its worker's model: %+v", got)
+	}
+}
+
 func TestPagingLatestSnapshotAndUsageDedup(t *testing.T) {
 	m := New(Options{RecentLimit: 2})
 	first := view("one", "g", 9, response(1, "a", 100, 20))

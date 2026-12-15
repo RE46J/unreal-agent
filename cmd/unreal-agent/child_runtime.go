@@ -7,15 +7,18 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/unreallabsai/unreal-agent/cmd/internal/agentrunner"
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/opencodego"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
@@ -42,7 +45,7 @@ func builtinGPTTemplate(c agentrunner.RuntimeConfig, template subagent.Template,
 	model := identity.Provider.Model.ID
 	identity.Provider = backend.Provider
 	identity.Provider.Model.ID = model
-	identity.Claude = backend.Claude
+	identity.Claude, identity.Copilot = backend.Claude, backend.Copilot
 	registry, err := c.Providers.WithModel(identity.Provider)
 	if err != nil {
 		return template, err
@@ -92,11 +95,16 @@ func configureWorkerModels(c *agentrunner.RuntimeConfig, modelFile string, sourc
 		c.Health[claudeagent.ProviderID] = models.check
 		c.Catalogs[claudeagent.ProviderID] = func(ctx context.Context) (modelcatalog.Catalog, error) { return models.read(ctx, false) }
 	}
+	if backend, err := c.ProviderRuntime(copilotagent.ProviderID); err == nil && backend.Copilot != nil {
+		models := &copilotCatalog{binary: backend.Copilot.Binary}
+		c.Health[copilotagent.ProviderID] = models.check
+		c.Catalogs[copilotagent.ProviderID] = func(ctx context.Context) (modelcatalog.Catalog, error) { return models.read(ctx, false) }
+	}
 	backends := maps.Clone(c.Backends)
 	if backends == nil {
 		backends = map[string]agentrunner.ProviderRuntime{}
 	}
-	backends[c.Identity.Provider.Provider] = agentrunner.ProviderRuntime{Provider: c.Identity.Provider, ReasoningEffort: c.Identity.ReasoningEffort, Claude: c.Identity.Claude}
+	backends[c.Identity.Provider.Provider] = agentrunner.ProviderRuntime{Provider: c.Identity.Provider, ReasoningEffort: c.Identity.ReasoningEffort, Claude: c.Identity.Claude, Copilot: c.Identity.Copilot}
 	for id, p := range backends {
 		if b := apiBackend(p, sources[id]); b.Catalog != nil {
 			c.Health[id] = b.Check
@@ -108,7 +116,7 @@ func configureWorkerModels(c *agentrunner.RuntimeConfig, modelFile string, sourc
 		parentLayer = subagent.RoleGroup(parent.Template)
 	}
 	models := subagentModelScope{defaultFile: modelFile, sessionDirectory: c.SessionDirectory, parent: parent.ParentID}
-	resolve := childRuntimeResolverForLayer(*c, models, parentLayer, nil)
+	resolve := childRuntimeResolverForLayer(*c, models, parentLayer)
 	c.ResolveChildRuntime = func(ctx context.Context, owner *host.Session, name string, template subagent.Template, requested *subagent.RuntimeRequest) (subagent.Template, error) {
 		// Older leads recorded already bound templates with no Default. Supply
 		// the built-in role default only while resolving, preserving their shape
@@ -131,25 +139,18 @@ func configureWorkerModels(c *agentrunner.RuntimeConfig, modelFile string, sourc
 // the top-level Session that owns the start.
 func childRuntimeResolver(c agentrunner.RuntimeConfig, modelFile string) subagent.RuntimeResolver {
 	models := subagentModelScope{defaultFile: modelFile, sessionDirectory: c.SessionDirectory}
-	return childRuntimeResolverForLayer(c, models, "main", nil)
+	return childRuntimeResolverForLayer(c, models, "main")
 }
 
-func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentModelScope, parentLayer string, leadDefault *subagent.RuntimeRequest) subagent.RuntimeResolver {
+// childRuntimeResolverForLayer resolves a start's role from its own template
+// and the parent's layer. A worker or collector the main Session starts keeps
+// its own role's settings and the template's default model and effort; the
+// resolved layer only records the ancestry and keeps deeper selections below
+// a lead.
+func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentModelScope, parentLayer string) subagent.RuntimeResolver {
 	return func(ctx context.Context, owner *host.Session, name string, template subagent.Template, requested *subagent.RuntimeRequest) (subagent.Template, error) {
 		template.Layer = subagent.ResolveLayer(name, parentLayer)
-		roleName := name
 		roleDefault := template.Default
-		if parentLayer == "main" && template.Layer == "lead" && subagent.RoleGroup(name) != "lead" && (c.BuiltinSubagents || models.defaultFile != "") {
-			roleName = "lead"
-			if roleDefault != nil {
-				choice := *roleDefault
-				choice.Model, choice.Effort = leadModel, leadEffort
-				if leadDefault != nil {
-					choice = *leadDefault
-				}
-				roleDefault = &choice
-			}
-		}
 		// The child follows the Session's mode; only its maximum bounds the start.
 		ctx = owner.WithCapabilityPolicy(ctx)
 		fail := func(code string) (subagent.Template, error) { return template, &subagent.RuntimeError{Code: code} }
@@ -171,7 +172,7 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 			if e != nil {
 				return fail("subagent_model_unreadable")
 			}
-			saved, roleChoice = m, m.choice(roleName)
+			saved, roleChoice = m, m.choice(name)
 			if roleChoice.Provider != "" {
 				choice.Provider = roleChoice.Provider
 			}
@@ -180,6 +181,14 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 			}
 		}
 		choice.Fast = roleChoice.Fast
+		// Which setting supplied this start's model (DESIGN 4-a): a role
+		// setting beats the template default, which beats the inherited
+		// parent selection. A worker bound below a lead carries its role
+		// setting through the lead's saved roles.
+		source := modelVersionSource(name, roleDefault, roleChoice, active != nil)
+		if requested != nil && requested.Model != "" {
+			source = "--model"
+		}
 		chosen := roleChoice.Model != "" || roleChoice.Effort != "" || roleChoice.Fast
 		id := choice.Provider
 		if requested != nil && (requested.Provider != "" || requested.Model != "") {
@@ -187,6 +196,19 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 		}
 		if buildfeatures.Disabled(id) {
 			return template, disabledChildError()
+		}
+		// A route the Host is still looking for becomes usable when that search
+		// ends: a child start naming it waits for that end instead of failing on
+		// a route that is about to be registered (U21). A model named alone is
+		// answered from every connection, so it waits for every running search.
+		var waitErr error
+		if id == "" {
+			waitErr = c.AwaitDiscoveries(ctx)
+		} else {
+			waitErr = c.AwaitDiscovery(ctx, id)
+		}
+		if waitErr != nil {
+			return fail("provider_unavailable")
 		}
 		policy := permission.FromContext(ctx)
 		if policy.CheckTool("SubagentStart") != nil || policy.CheckProcess() != nil {
@@ -197,13 +219,19 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 				return fail("permission_denied")
 			}
 		}
-		backend, model, e := selectChildModel(ctx, c, &choice, requested, active)
+		backend, model, versionOut, e := selectChildModelOutcome(ctx, c, &choice, requested, active)
 		if e != nil {
 			return template, e
 		}
 		if chosen && choice.Provider == roleChoice.Provider {
+			// The saved role effort is what a rewrite carries over (and what
+			// the record reports as "from"); record it before the newest
+			// model re-checks it below.
+			if versionOut.Rewritten && roleChoice.Effort != "" {
+				versionOut.FromEffort = roleChoice.Effort
+			}
 			if choice.Provider == opencodego.ProviderID {
-				choice.Effort = subagentEffort(roleName, model)
+				choice.Effort = subagentEffort(name, model)
 			} else if roleChoice.Effort == "" && !model.AllowsEffort(choice.Effort) {
 				choice.Effort = model.DefaultEffort
 			}
@@ -223,7 +251,46 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 			return fail("invalid_selection")
 		}
 		if !model.AllowsEffort(choice.Effort) {
-			return fail("unsupported_effort")
+			// A rewritten start falls back to the newest model's default
+			// effort instead of refusing (DESIGN 4-a); every other start
+			// keeps refusing unsupported_effort.
+			if versionOut.Rewritten {
+				choice.Effort = model.DefaultEffort
+				versionOut.RewrittenEffort = choice.Effort
+			} else {
+				return fail("unsupported_effort")
+			}
+		}
+		if versionOut.Rewritten && !model.AllowsFast(choice.Provider) {
+			choice.Fast = false
+			versionOut.RewrittenFast = false
+		}
+		// Record the rewrite / kept-old-version on the parent Session. The
+		// note also travels in the start Plan (sink) for the CLI output. A
+		// record failure refuses the start: silently losing the notice would
+		// misreport which model ran.
+		if versionOut.Rewritten {
+			note := subagent.ModelVersionNote{
+				Kind: llm.ActivityModelVersionRewrite, Source: source, Provider: versionOut.Provider,
+				FromModel: versionOut.FromModel, ToModel: versionOut.ToModel,
+				FromEffort: string(versionOut.FromEffort), ToEffort: string(choice.Effort),
+				FromFast: boolPtr(versionOut.FromFast), ToFast: boolPtr(choice.Fast),
+				Template: name, Text: modelVersionRewriteLine(source, versionOut.Provider, versionOut.FromModel, versionOut.ToModel),
+			}
+			if rc, ok := subagent.ResolverContextFrom(ctx); ok {
+				note.Handle = string(rc.Handle)
+			}
+			recordModelVersionNote(ctx, owner, note)
+		} else if versionOut.AllOld {
+			note := subagent.ModelVersionNote{
+				Kind: llm.ActivityModelVersionOld, Source: source, Provider: versionOut.Provider,
+				UsedID: versionOut.FromModel, LatestModel: versionOut.ToModel,
+				Template: name, Text: modelVersionOldLine(source, versionOut.Provider, versionOut.FromModel, versionOut.ToModel),
+			}
+			if rc, ok := subagent.ResolverContextFrom(ctx); ok {
+				note.Handle = string(rc.Handle)
+			}
+			recordModelVersionNote(ctx, owner, note)
 		}
 		if c.BuiltinSubagents {
 			template, e = builtinGPTTemplate(c, template, choice.Provider)
@@ -262,12 +329,39 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 				if workerChoice.Model != "" {
 					workerModel = workerChoice.Model
 				}
+				// The role effort (when the role sets one) is the setting a
+				// rewrite carries over and reports as "from", so apply it
+				// before the catalog checks below.
+				if workerChoice.Effort != "" {
+					workerEffort = workerChoice.Effort
+				}
 				if id == opencodego.ProviderID || workerChoice.Model != "" || workerChoice.Effort != "" || workerChoice.Fast {
 					catalog, err := c.Catalog(ctx, id)
 					if err != nil || !catalog.Available {
 						continue
 					}
 					m, err := catalog.FindSelection(workerModel)
+					workerRewritten := false
+					var workerFromModel, workerToModel string
+					workerFromEffort, workerFromFast := workerEffort, workerChoice.Fast
+					if err != nil {
+						// A superseded worker model rewrites to the newest
+						// version instead of failing the lead start
+						// (DESIGN 4-a). The settings file is not rewritten.
+						if target, ok := supersededTarget(catalog, workerModel); ok {
+							if nm, nerr := catalog.FindSelection(target); nerr == nil {
+								workerFromModel, workerToModel = workerModel, target
+								workerModel, m, err = target, nm, nil
+								workerRewritten = true
+								if !m.AllowsEffort(workerEffort) {
+									workerEffort = m.DefaultEffort
+								}
+								if !m.AllowsFast(id) {
+									workerChoice.Fast = false
+								}
+							}
+						}
+					}
 					if err != nil {
 						return fail("invalid_model")
 					}
@@ -279,8 +373,44 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 					if workerChoice.Effort != "" {
 						workerEffort = workerChoice.Effort
 					}
+					workerOld := false
+					var workerLatest string
+					if !workerRewritten {
+						if target, ok := supersededTarget(catalog, workerModel); ok {
+							workerOld, workerLatest = true, target
+						}
+					}
 					if !m.AllowsEffort(workerEffort) {
-						return fail("unsupported_effort")
+						if workerRewritten {
+							workerEffort = m.DefaultEffort
+						} else {
+							return fail("unsupported_effort")
+						}
+					}
+					if workerRewritten {
+						wsource := "role " + subagent.RoleGroup(worker) + " (lead)"
+						note := subagent.ModelVersionNote{
+							Kind: llm.ActivityModelVersionRewrite, Source: wsource, Provider: id,
+							FromModel: workerFromModel, ToModel: workerToModel,
+							FromEffort: string(workerFromEffort), ToEffort: string(workerEffort),
+							FromFast: boolPtr(workerFromFast), ToFast: boolPtr(workerChoice.Fast),
+							Template: name, Text: modelVersionRewriteLine(wsource, id, workerFromModel, workerToModel),
+						}
+						if rc, ok := subagent.ResolverContextFrom(ctx); ok {
+							note.Handle = string(rc.Handle)
+						}
+						recordModelVersionNote(ctx, owner, note)
+					} else if workerOld {
+						wsource := "role " + subagent.RoleGroup(worker) + " (lead)"
+						note := subagent.ModelVersionNote{
+							Kind: llm.ActivityModelVersionOld, Source: wsource, Provider: id,
+							UsedID: workerModel, LatestModel: workerLatest,
+							Template: name, Text: modelVersionOldLine(wsource, id, workerModel, workerLatest),
+						}
+						if rc, ok := subagent.ResolverContextFrom(ctx); ok {
+							note.Handle = string(rc.Handle)
+						}
+						recordModelVersionNote(ctx, owner, note)
 					}
 				}
 				choice := sessionstore.RuntimeSelection{Model: workerModel, Effort: workerEffort, Fast: workerChoice.Fast}
@@ -305,9 +435,122 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 	}
 }
 
+// --- Job 4, DESIGN sections 4-a/5: model-version rewrite at child start ---
+
+// modelVersionSource names which setting supplied the model a child start
+// resolves (DESIGN 4-a): a role setting ("role worker"), a template default
+// ("template worker-high"), or the parent's inherited selection
+// ("inherited"). A worker bound below a lead is "role worker (lead)".
+func modelVersionSource(name string, roleDefault *subagent.RuntimeRequest, roleChoice subagentModelChoice, hasActive bool) string {
+	if roleChoice.Model != "" {
+		if roleDefault != nil {
+			return "role " + subagent.RoleGroup(name)
+		}
+		return "role " + subagent.RoleGroup(name) + " (lead)"
+	}
+	if roleDefault != nil {
+		return "template " + name
+	}
+	_ = hasActive
+	return "inherited"
+}
+
+// supersededTarget reports the newest model ID a superseded model rewrites
+// to in catalog, and whether id (or a model whose ResolvedModel/alias matches
+// id) is superseded. Matching follows FindSelection: ID first, then a model
+// whose ResolvedModel equals id. When no entry matches, ok is false.
+func supersededTarget(catalog modelcatalog.Catalog, id string) (target string, ok bool) {
+	if !catalog.Available || len(catalog.Superseded) == 0 || id == "" {
+		return "", false
+	}
+	if t, hit := catalog.Superseded[id]; hit {
+		return t, true
+	}
+	// ResolvedModel match: the saved ID is an alias's resolved wire ID, or a
+	// catalog row matches it. Find the row by FindSelection semantics.
+	for _, m := range catalog.Models {
+		if m.ResolvedModel != "" && m.ResolvedModel == id {
+			if t, hit := catalog.Superseded[m.ID]; hit {
+				return t, true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
+// supersededHintText is the invalid_model hint for an explicit --model that
+// names a superseded version (DESIGN 4-a): the newest ID and how to keep the
+// older version.
+func supersededHintText(model, newest string) string {
+	return fmt.Sprintf("model %q は古い版です。最新の版は %s です。古い版を使う場合は /model versions all にしてください", model, newest)
+}
+
+// modelVersionRewriteLine renders the one-line notice for a rewrite.
+func modelVersionRewriteLine(source, provider, from, to string) string {
+	if provider != "" {
+		return fmt.Sprintf("モデルの版を読み替えました: %s の %s/%s → %s", source, provider, from, to)
+	}
+	return fmt.Sprintf("モデルの版を読み替えました: %s の %s → %s", source, from, to)
+}
+
+// modelVersionOldLine renders the one-line notice for a kept old version.
+func modelVersionOldLine(source, provider, used, latest string) string {
+	if provider != "" {
+		return fmt.Sprintf("古い版のモデルを使います: %s の %s/%s（最新は %s）", source, provider, used, latest)
+	}
+	return fmt.Sprintf("古い版のモデルを使います: %s の %s（最新は %s）", source, used, latest)
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// recordModelVersionNote writes one note to the parent Session and to the
+// start's sink. The sink copy travels in the canonical start Plan (so the
+// CLI start output shows the same line); the Session record is what the TUI
+// conversation and the work-card mark read. A record failure is logged and
+// the start goes on: the start output still carries the line.
+func recordModelVersionNote(ctx context.Context, owner *host.Session, note subagent.ModelVersionNote) {
+	if rc, ok := subagent.ResolverContextFrom(ctx); ok && note.Handle == "" {
+		note.Handle = string(rc.Handle)
+	}
+	if sink, ok := subagent.VersionNotesFromContext(ctx); ok {
+		sink.Add(note)
+	}
+	if owner == nil {
+		return
+	}
+	var rec llm.ActivityRecord
+	if note.Kind == llm.ActivityModelVersionOld {
+		rec = note.VersionOldRecord()
+	} else {
+		rec = note.VersionRewriteRecord()
+	}
+	rec.StartedAt = time.Now().UTC()
+	if err := owner.RecordActivity(ctx, rec); err != nil {
+		slog.Warn("model version note not recorded", "kind", note.Kind, "source", note.Source, "error", err)
+	}
+}
+
+// modelVersionOutcome is what selectChildModel found about the resolved
+// model version (Job 4, DESIGN 4-a/5). The resolver turns a rewrite into a
+// record, and an old version kept under "all" into a record plus the card
+// mark; an explicit --model naming a superseded version never reaches here
+// (it is refused with a hint in selectChildModel / childProviderForModel).
+type modelVersionOutcome struct {
+	Rewritten       bool   // the saved model was superseded and rewritten (latest mode)
+	FromModel       string // original saved ID (also the used ID in all mode)
+	ToModel         string // newest ID (rewrite target, or latest in all mode)
+	Provider        string
+	AllOld          bool // superseded model kept because the setting is "all"
+	FromEffort      llm.ReasoningEffort
+	FromFast        bool
+	RewrittenEffort llm.ReasoningEffort // effort after the rewrite adjustment
+	RewrittenFast   bool
+}
+
 // selectChildModel resolves only a model-only request across connections.
 // An explicit or saved provider is checked directly.
-func selectChildModel(ctx context.Context, c agentrunner.RuntimeConfig, choice *sessionstore.RuntimeSelection, requested *subagent.RuntimeRequest, active *sessionstore.RuntimeSelection) (agentrunner.ProviderRuntime, modelcatalog.Model, error) {
+func selectChildModelOutcome(ctx context.Context, c agentrunner.RuntimeConfig, choice *sessionstore.RuntimeSelection, requested *subagent.RuntimeRequest, active *sessionstore.RuntimeSelection) (agentrunner.ProviderRuntime, modelcatalog.Model, modelVersionOutcome, error) {
 	originalProvider := choice.Provider
 	if requested != nil {
 		if requested.Provider != "" {
@@ -318,42 +561,109 @@ func selectChildModel(ctx context.Context, c agentrunner.RuntimeConfig, choice *
 			if requested.Provider == "" {
 				id, model, err := childProviderForModel(ctx, c, choice.Model)
 				if err != nil {
-					return agentrunner.ProviderRuntime{}, model, err
+					return agentrunner.ProviderRuntime{}, model, modelVersionOutcome{}, err
 				}
 				backend, err := c.ProviderRuntime(id)
 				if err != nil {
-					return backend, model, err
+					return backend, model, modelVersionOutcome{}, err
 				}
 				if id != originalProvider {
 					if backend.Provider.Auth.Method == credential.APIKey && id != opencodego.ProviderID {
-						return backend, model, &subagent.RuntimeError{Code: "provider_required", Hint: fmt.Sprintf("select the API connection with --provider %s (SubagentStart provider)", id)}
+						return backend, model, modelVersionOutcome{}, &subagent.RuntimeError{Code: "provider_required", Hint: fmt.Sprintf("select the API connection with --provider %s (SubagentStart provider)", id)}
 					}
 					choice.Provider, choice.Effort, choice.Fast = id, model.DefaultEffort, false
 				}
-				return backend, model, nil
+				// Under "all" a model-only request may name a superseded
+				// version; childProviderForModel just read that route's
+				// catalog, so the held copy says whether it is old (DESIGN
+				// section 5). Under latest it would not have been found.
+				out := modelVersionOutcome{}
+				if held, ok := c.LastCatalog(id); ok {
+					if target, old := supersededTarget(held, model.ID); old {
+						out = modelVersionOutcome{AllOld: true, FromModel: model.ID, ToModel: target, Provider: id}
+					}
+				}
+				return backend, model, out, nil
 			}
 		}
 	}
 	backend, catalog, err := childProviderCatalog(ctx, c, choice.Provider)
 	if err != nil {
-		return backend, modelcatalog.Model{}, err
+		return backend, modelcatalog.Model{}, modelVersionOutcome{}, err
 	}
 	if requested != nil && choice.Provider != originalProvider && requested.Model == "" {
 		choice.Model = backend.Provider.Model.ID
 	}
-	model, err := catalog.FindSelection(choice.Model)
-	if err != nil && (requested == nil || requested.Model == "") && !catalog.Authoritative &&
-		choice.Provider == active.Provider && choice.Model == active.Model && choice.Effort == active.Effort {
-		model.ID, model.Name, model.Efforts = active.Model, active.Name, []llm.ReasoningEffort{active.Effort}
-		err = nil
+	explicitModel := requested != nil && requested.Model != ""
+	savedModel := choice.Model
+	savedEffort, savedFast := choice.Effort, choice.Fast
+	model, ferr := catalog.FindSelection(choice.Model)
+	if ferr != nil && !explicitModel {
+		// The saved model is not in the (filtered) catalog. In latest mode it
+		// may be a superseded version: rewrite it to the newest ID instead of
+		// refusing (DESIGN 4-a). In all mode the catalog still lists it, so it
+		// is found above and never reaches here.
+		if target, ok := supersededTarget(catalog, choice.Model); ok {
+			if nm, nerr := catalog.FindSelection(target); nerr == nil {
+				choice.Model = target
+				model = nm
+				ferr = nil
+				out := modelVersionOutcome{Rewritten: true, FromModel: savedModel, ToModel: target, Provider: choice.Provider, FromEffort: savedEffort, FromFast: savedFast}
+				if !model.AllowsEffort(choice.Effort) {
+					choice.Effort = model.DefaultEffort
+				}
+				if !model.AllowsFast(choice.Provider) {
+					choice.Fast = false
+				}
+				out.RewrittenEffort, out.RewrittenFast = choice.Effort, choice.Fast
+				if choice.Provider != originalProvider {
+					choice.Effort, choice.Fast = model.DefaultEffort, false
+				}
+				return backend, model, out, nil
+			}
+		}
 	}
-	if err != nil {
-		return backend, model, &subagent.RuntimeError{Code: "invalid_model", Hint: fmt.Sprintf("model %q is not in %s's catalog", choice.Model, choice.Provider)}
+	if ferr != nil && (requested == nil || requested.Model == "") && !catalog.Authoritative &&
+		choice.Provider == active.Provider && choice.Model == active.Model && choice.Effort == active.Effort {
+		// The parent's active-model escape hatch. It must not let a
+		// superseded version through in latest mode (DESIGN 4-a): when the
+		// catalog is available and names a replacement, the rewrite above
+		// already handled it; here the catalog is non-authoritative or has
+		// no replacement, so the escape hatch keeps its old meaning.
+		if _, superseded := supersededTarget(catalog, choice.Model); !superseded {
+			model.ID, model.Name, model.Efforts = active.Model, active.Name, []llm.ReasoningEffort{active.Effort}
+			ferr = nil
+		}
+	}
+	if ferr != nil {
+		// An explicit --model naming a superseded version is refused without
+		// rewriting, with a hint naming the newest ID (DESIGN 4-a).
+		if explicitModel {
+			if target, ok := supersededTarget(catalog, choice.Model); ok {
+				return backend, model, modelVersionOutcome{}, &subagent.RuntimeError{Code: "invalid_model", Hint: supersededHintText(choice.Model, target)}
+			}
+		}
+		return backend, model, modelVersionOutcome{}, &subagent.RuntimeError{Code: "invalid_model", Hint: fmt.Sprintf("model %q is not in %s's catalog", choice.Model, choice.Provider)}
 	}
 	if choice.Provider != originalProvider {
 		choice.Effort, choice.Fast = model.DefaultEffort, false
 	}
-	return backend, model, nil
+	// Found in the catalog. Under "all" a superseded model stays listed and
+	// is used as written; report it so the resolver can record the old mark
+	// (DESIGN section 5). Under latest it cannot be listed, so this is inert.
+	out := modelVersionOutcome{FromModel: savedModel, Provider: choice.Provider, FromEffort: savedEffort, FromFast: savedFast}
+	if target, ok := supersededTarget(catalog, choice.Model); ok {
+		out.AllOld = true
+		out.ToModel = target
+	}
+	return backend, model, out, nil
+}
+
+// selectChildModel keeps the original signature for callers that do not need
+// the version outcome.
+func selectChildModel(ctx context.Context, c agentrunner.RuntimeConfig, choice *sessionstore.RuntimeSelection, requested *subagent.RuntimeRequest, active *sessionstore.RuntimeSelection) (agentrunner.ProviderRuntime, modelcatalog.Model, error) {
+	backend, model, _, err := selectChildModelOutcome(ctx, c, choice, requested, active)
+	return backend, model, err
 }
 
 func childProviderCatalog(ctx context.Context, c agentrunner.RuntimeConfig, id string) (agentrunner.ProviderRuntime, modelcatalog.Catalog, error) {
@@ -377,6 +687,7 @@ func childProviderForModel(ctx context.Context, c agentrunner.RuntimeConfig, id 
 	slices.Sort(ids)
 	var matches []string
 	var model modelcatalog.Model
+	var supersededTargetID string
 	for _, providerID := range slices.Compact(ids) {
 		if providerID == loginProvider {
 			continue
@@ -385,6 +696,11 @@ func childProviderForModel(ctx context.Context, c agentrunner.RuntimeConfig, id 
 		if err != nil {
 			continue
 		}
+		if supersededTargetID == "" {
+			if target, ok := supersededTarget(catalog, id); ok {
+				supersededTargetID = target
+			}
+		}
 		if found, err := catalog.FindSelection(id); err == nil {
 			matches = append(matches, providerID)
 			model = found
@@ -392,6 +708,11 @@ func childProviderForModel(ctx context.Context, c agentrunner.RuntimeConfig, id 
 	}
 	switch len(matches) {
 	case 0:
+		// A superseded version named alone (no --provider) refuses with the
+		// same newest-ID hint as the explicit-provider form (DESIGN 4-a).
+		if supersededTargetID != "" {
+			return "", model, &subagent.RuntimeError{Code: "invalid_model", Hint: supersededHintText(id, supersededTargetID)}
+		}
 		return "", model, &subagent.RuntimeError{Code: "invalid_model", Hint: fmt.Sprintf("model %q is not in any available provider catalog", id)}
 	case 1:
 		return matches[0], model, nil
@@ -415,7 +736,7 @@ func boundChildRuntime(c agentrunner.RuntimeConfig, runtime jsontext.Value, back
 	identity.Provider.Model.ID = choice.Model
 	identity.ReasoningEffort = choice.Effort
 	identity.Fast = choice.Fast
-	identity.Claude = backend.Claude
+	identity.Claude, identity.Copilot = backend.Claude, backend.Copilot
 	if chosen {
 		identity.SystemPrompt = subagentPromptFor(identity.SystemPrompt, backend.Provider.Provider, choice.Model, collector)
 	}
@@ -522,7 +843,7 @@ func validChildRuntime(c agentrunner.RuntimeConfig, base, recorded jsontext.Valu
 		return mismatch
 	}
 	a.Provider = registered
-	a.Claude = backend.Claude
+	a.Claude, a.Copilot = backend.Claude, backend.Copilot
 	a.ReasoningEffort = b.ReasoningEffort
 	a.Fast = b.Fast
 	want := recorded.Clone()

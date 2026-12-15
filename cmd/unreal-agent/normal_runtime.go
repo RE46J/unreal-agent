@@ -18,6 +18,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/credential"
 	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/openaicodex"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/opencodego"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
@@ -174,7 +175,7 @@ func registerNormalProviders(ctx context.Context, config serveConfiguration, cod
 	// Fixed traversal only controls registration order, never initial selection.
 	// Claude is the Claude Code route (U21); the older claude-code route is
 	// no longer discovered.
-	for _, id := range []string{"openai-codex", claudeagent.ProviderID, opencodego.ProviderID} {
+	for _, id := range []string{"openai-codex", claudeagent.ProviderID, opencodego.ProviderID, copilotagent.ProviderID} {
 		if buildfeatures.Disabled(id) {
 			continue
 		}
@@ -204,6 +205,14 @@ func registerNormalProviders(ctx context.Context, config serveConfiguration, cod
 			} else {
 				p, err = discoverCodexSource(ctx, codexFile, getenv, config.Launcher != nil && config.Launcher.CodexDockerSandboxOAuth)
 			}
+		} else if id == copilotagent.ProviderID {
+			// Starting never runs the Copilot CLI: its login and model list
+			// are read beside the serving Host (discoverCopilotInBackground)
+			// or when the user asks for it with /model refresh
+			// (normalRediscovery). As before, the route adds no status row,
+			// so the other routes' status shapes stay as they were, and a
+			// recorded route keeps the row it already gets (U15, U21, U32).
+			continue
 		} else {
 			p, err = discoverClaudeAgent(ctx, config, getenv)
 		}
@@ -260,7 +269,9 @@ func bootstrapRuntime(ctx context.Context, o launchOptions, choose initialProvid
 	}
 	ids := make([]string, 0, len(config.Providers))
 	for id, p := range config.Providers {
-		if p.Provider.Auth.Method != credential.APIKey {
+		// The Copilot CLI route is used only when the user chooses it: it
+		// never becomes the initial provider of a Session (U2, U8).
+		if p.Provider.Auth.Method != credential.APIKey && id != copilotagent.ProviderID {
 			ids = append(ids, id)
 		}
 	}
@@ -290,6 +301,8 @@ func bootstrapRuntime(ctx context.Context, o launchOptions, choose initialProvid
 		var catalog modelcatalog.Catalog
 		if id == claudeagent.ProviderID {
 			catalog, _, err = claudeagent.Discover(ctx, p.Claude.Binary, nil)
+		} else if id == copilotagent.ProviderID {
+			catalog, _, err = copilotagent.Discover(ctx, p.Copilot.Binary, nil)
 		} else if id == "openai" || id == claudeagent.APIProviderID {
 			catalog, err = apiBackend(p, config.apiKeySources()[id]).Catalog(ctx, false)
 		} else if id == "openai-codex" {
@@ -308,7 +321,7 @@ func bootstrapRuntime(ctx context.Context, o launchOptions, choose initialProvid
 	if err != nil {
 		return config, err
 	}
-	config.Runtime = agentrunner.RuntimeIdentity{Version: 1, Provider: p.Provider, Profile: profile.Default(), Workspace: workspace, SystemPrompt: "Help with this workspace. Use observed evidence, respect the configured permissions, and report uncertainty explicitly.", ReasoningEffort: p.ReasoningEffort, Claude: p.Claude}
+	config.Runtime = agentrunner.RuntimeIdentity{Version: 1, Provider: p.Provider, Profile: profile.Default(), Workspace: workspace, SystemPrompt: "Help with this workspace. Use observed evidence, respect the configured permissions, and report uncertainty explicitly.", ReasoningEffort: p.ReasoningEffort, Claude: p.Claude, Copilot: p.Copilot}
 	delete(config.Providers, id)
 	// The conservative normal profile permits only native workspace inspection.
 	// No shell sandbox is supplied by the existing permission engine.
@@ -406,6 +419,29 @@ func normalRediscovery(config serveConfiguration, codexFile string, keyStore fun
 		if err != nil {
 			return err
 		}
+		// The user asked for this refresh, so waiting for the Copilot CLI is
+		// fine here (starting never waits for it). A recorded route keeps its
+		// own registration and is not looked for again. The search is marked
+		// while it runs, so a child start or a selection arriving meanwhile
+		// waits for its end, and a failed search leaves its reason for /model.
+		var searched func()
+		if !copilotRecorded(config) {
+			searched = live.BeginSearch(copilotagent.ProviderID)
+			defer func() {
+				if searched != nil {
+					searched()
+				}
+			}()
+			runtime, e := discoverCopilotAgent(ctx, config, getenv)
+			if e == nil {
+				fresh.Providers[copilotagent.ProviderID] = runtime
+			} else {
+				if ctx.Err() == nil {
+					live.Fail(copilotagent.ProviderID, providerFailureReason(e, false))
+				}
+				fresh.providerDiagnostics = append(fresh.providerDiagnostics, copilotagent.ProviderID+": "+gateway.SafeReason(e.Error()))
+			}
+		}
 		if diagnostics != nil {
 			for _, diagnostic := range fresh.providerDiagnostics {
 				fmt.Fprintln(diagnostics, diagnostic)
@@ -414,7 +450,7 @@ func normalRediscovery(config serveConfiguration, codexFile string, keyStore fun
 		for id, runtime := range fresh.Providers {
 			// Refresh health/catalogs without changing a recorded binding.
 			if id == config.Runtime.Provider.Provider {
-				runtime = agentrunner.ProviderRuntime{Provider: config.Runtime.Provider, ReasoningEffort: config.Runtime.ReasoningEffort, Claude: config.Runtime.Claude}
+				runtime = agentrunner.ProviderRuntime{Provider: config.Runtime.Provider, ReasoningEffort: config.Runtime.ReasoningEffort, Claude: config.Runtime.Claude, Copilot: config.Runtime.Copilot}
 			} else if configured, ok := config.Providers[id]; ok {
 				runtime = configured
 			} else if registered, ok := live.Lookup(id); ok {
@@ -423,6 +459,9 @@ func normalRediscovery(config serveConfiguration, codexFile string, keyStore fun
 			b := apiBackend(runtime, config.apiKeySources()[id])
 			if id == claudeagent.ProviderID {
 				catalog := &claudeCatalog{binary: runtime.Claude.Binary}
+				b.Catalog, b.Check = catalog.read, catalog.check
+			} else if id == copilotagent.ProviderID {
+				catalog := &copilotCatalog{binary: runtime.Copilot.Binary}
 				b.Catalog, b.Check = catalog.read, catalog.check
 			} else if id == "openai-codex" {
 				path, err := externalCodexAuthFile(codexFile, getenv)

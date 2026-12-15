@@ -25,7 +25,7 @@ func withViewer(config gateway.Config, directory string) gateway.Config {
 	config.Extension = handler
 	return config
 }
-func attachViewer(ctx context.Context, client *gateway.Client, id session.ID) error {
+func attachViewer(ctx context.Context, client *gateway.Client, id session.ID, displayFile string) error {
 	release, err := client.ObserveSession(ctx, id)
 	if err == nil {
 		defer release()
@@ -40,7 +40,7 @@ func attachViewer(ctx context.Context, client *gateway.Client, id session.ID) er
 	initial := tui.ViewMode(remote.SavedView(readCtx))
 	cancelRead()
 	return tui.Terminal(ctx, tui.Config{Client: client, ID: id, Viewer: panel.Snapshot, Command: childStartCommand(client, id, panel.Command), Updates: panel.Updates(),
-		InitialView: initial, AnalysisRead: remoteAnalysisScreen(remote), AnalysisExportRead: remoteAnalysisExport(remote), AnalysisUsage: remote.AnalysisUsage, Spend: remote.Spend,
+		InitialView: initial, DisplayFile: displayFile, AnalysisRead: remoteAnalysisScreen(remote), AnalysisExportRead: remoteAnalysisExport(remote), AnalysisUsage: remote.AnalysisUsage, Spend: remote.Spend,
 		ViewerMemorySnapshot: panel.MemorySnapshot,
 		RegisterMemorySnapshot: func(collect func() tui.MemorySnapshot) {
 			if collect == nil {
@@ -94,6 +94,10 @@ func attachViewer(ctx context.Context, client *gateway.Client, id session.ID) er
 				return modelcatalog.Catalog{Problem: "catalog unavailable"}, err
 			}
 			return *out.Catalog, err
+		},
+		ModelVersions: func(ctx context.Context, want string) (string, string, string, error) {
+			out, err := modelExchange(ctx, client.Extension, modelRequest{Action: "model.versions", ID: id, ModelVersions: want})
+			return out.ModelVersions, out.ModelVersionsPath, out.ModelVersionsProblem, err
 		},
 		SelectModel: func(ctx context.Context, generation string, expected uint64, choice sessionstore.RuntimeSelection) error {
 			_, err := modelExchange(ctx, client.Extension, modelRequest{Action: "model.select", ID: id, Generation: generation, Expected: expected, Selection: choice})

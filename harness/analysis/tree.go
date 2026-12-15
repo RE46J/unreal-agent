@@ -28,6 +28,7 @@ type SessionMetric struct {
 	Requests                                []RequestMetric
 	Review                                  string
 	RejectionEvents                         int
+	Continuations                           int    `json:",omitzero"`
 	Redelegated                             bool   // derived from a later start with the same parent/title
 	Task                                    string // derived opaque task identity; never exports instructions
 	title                                   string
@@ -48,6 +49,7 @@ type LayerModel struct {
 type Rework struct {
 	Normal, Reviewed, Accepted, Rejected, Unreviewed int
 	Reworked, Redelegated, RejectionEvents           int
+	Continuations                                    int `json:",omitzero"`
 	Failed, Canceled, UnknownEnd                     int
 	// Both denominators are Reviewed: normally ended workers with an explicit
 	// assessment. ReworkRate also includes the separately labelled inference.
@@ -222,7 +224,8 @@ func (n *TreeNode) sessionMetric(m, parent *sessionMetrics) SessionMetric {
 	s.StartedAt = m.created
 	source := "derived"
 	if parent != nil {
-		s.Review, s.RejectionEvents = parent.reviews[string(n.handle)].decision, parent.reviews[string(n.handle)].rejections
+		review := parent.reviews[string(n.handle)]
+		s.Review, s.RejectionEvents, s.Continuations = review.decision, review.rejections, review.continuations
 		if start, ok := parent.starts[string(n.handle)]; ok {
 			s.StartedAt = start.startedAt
 			if s.StartedAt.IsZero() {
@@ -239,7 +242,8 @@ func (n *TreeNode) sessionMetric(m, parent *sessionMetrics) SessionMetric {
 		} else if at := parent.times[n.handle].start; !at.IsZero() {
 			s.StartedAt = at
 		}
-		if s.EndedAt.IsZero() {
+		// The stable handle times the original start, not its continuations.
+		if s.EndedAt.IsZero() && s.Continuations == 0 {
 			s.EndedAt = parent.times[n.handle].end
 			if !s.EndedAt.IsZero() {
 				source = "derived"
@@ -334,7 +338,7 @@ func (r *TreeReport) buildTasks() {
 		}
 		previous[key] = append(previous[key], i)
 		task := &r.Tasks[taskIndex[s.Task]]
-		task.Attempts++
+		task.Attempts += 1 + s.Continuations
 		task.MixedModels = task.MixedModels || task.ModelKey != s.ModelKey
 		task.Children = append(task.Children, s.ID)
 		task.WallTime.merge(s.WallTime)
@@ -452,7 +456,8 @@ func (r *TreeReport) aggregate() {
 		}
 		if s.Layer == "worker" {
 			w := worker(s.ModelKey)
-			w.Attempts++
+			w.Attempts += 1 + s.Continuations
+			w.Rework.Continuations += s.Continuations
 			if s.Redelegated {
 				w.Rework.Redelegated++
 			}
@@ -467,7 +472,7 @@ func (r *TreeReport) aggregate() {
 					} else {
 						w.Rework.Rejected++
 					}
-					if s.RejectionEvents > 0 || s.Redelegated {
+					if s.RejectionEvents > 0 || s.Redelegated || s.Continuations > 0 {
 						w.Rework.Reworked++
 					}
 				} else {

@@ -55,6 +55,7 @@ type Client struct {
 }
 
 var _ llm.Adapter = (*Client)(nil)
+var _ llm.Replier = (*Client)(nil)
 
 func NewClient(config Config) (*Client, error) {
 	baseURL, err := validateBaseURL(config.BaseURL)
@@ -201,9 +202,21 @@ func (client *Client) Respond(ctx context.Context, request llm.Request, options 
 		return llm.Response{}, fmt.Errorf("codex credentials rejected; renew them externally and recreate the client: %w", err)
 	}
 	if err == nil {
+		response.Provider = "openai-codex"
+		response.Model = request.Model.ID
 		response.Usage.Fast = new(request.Model.Fast)
 	}
 	return response, err
+}
+
+// Reply delegates to the responses adapter, which currently reports
+// ErrUnsupported (no forked conversation); the coordinator then keeps the
+// input on the working path.
+func (client *Client) Reply(ctx context.Context, req llm.ReplyRequest) (llm.ReplyResult, error) {
+	if replier, ok := client.adapter.(llm.Replier); ok {
+		return replier.Reply(ctx, req)
+	}
+	return llm.ReplyResult{}, errors.ErrUnsupported
 }
 
 func (client *Client) Close() error { return client.remote.Close() }

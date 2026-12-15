@@ -109,6 +109,10 @@ type ChildReadModeMemorySnapshot struct {
 	Hits           uint64 `json:"hits"`
 	Misses         uint64 `json:"misses"`
 	ReadBytes      uint64 `json:"read_bytes"`
+	// Archived children projected from the summary beside their records
+	// instead of read, and summaries kept (subscription mode only).
+	SummaryReads  uint64 `json:"summary_reads"`
+	SummaryWrites uint64 `json:"summary_writes"`
 }
 
 type ChildReadCacheMetrics struct {
@@ -117,8 +121,9 @@ type ChildReadCacheMetrics struct {
 }
 
 type ChildReadModeMetrics struct {
-	entries, estimatedBytes atomic.Int64
-	hits, misses, readBytes atomic.Uint64
+	entries, estimatedBytes     atomic.Int64
+	hits, misses, readBytes     atomic.Uint64
+	summaryReads, summaryWrites atomic.Uint64
 }
 
 func (m *ChildReadCacheMetrics) Subscription() *ChildReadModeMetrics { return &m.subscription }
@@ -129,13 +134,16 @@ func (m *ChildReadModeMetrics) ObserveEntries(delta, bytes int64) {
 	m.entries.Add(delta)
 	m.estimatedBytes.Add(bytes)
 }
-func (m *ChildReadModeMetrics) Hit()         { m.hits.Add(1) }
-func (m *ChildReadModeMetrics) Miss()        { m.misses.Add(1) }
-func (m *ChildReadModeMetrics) Read(n int64) { m.readBytes.Add(uint64(n)) }
+func (m *ChildReadModeMetrics) Hit()            { m.hits.Add(1) }
+func (m *ChildReadModeMetrics) Miss()           { m.misses.Add(1) }
+func (m *ChildReadModeMetrics) Read(n int64)    { m.readBytes.Add(uint64(n)) }
+func (m *ChildReadModeMetrics) SummaryRead()    { m.summaryReads.Add(1) }
+func (m *ChildReadModeMetrics) SummaryWritten() { m.summaryWrites.Add(1) }
 func (m *ChildReadModeMetrics) snapshot() ChildReadModeMemorySnapshot {
 	return ChildReadModeMemorySnapshot{
 		Entries: m.entries.Load(), EstimatedBytes: m.estimatedBytes.Load(),
 		Hits: m.hits.Load(), Misses: m.misses.Load(), ReadBytes: m.readBytes.Load(),
+		SummaryReads: m.summaryReads.Load(), SummaryWrites: m.summaryWrites.Load(),
 	}
 }
 

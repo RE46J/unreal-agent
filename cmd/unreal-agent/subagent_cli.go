@@ -25,6 +25,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
+	"github.com/unreallabsai/unreal-agent/harness/subagent/machinecheck"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
 
@@ -47,12 +48,14 @@ const subagentUsage = `usage: unreal-agent subagent COMMAND
   start [--template lead] [--provider ID] [--model ID] [--effort LEVEL] [--task TEXT]
         [--title TEXT] [--purpose TEXT] [--inputs TEXT] [--outputs TEXT]
         [--verification TEXT] [--budget-steps N] [--acceptance-criteria TEXT]
+        [--check-command TEXT --check-paths GLOBS]
                                          start a child and display its brief
                                          optional task instructions can come from stdin
   wait [HANDLE ...] [--timeout 9m]        wait until a child finishes or asks for approval
   approve HANDLE REQUEST allow|deny       answer a child's approval request
   review HANDLE accept|reject [--reason TEXT]
                                          optionally record the parent's assessment
+  continue HANDLE [--text TEXT]           rework the same task after the child ends (stdin without --text)
   send HANDLE [--text TEXT]               send a child more instructions (stdin without --text)
   send-parent [--text TEXT] [--progress]  send a message from a child to its parent
   cancel HANDLE                           stop a child
@@ -93,12 +96,18 @@ func runSubagentCLI(ctx context.Context, args []string, stdin io.Reader, out io.
 		flags.StringVar(&brief.Outputs, "outputs", "", "artifacts and destinations")
 		flags.StringVar(&brief.Verification, "verification", "", "checks and expected results")
 		flags.StringVar(&brief.AcceptanceCriteria, "acceptance-criteria", "", "what to check before accepting")
+		checkCommand := flags.String("check-command", "", "command the harness runs in the work root after the child finishes")
+		checkPaths := flags.String("check-paths", "", "files the child may change: comma-separated globs relative to the work root")
 		provider := flags.String("provider", "", "registered provider ID for the requested model")
 		model := flags.String("model", "", "model ID in an available provider catalog")
 		effort := flags.String("effort", "", "override reasoning effort: low, medium, high, xhigh, max")
 		if rest, err := parseAll(flags, args[1:]); err != nil || len(rest) != 0 {
 			return errors.New(subagentUsage)
 		}
+		if (*checkCommand == "") != (*checkPaths == "") {
+			return errors.New("use --check-command and --check-paths together")
+		}
+		brief.MachineCheck = subagent.MachineCheck{Command: *checkCommand, Paths: *checkPaths}
 		var runtime *subagent.RuntimeRequest
 		if *provider != "" || *model != "" || *effort != "" {
 			runtime = &subagent.RuntimeRequest{Provider: *provider, Model: *model, Effort: llm.ReasoningEffort(*effort).Normalize()}
@@ -133,7 +142,7 @@ func runSubagentCLI(ctx context.Context, args []string, stdin io.Reader, out io.
 			return errors.New(subagentUsage)
 		}
 		return c.control(ctx, "review", args[0], viewer.ControlRequest{Review: args[1], Text: *reason})
-	case "send":
+	case "send", "continue":
 		text := flags.String("text", "", "message; read from stdin when empty")
 		handle, err := parseAll(flags, args[1:])
 		if err != nil || len(handle) != 1 {
@@ -143,7 +152,7 @@ func runSubagentCLI(ctx context.Context, args []string, stdin io.Reader, out io.
 		if err != nil {
 			return err
 		}
-		return c.control(ctx, "send", handle[0], viewer.ControlRequest{Text: message})
+		return c.control(ctx, args[0], handle[0], viewer.ControlRequest{Text: message})
 	case "send-parent":
 		text := flags.String("text", "", "message; read from stdin when empty")
 		progress := flags.Bool("progress", false, "send progress without waking the parent")
@@ -327,6 +336,8 @@ func (c subagentCLI) model(ctx context.Context, args []string) error {
 
 // childState is one child as its parent's start Operation records it.
 type childState struct {
+	Rework     uint64       `json:",omitzero"`
+	Attempt    operation.ID `json:",omitzero"`
 	Handle     operation.ID
 	Child      session.ID `json:"-"`
 	Template   string
@@ -339,24 +350,49 @@ type childState struct {
 	Message    string                         `json:",omitzero"`
 	Queue      *int                           `json:",omitzero"`
 	Started    bool                           `json:",omitzero"`
+	Check      *machinecheck.Result           `json:",omitzero"`
 	StartUsage []string                       `json:"-"`
 	Selection  string                         `json:"-"`
 	Budget     string
-	ledger     *subagent.SessionUsage
+	// VersionNotes are the model-version lines recorded for this start
+	// (Job 4, sections 4-a/5), carried in the canonical start Plan.
+	VersionNotes []subagent.ModelVersionNote `json:",omitzero"`
+	ledger       *subagent.SessionUsage
+}
+
+// versionNoteLines renders this child's recorded model-version lines.
+func (s childState) versionNoteLines() []string {
+	lines := make([]string, 0, len(s.VersionNotes))
+	for _, n := range s.VersionNotes {
+		if n.Text != "" {
+			lines = append(lines, n.Text)
+		}
+	}
+	return lines
 }
 
 func (s childState) running() bool {
 	return s.Status != operation.StatusCompleted && s.Status != operation.StatusFailed && s.Status != operation.StatusCanceled
 }
 
-// decodeChildState accepts only a canonical start owned by parent.
+func (s *childState) inherit(start childState) {
+	s.Template, s.Task, s.Selection, s.Budget, s.Runtime = start.Template, start.Task, start.Selection, start.Budget, start.Runtime
+	if s.Brief == nil {
+		s.Brief = start.Brief
+	}
+}
+
+// decodeChildState accepts only starts and continuations owned by parent.
 func decodeChildState(parent session.ID, op operation.Operation) (childState, bool) {
 	plan, err := subagent.DecodePlan(op)
-	if err != nil || plan.Action != "start" || plan.ParentID != parent {
+	if err != nil || plan.Action != "start" && plan.Action != "continue" || plan.ParentID != parent {
 		return childState{}, false
 	}
-	state := childState{Handle: op.ID, Child: plan.ChildID, Template: plan.Template, Task: plan.Text, Status: op.Status,
-		Selection: plan.SelectionText(), Budget: plan.BudgetText()}
+	state := childState{Handle: plan.ChildHandle(op.ID), Rework: plan.Rework, Child: plan.ChildID, Template: plan.Template, Task: plan.Text, Status: op.Status,
+		Selection: plan.SelectionText(), Budget: plan.BudgetText(), VersionNotes: plan.VersionNotes}
+	if plan.Action == "continue" {
+		state.Attempt = op.ID
+	}
 	if plan.Configuration != nil {
 		state.Runtime = sessionstore.SelectionFromConfiguration(plan.Configuration.Runtime)
 	}
@@ -364,6 +400,7 @@ func decodeChildState(parent session.ID, op operation.Operation) (childState, bo
 		state.Finish, state.Approvals = handle.Finish, handle.Approvals
 		state.Brief = handle.Brief
 		state.Queue, state.Started, state.StartUsage = handle.QueuedAhead, handle.Started, handle.UsageAtStart
+		state.Check = handle.Check
 	}
 	if remote, err := operation.DecodeRemoteJobState(op); err == nil {
 		state.Message = remote.TerminalError
@@ -391,7 +428,23 @@ func (c subagentCLI) children(ctx context.Context) ([]childState, error) {
 func (c subagentCLI) child(ctx context.Context, handle string) (childState, error) {
 	op, err := c.client.Operation(ctx, c.parent, operation.ID(handle))
 	if err == nil {
-		if state, ok := decodeChildState(c.parent, op); ok {
+		if state, ok := decodeChildState(c.parent, op); ok && state.Handle == op.ID {
+			if !state.running() {
+				out, e := modelExchange(ctx, c.client.Extension, modelRequest{Action: "child.list", ID: c.parent, Handle: op.ID})
+				if e != nil {
+					return childState{}, e
+				}
+				if len(out.Children) == 1 && out.Children[0].Rework != 0 {
+					latest, e := c.client.Operation(ctx, c.parent, out.Children[0].Attempt)
+					if e != nil {
+						return childState{}, e
+					}
+					if current, ok := decodeChildState(c.parent, latest); ok && current.Handle == op.ID {
+						current.inherit(state)
+						return current, nil
+					}
+				}
+			}
 			return state, nil
 		}
 	} else {
@@ -442,6 +495,9 @@ func (c subagentCLI) start(ctx context.Context, template, task string, brief sub
 		fmt.Fprintf(c.out, "Started %s as %s.\n", template, handle)
 	}
 	fmt.Fprintf(c.out, "Provider / model / effort: %s\nBudget: %s\n", child.Selection, child.Budget)
+	for _, line := range child.versionNoteLines() {
+		fmt.Fprintln(c.out, line)
+	}
 	if len(child.StartUsage) == 0 {
 		fmt.Fprintln(c.out, "Session tree usage unknown")
 	}
@@ -596,6 +652,8 @@ func (c subagentCLI) control(ctx context.Context, action, handle string, request
 	request.InputID = inbox.ID("cli-" + action + "-" + uuid.New().String())
 	remote := viewer.Remote{ParentID: c.parent, Call: c.client.Extension}
 	switch action {
+	case "continue":
+		_, err = modelExchange(ctx, c.client.Extension, modelRequest{Action: "child.continue", ID: c.parent, Generation: version.Generation, InputID: request.InputID, Handle: child.Handle, Task: request.Text})
 	case "review":
 		_, err = remote.ReviewChild(ctx, request)
 	case "send":
@@ -618,6 +676,8 @@ func (c subagentCLI) control(ctx context.Context, action, handle string, request
 		fmt.Fprintf(c.out, "Allowed request %s of %s.\n", request.Request, handle)
 	case action == "approve":
 		fmt.Fprintf(c.out, "Denied request %s of %s.\n", request.Request, handle)
+	case action == "continue":
+		fmt.Fprintf(c.out, "Continued %s (rework %d). End your turn to receive the completion report.\n", handle, child.Rework+1)
 	case action == "send":
 		fmt.Fprintf(c.out, "Sent to %s.\n", handle)
 	default:
@@ -688,6 +748,9 @@ func (s childState) summary(out io.Writer) {
 func (s childState) report(out io.Writer, name string, includeTask bool) {
 	fmt.Fprintf(out, "== %s  %s  %s\n", s.Handle, s.label(), s.displayStatus())
 	fmt.Fprintln(out, s.usageText())
+	if s.Rework > 0 {
+		fmt.Fprintf(out, "rework: %d\n", s.Rework)
+	}
 	if includeTask {
 		if s.Brief != nil {
 			fmt.Fprintln(out, s.Brief.Render(s.Task))
@@ -698,6 +761,7 @@ func (s childState) report(out io.Writer, name string, includeTask bool) {
 	for _, a := range s.Approvals {
 		fmt.Fprintf(out, "approval needed: request %s: %s %s\n  answer: %s subagent approve %s %s allow|deny\n", a.ID, a.Tool, a.Scope, name, s.Handle, a.ID)
 	}
+	s.checkReport(out)
 	if s.Finish != nil {
 		r := s.Finish.Result
 		fmt.Fprintf(out, "result: %s\nsummary: %s\n", r.Status, r.Summary)
@@ -716,6 +780,52 @@ func (s childState) report(out io.Writer, name string, includeTask bool) {
 		list("blockers", r.Blockers)
 	} else if s.Message != "" && !s.running() {
 		fmt.Fprintf(out, "%s\n", s.Message)
+	}
+}
+
+// checkReport shows what the harness found when the child ended. The report
+// keeps the end of the check's output, so a failure can be read without the
+// full log the child kept.
+func (s childState) checkReport(out io.Writer) {
+	check := s.Check
+	if check == nil {
+		return
+	}
+	state := "failed"
+	switch {
+	case check.Passed:
+		state = "passed"
+	case check.NotRun != "":
+		state = "not run"
+	}
+	fmt.Fprintf(out, "machine check: %s\n", state)
+	if check.NotRun != "" {
+		fmt.Fprintf(out, "  reason: %s\n", check.NotRun)
+	}
+	if check.Command != "" {
+		fmt.Fprintf(out, "  command: %s\n", check.Command)
+	}
+	if check.NotRun == "" {
+		fmt.Fprintf(out, "  exit: %d\n  time: %.1fs\n", check.Exit, check.Duration.Seconds())
+	}
+	list := func(name string, items []string) {
+		if len(items) == 0 {
+			fmt.Fprintf(out, "  %s: none\n", name)
+			return
+		}
+		fmt.Fprintf(out, "  %s:\n", name)
+		for _, item := range items {
+			fmt.Fprintf(out, "    - %s\n", item)
+		}
+	}
+	list("commits", check.Commits)
+	list("changed files", check.Changed)
+	list("reasons", check.Reasons)
+	if check.OutputTail != "" {
+		fmt.Fprintln(out, "  output:")
+		for line := range strings.Lines(check.OutputTail) {
+			fmt.Fprintf(out, "    %s", line)
+		}
 	}
 }
 

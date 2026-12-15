@@ -14,6 +14,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
@@ -45,13 +46,15 @@ type RuntimeIdentity struct {
 	ReasoningEffort         llm.ReasoningEffort
 	Fast                    bool `json:",omitzero"`
 	DisallowedTools         []string
-	LanguageServers         string              `json:",omitempty"`
-	DebugAdapters           string              `json:",omitempty"`
-	Claude                  *claudeagent.Config `json:",omitzero"`
+	LanguageServers         string               `json:",omitempty"`
+	DebugAdapters           string               `json:",omitempty"`
+	Claude                  *claudeagent.Config  `json:",omitzero"`
+	Copilot                 *copilotagent.Config `json:",omitzero"`
 }
 type RuntimeConfig struct {
 	CredentialSources map[string]credential.Source // nonsecret Host-owned locations, never Session identity
 	BuiltinSubagents  bool                         // defaults follow subagent model or the owning Session's explicit GPT connection
+	ReplyPath         bool                         // enables the forked reply path; off keeps current behaviour exactly
 	// Child starts resolve current operator choices; recovery validates the
 	// already recorded runtime without selecting a different model.
 	ResolveChildRuntime   subagent.RuntimeResolver
@@ -63,7 +66,8 @@ type RuntimeConfig struct {
 	MaxActiveChildren int
 	ContextRole       string // the child Session's resolved role
 	// ClaudeSubagents lets the Claude route drive this Host's child templates
-	// through Bash (U21); zero when there are none.
+	// through Bash (U21); zero when there are none. The Copilot CLI route
+	// shares it.
 	ClaudeSubagents claudeagent.SubagentCLI
 	// ServeChildCommands binds the process-owned CLI gateway before a child starts.
 	ServeChildCommands func(context.Context, *host.Host) (io.Closer, error)
@@ -75,9 +79,13 @@ type RuntimeConfig struct {
 	HTTPClient         *http.Client
 	// Borrowed read-only discovery/cache; never part of RuntimeIdentity.
 	ModelCatalog func(context.Context) (modelcatalog.Catalog, error)
-	Discovered   *DiscoveredBackends
-	Backends     map[string]ProviderRuntime
-	Catalogs     map[string]func(context.Context) (modelcatalog.Catalog, error)
+	// ModelVersions filters every catalog Catalog hands out by the
+	// model-versions.json switch (Job 4). Nil means latest with a shared
+	// process-wide filter.
+	ModelVersions *ModelVersionFilter
+	Discovered    *DiscoveredBackends
+	Backends      map[string]ProviderRuntime
+	Catalogs      map[string]func(context.Context) (modelcatalog.Catalog, error)
 	// Health performs non-inference availability checks independently of a
 	// fallback catalog. Health and credential material are never canonical state.
 	Health map[string]func(context.Context) error
@@ -153,6 +161,9 @@ func NewRuntimeFactory(c RuntimeConfig) (host.Factory, jsontext.Value, error) {
 	if claudeagent.IsProvider(c.Identity.Provider.Provider) && (c.Identity.Claude == nil || !filepath.IsAbs(c.Identity.Claude.Binary)) {
 		return nil, nil, errors.New("runtime: Claude executable configuration required")
 	}
+	if c.Identity.Provider.Provider == copilotagent.ProviderID && (c.Identity.Copilot == nil || !filepath.IsAbs(c.Identity.Copilot.Binary)) {
+		return nil, nil, errors.New("runtime: Copilot executable configuration required")
+	}
 	// A normal Host may discover a tool-capable provider after login.
 	toolResources := supportsTools || c.Discovered != nil
 	for id, p := range c.Backends {
@@ -171,6 +182,9 @@ func NewRuntimeFactory(c RuntimeConfig) (host.Factory, jsontext.Value, error) {
 		}
 		if claudeagent.IsProvider(p.Provider.Provider) && (p.Claude == nil || !filepath.IsAbs(p.Claude.Binary)) {
 			return nil, nil, errors.New("runtime: Claude executable configuration required")
+		}
+		if p.Provider.Provider == copilotagent.ProviderID && (p.Copilot == nil || !filepath.IsAbs(p.Copilot.Binary)) {
+			return nil, nil, errors.New("runtime: Copilot executable configuration required")
 		}
 		if p.ReasoningEffort != "" && !p.ReasoningEffort.Valid() {
 			return nil, nil, errors.New("runtime: invalid backend effort")
@@ -255,11 +269,13 @@ func NewRuntimeFactory(c RuntimeConfig) (host.Factory, jsontext.Value, error) {
 		}
 		tools := ToolConfig{SessionID: id, Directory: workspace, Getenv: os.Getenv, CatalogOnly: c.ToolCatalogOnly}
 		if toolResources {
-			tools.Names = []string{tool.BashName, tool.ViewImageName, tool.ClaudeCodeName}
+			tools.Names = []string{tool.BashName, tool.ViewImageName, tool.ClaudeCodeName, tool.CopilotCLIName}
 			if len(skills) > 0 {
 				tools.Names = append(tools.Names, tool.SkillUseName)
 			}
-			tools.Translators = tool.StaticTranslators{Bash: bash.New(bash.Config{Shell: "/bin/sh", Directory: workspace, BaseDirectory: operationDirectory}), ViewImage: viewimage.New(viewimage.Config{Directory: workspace}), ClaudeCode: observed.New(results)}
+			// The Claude route and the Copilot CLI route both record what their
+			// own CLI ran, each under its own record tool name (U21).
+			tools.Translators = tool.StaticTranslators{Bash: bash.New(bash.Config{Shell: "/bin/sh", Directory: workspace, BaseDirectory: operationDirectory}), ViewImage: viewimage.New(viewimage.Config{Directory: workspace}), ClaudeCode: observed.New(results), CopilotCLI: observed.NewFor(results, "Copilot CLI", tool.CopilotCLIName)}
 		}
 		configured, err := c.NewTools(ctx, tools)
 		if err != nil {
@@ -373,17 +389,25 @@ func NewRuntimeFactory(c RuntimeConfig) (host.Factory, jsontext.Value, error) {
 			}
 			enabled := c.ProviderSupportsTools(choice.Provider)
 			allowed := func(name string) bool {
-				// Claude Code runs its own tools: the Claude route only records
-				// them and hands refused commands to Bash (U21, U22). No other
-				// route sees the claude_code record tool.
-				if claudeagent.IsProvider(choice.Provider) {
+				// Claude Code and the Copilot CLI run their own tools: their
+				// routes only record them and hand refused commands to Bash
+				// (U21, U22). No other route sees those record tools.
+				switch {
+				case claudeagent.IsProvider(choice.Provider):
 					if name == tool.ClaudeCodeName {
 						return true
 					}
 					if name != tool.BashName {
 						return false
 					}
-				} else if name == tool.ClaudeCodeName {
+				case choice.Provider == copilotagent.ProviderID:
+					if name == tool.CopilotCLIName {
+						return true
+					}
+					if name != tool.BashName {
+						return false
+					}
+				case name == tool.ClaudeCodeName, name == tool.CopilotCLIName:
 					return false
 				}
 				return c.ToolFilter == nil || c.ToolFilter(choice.Provider, name)
@@ -465,7 +489,7 @@ func NewRuntimeFactory(c RuntimeConfig) (host.Factory, jsontext.Value, error) {
 			builder.SetModel(llm.Model{ID: choice.Model, ReasoningEffort: choice.Effort, Fast: choice.Fast})
 			return nil
 		}
-		return host.Runtime{AfterRestore: configured.AfterRestore, RetainOperation: configured.RetainOperation, InterruptedInput: configured.InterruptedInput, CompletedInput: configured.CompletedInput, ContextEngine: engine, Selection: &base, ValidateSelection: validate, ApplySelection: apply, BeforeGeneration: refreshPermission, Builder: builder, LLM: client, Tools: registry, Operations: operation.NewLocalOperationManager(ctx, configured.RemoteJobs...), Close: closeRuntime}, nil
+		return host.Runtime{ReplyPath: c.ReplyPath, AfterRestore: configured.AfterRestore, RetainOperation: configured.RetainOperation, InterruptedInput: configured.InterruptedInput, CompletedInput: configured.CompletedInput, ContextEngine: engine, Selection: &base, ValidateSelection: validate, ApplySelection: apply, RewriteSelection: c.RewriteSelectionToLatest, WarmSelectionCatalog: c.WarmSelectionCatalog, BeforeGeneration: refreshPermission, Builder: builder, LLM: client, Tools: registry, Operations: operation.NewLocalOperationManager(ctx, configured.RemoteJobs...), Close: closeRuntime}, nil
 
 	}
 	return factory, identity, nil

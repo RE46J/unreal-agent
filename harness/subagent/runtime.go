@@ -36,6 +36,27 @@ func (e *RuntimeError) Error() string {
 // resolver can tell the roles apart.
 type RuntimeResolver func(context.Context, *host.Session, string, Template, *RuntimeRequest) (Template, error)
 
+// ResolverContext carries what a resolver needs beyond the template, carried
+// through the resolver's context so recorded replays and tool starts share one
+// path. Handle is the child's start Operation ID, known to StartChildWithBrief
+// (and to a tool start) before resolution runs; Input lets a resolver that
+// learns the handle later still record it.
+type ResolverContext struct {
+	Handle operation.ID
+	Input  inbox.ID
+}
+
+type resolverContextKey struct{}
+
+func WithResolverContext(ctx context.Context, rc ResolverContext) context.Context {
+	return context.WithValue(ctx, resolverContextKey{}, rc)
+}
+
+func ResolverContextFrom(ctx context.Context) (ResolverContext, bool) {
+	rc, ok := ctx.Value(resolverContextKey{}).(ResolverContext)
+	return rc, ok && (rc.Handle != "" || rc.Input != "")
+}
+
 // StartChild uses the same canonical SubagentStart Operation as model calls.
 // The stable input ID also gives operator starts their existing retry semantics.
 func StartChild(ctx context.Context, owner *host.Session, generation string, input inbox.ID, name, task string, templates map[string]Template, requested *RuntimeRequest, resolve RuntimeResolver, resolveOverrides ...bool) (host.Receipt, error) {
@@ -53,6 +74,9 @@ func StartChildWithBrief(ctx context.Context, owner *host.Session, generation st
 	}
 	if input == "" {
 		return host.Receipt{}, &RuntimeError{Code: "invalid_request"}
+	}
+	if err := brief.MachineCheck.Validate(); err != nil {
+		return host.Receipt{}, &RuntimeError{Code: "invalid_machine_check", Hint: err.Error()}
 	}
 	useResolver := len(resolveOverrides) > 0 && resolveOverrides[0]
 	var override *RuntimeRequest
@@ -85,6 +109,7 @@ func StartChildWithBrief(ctx context.Context, owner *host.Session, generation st
 		return owner.SubmitOperation(ctx, generation, input, operation.ID(old.OperationID), old.ToolName, spec)
 	}
 	bound := false
+	var versionNotes []ModelVersionNote
 	if override != nil && !useResolver {
 		var e error
 		configured, e = overrideRuntime(configured, *override)
@@ -93,15 +118,19 @@ func StartChildWithBrief(ctx context.Context, owner *host.Session, generation st
 		}
 	} else if resolve != nil {
 		var e error
+		ctx = WithResolverContext(ctx, ResolverContext{Handle: StartOperationID(owner.ID, input), Input: input})
+		sink := NewVersionNoteSink()
+		ctx = WithVersionNoteSink(ctx, sink)
 		configured, e = resolve(ctx, owner, name, configured, requested)
 		if e != nil {
 			return host.Receipt{}, e
 		}
 		bound = true
+		versionNotes = sink.Notes()
 	} else if requested != nil {
 		return host.Receipt{}, &RuntimeError{Code: "selection_unsupported"}
 	}
-	spec, e := NewSpec(Plan{Version: 1, Action: "start", ParentID: owner.ID, Template: name, Text: task, Brief: brief, Configuration: &configured, RuntimeBound: bound, RuntimeOverride: override, Notify: true, UsageReceipt: true})
+	spec, e := NewSpec(Plan{Version: 1, Action: "start", ParentID: owner.ID, Template: name, Text: task, Brief: brief, Configuration: &configured, VersionNotes: versionNotes, RuntimeBound: bound, RuntimeOverride: override, Notify: true, UsageReceipt: true})
 	if e != nil {
 		return host.Receipt{}, e
 	}

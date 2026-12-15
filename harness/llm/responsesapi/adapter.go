@@ -101,6 +101,14 @@ type adapter struct {
 }
 
 var _ llm.Adapter = (*adapter)(nil)
+var _ llm.Replier = (*adapter)(nil)
+
+// Reply is not implemented for the responses family yet: there is no forked
+// conversation to answer from, so it reports ErrUnsupported and the caller
+// keeps the input on the working path.
+func (adapter *adapter) Reply(context.Context, llm.ReplyRequest) (llm.ReplyResult, error) {
+	return llm.ReplyResult{}, errors.ErrUnsupported
+}
 
 func NewAdapter(remote *primitives.RemoteClient, config Config) (llm.Adapter, error) {
 	if remote == nil {
@@ -184,6 +192,7 @@ func (adapter *adapter) Respond(ctx context.Context, request llm.Request, option
 		if failure == nil {
 			failure = providerError(statusCode, responseBody)
 		}
+		failure = adapter.withoutCredentials(failure)
 		return llm.Response{}, diagnosed(fmt.Errorf("create response: %w", failure), FailureDiagnostic{Stage: "http_status", Status: statusCode, Retryable: retryableResponseError(failure, primitives.DefaultRemoteRequest("", "", "").RetryPolicy.RetryableStatusCodes)})
 	}
 	if failure != nil {
@@ -225,6 +234,36 @@ func (adapter *adapter) remoteRequest(body []byte, cacheKey string) primitives.R
 		FrameDelimiter: primitives.SSEFrameDelimiterStrip,
 	}
 	return request
+}
+
+// withoutCredentials masks the values of the adapter's own request headers in
+// a failure message, because a provider may echo them in a 4xx body. Only
+// Content-Type and Accept stay readable; any other header, including one a
+// gateway configured, may identify the user.
+func (adapter *adapter) withoutCredentials(failure *APIError) *APIError {
+	if failure == nil || failure.Message == "" {
+		return failure
+	}
+	var values []string
+	for name, headerValues := range adapter.headers {
+		switch strings.ToLower(name) {
+		case "content-type", "accept":
+			continue
+		}
+		for _, value := range headerValues {
+			values = append(values, value)
+			if _, token, found := strings.Cut(value, " "); found {
+				values = append(values, token)
+			}
+		}
+	}
+	message := maskValues(failure.Message, values)
+	if message == failure.Message {
+		return failure
+	}
+	masked := *failure
+	masked.Message = message
+	return &masked
 }
 
 func providerError(statusCode int, body []byte) *APIError {

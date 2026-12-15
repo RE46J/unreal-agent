@@ -104,7 +104,8 @@ func TestOpenCodeGoErrorsRedactedNoAuthenticationReplay(t *testing.T) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(401)
-		fmt.Fprint(w, `{"error":{"message":"echoed-sensitive-token"}}`)
+		// The 4xx message is kept (2026-12-07); the key it echoes is not.
+		fmt.Fprint(w, `{"error":{"message":"key ephemeral was rejected"}}`)
 	}))
 	defer server.Close()
 	c, _, err := openCodeRegistry(t).Build(BuildConfig{Selection: openCodeSelection(server.URL + "/inference/go/openai/v1"), Resolver: openCodeKey("ephemeral")})
@@ -113,7 +114,7 @@ func TestOpenCodeGoErrorsRedactedNoAuthenticationReplay(t *testing.T) {
 	}
 	_, err = c.Respond(t.Context(), llm.Request{Model: llm.Model{ID: openCodeModel}}, llm.RequestOptions{})
 	var p *Error
-	if !errors.As(err, &p) || p.Code != "unauthenticated" || p.RetryableModelFailure() || strings.Contains(err.Error(), "sensitive") || strings.Contains(err.Error(), "ephemeral") || calls.Load() != 1 {
+	if !errors.As(err, &p) || p.Code != "unauthenticated" || p.RetryableModelFailure() || strings.Contains(err.Error(), "ephemeral") || !strings.Contains(err.Error(), `message="key [redacted] was rejected"`) || calls.Load() != 1 {
 		t.Fatalf("bad normalized outcome: %v calls=%d", err, calls.Load())
 	}
 }

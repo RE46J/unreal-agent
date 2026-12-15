@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
@@ -17,8 +18,8 @@ import (
 // request log, rather than racing a future timer's append to run.calls.
 func (run *stopTestRun) modelCallCount() int {
 	adapter := run.current.dependencies.LLM
-	if idle, ok := adapter.(*idleTestAdapter); ok {
-		adapter = idle.Adapter
+	if keepAlive, ok := adapter.(*keepAliveTestAdapter); ok {
+		adapter = keepAlive.Adapter
 	}
 	return len(adapter.(*fakeAdapter).requestSnapshot())
 }
@@ -225,19 +226,29 @@ func TestPendingPeerReportsSurviveRestart(t *testing.T) {
 	})
 }
 
+// Maintenance runs on the keep-alive clock, so the report meets it there.
 func TestPeerReportImmediatelyInterruptsIdleMaintenance(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		run := newStopTestRun(t, 0)
-		adapter := &idleTestAdapter{Adapter: run.current.dependencies.LLM}
+		adapter := &keepAliveTestAdapter{Adapter: run.current.dependencies.LLM, end: make(chan struct{})}
 		run.current.dependencies.LLM = adapter
+		run.current.dependencies.KeepAliveAfter = 50 * time.Millisecond
+		run.current.dependencies.KeepAliveLatest = time.Hour
 		run.start(t)
 		run.input(t, externalEvent(t, 0, "task", "delegate"))
+		startChildOperation(t, run, "child-op")
 		run.respond(t, 0, textResponse("delegated"))
+		synctest.Sleep(60 * time.Millisecond)
+		synctest.Wait()
+		if adapter.idleCount() != 1 || idleContexts(adapter, 0).Err() != nil {
+			t.Fatal("maintenance did not start at the keep-alive delay")
+		}
 		run.input(t, progressPeerInput(t, "report", "ended", "completed report"))
-		if run.modelCallCount() != 2 || adapter.idle[0].Err() == nil {
+		if run.modelCallCount() != 2 || idleContexts(adapter, 0).Err() == nil {
 			t.Fatal("completion report did not interrupt maintenance immediately")
 		}
 		run.respond(t, 1, textResponse("reviewed"))
+		finishChildOperation(t, run, "child-op")
 		run.input(t, stopInput(t, "stop", inbox.StopWhenIdle))
 		run.assertStopped(t)
 	})

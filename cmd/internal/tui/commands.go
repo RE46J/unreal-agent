@@ -44,12 +44,21 @@ var commandCatalog = []commandCandidate{
 	{"/children start", "/children start TEMPLATE", "start child: [PROVIDER MODEL EFFORT] -- TASK", requiredArguments},
 	{"/children retry-start", "/children retry-start", "retry an uncertain child start with the same input ID", noArguments},
 	{"/model", "/model [refresh]", "choose provider, model and effort; refresh detects logins and reloads models", noArguments},
+	{"/model versions", "/model versions [latest | all]", "show or set whether older model versions are listed (model-versions.json)", optionalArguments},
+	{"/model versions latest", "/model versions latest", "list only the newest version of each model", noArguments},
+	{"/model versions all", "/model versions all", "list every model version, older ones included", noArguments},
 	{"/permissions", "/permissions", "choose human-approved Session permissions; review pending operations", noArguments},
 	{"/analyze", "/analyze", "read-only session analysis", noArguments},
 	{"/view", "/view", "choose Chat / Orchestration / Split (120+ columns)", noArguments},
 	{"/view chat", "/view chat", "show Live Dock conversation", noArguments},
 	{"/view orchestration", "/view orchestration", "show agents and Unreal-owned operations", noArguments},
 	{"/view split", "/view split", "show Chat and Orchestration (120+ columns)", noArguments},
+	{"/display", "/display", "show short model display names (display.json)", noArguments},
+	{"/display name", "/display name MODEL [NAME]", "set or clear a model's short display name", requiredArguments},
+	{"/display width", "/display width N | + | - | default", "set the Split work-pane width in columns", requiredArguments},
+	{"/display chat", "/display chat N | + | - | auto | default", "set the Split conversation width in columns", requiredArguments},
+	{"/display gap", "/display gap N | + | - | auto", "set the Split gap width in columns", requiredArguments},
+	{"/display work", "/display work N | + | - | auto | default", "set the Split work-pane width in columns", requiredArguments},
 	{"/export", "/export", "export the conversation or a response as Markdown", noArguments},
 	{"/export last", "/export last", "export the latest public agent response as Markdown", noArguments},
 	{"/export all", "/export all", "export the full public conversation as Markdown", noArguments},
@@ -333,10 +342,11 @@ func helpSheet(t Theme, short bool) *Sheet {
 		lines = append(lines, session...)
 		lines = append(lines, keys...)
 	}
-	lines = append(lines, "Type / to search commands. /model, /permissions, /login, /analyze, /export, /view. Enter/Esc closes.")
+	lines = append(lines, "Type / to search commands. /model, /permissions, /login, /analyze, /export, /view, /display. Enter/Esc closes.")
 	lines = append(lines, "export   /export: latest response, full conversation, or choose a response")
 	lines = append(lines, "copy     /copy: choose messages; Space selects several; /copy all or /copy last also work")
 	lines = append(lines, "view     /view: Chat, Orchestration or Split (120+ columns)")
+	lines = append(lines, "display  /display: short model names; /display name MODEL [NAME] sets or clears one; /display route PROVIDER [MARK] sets or clears a card route mark; /display chat|gap|work N|+|-|auto|default sets the Split column widths (/display width is work)")
 	lines = append(lines, "login    Codex: codex login; Claude: run claude, then /login. Afterwards: /model refresh. OpenCode Go: see /login")
 	return &Sheet{Title: "help", Lines: lines}
 }

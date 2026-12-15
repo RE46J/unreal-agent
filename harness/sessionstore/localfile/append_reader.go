@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"iter"
+	"math"
 	"os"
 
 	"github.com/unreallabsai/unreal-agent/harness/session"
@@ -16,12 +17,31 @@ import (
 type appendCursor struct {
 	file   os.FileInfo
 	offset int64
+	// compressedEnd is the decoded length of a fully consumed gzip stream.
+	compressedEnd int64
 	// archived is the archive path that resolved the record when it was last
 	// read through readCommitted. Archived records are never moved again.
 	archived string
 }
 
+func (c appendCursor) complete() bool {
+	if c.file == nil {
+		return false
+	}
+	if isGzip(c.file) {
+		return c.compressedEnd > 0 && c.offset == c.compressedEnd
+	}
+	return c.file.Size() == c.offset
+}
+
+func sameRecordFile(old, current os.FileInfo) bool {
+	return os.SameFile(old, current) && old.Size() == current.Size() && old.ModTime().Equal(current.ModTime())
+}
+
 func (c appendCursor) matches(info os.FileInfo) bool {
+	if isGzip(info) || c.file != nil && isGzip(c.file) {
+		return c.file != nil && sameRecordFile(c.file, info)
+	}
 	return c.file != nil && os.SameFile(c.file, info) && c.file.Size() <= info.Size() &&
 		(c.file.Size() != info.Size() || c.file.ModTime().Equal(info.ModTime()))
 }
@@ -34,8 +54,8 @@ func (s *Store) readCommitted(ctx context.Context, id session.ID, cursor appendC
 ) (appendCursor, error) {
 	// A fully processed record that has not changed needs no descriptor:
 	// compare the inode OpenRecord would open with the processed prefix.
-	if cursor.file != nil && cursor.offset == cursor.file.Size() {
-		if info, err := s.statRecord(id, cursor.archived); err == nil && cursor.matches(info) && info.Size() == cursor.offset {
+	if cursor.complete() {
+		if info, err := s.statRecord(id, cursor.archived); err == nil && cursor.matches(info) && info.Size() == cursor.file.Size() {
 			return cursor, nil
 		}
 	}
@@ -51,7 +71,7 @@ func (s *Store) readCommitted(ctx context.Context, id session.ID, cursor appendC
 	next, err := readCommittedFile(ctx, id, f, info, cursor, reset, header, visit, bytesRead)
 	next.archived = ""
 	if f.Name() != s.sessionPath(id) {
-		next.archived = f.Name()
+		next.archived = recordBase(f.Name())
 	}
 	return next, err
 }
@@ -61,7 +81,7 @@ func (s *Store) readCommitted(ctx context.Context, id session.ID, cursor appendC
 func (s *Store) statRecord(id session.ID, archived string) (os.FileInfo, error) {
 	info, err := os.Stat(s.sessionPath(id))
 	if errors.Is(err, fs.ErrNotExist) && archived != "" {
-		return os.Stat(archived)
+		_, info, err = statArchive(archived)
 	}
 	return info, err
 }
@@ -72,7 +92,7 @@ type committedContentError struct{ error }
 
 func (e committedContentError) Unwrap() error { return e.error }
 
-func readCommittedFile(ctx context.Context, id session.ID, f *os.File, info os.FileInfo, cursor appendCursor, reset func(),
+func readCommittedFile(ctx context.Context, id session.ID, f io.ReaderAt, info os.FileInfo, cursor appendCursor, reset func(),
 	header func(session.Session, io.Reader) error, visit func([]byte, int64) error, bytesRead *int64,
 ) (appendCursor, error) {
 	if !cursor.matches(info) {
@@ -80,11 +100,17 @@ func readCommittedFile(ctx context.Context, id session.ID, f *os.File, info os.F
 		if reset != nil {
 			reset()
 		}
-	} else if cursor.offset == info.Size() {
+	} else if cursor.complete() && cursor.file.Size() == info.Size() {
 		return cursor, nil // nothing appended; skip allocating a line reader
 	}
 	first := cursor.offset == 0
-	var input io.Reader = io.NewSectionReader(f, cursor.offset, info.Size()-cursor.offset)
+	size := info.Size()
+	if isGzip(info) {
+		// gzip ISIZE only covers the last member, modulo 2^32. Read to
+		// verified EOF rather than treating it as a logical length.
+		size = math.MaxInt64
+	}
+	var input io.Reader = io.NewSectionReader(f, cursor.offset, size-cursor.offset)
 	if bytesRead != nil {
 		input = countedLogReader{Reader: input, bytesRead: bytesRead}
 	}
@@ -109,7 +135,7 @@ func readCommittedFile(ctx context.Context, id session.ID, f *os.File, info os.F
 			}
 			if header != nil {
 				start := int64(len(line))
-				if err := header(sessionValue, io.NewSectionReader(f, start, info.Size()-start)); err != nil {
+				if err := header(sessionValue, io.NewSectionReader(f, start, size-start)); err != nil {
 					return cursor, err
 				}
 			}
@@ -122,6 +148,9 @@ func readCommittedFile(ctx context.Context, id session.ID, f *os.File, info os.F
 	}
 	if first {
 		return cursor, committedContentError{fmt.Errorf("Session %q has no committed records", id)}
+	}
+	if z, ok := f.(*gzipRecord); ok {
+		cursor.compressedEnd = z.end
 	}
 	return cursor, nil
 }

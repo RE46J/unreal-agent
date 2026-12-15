@@ -119,7 +119,7 @@ func TestCoordinatorSubmissionBoundarySurvivesRecovery(t *testing.T) {
 	}
 }
 
-func TestCoordinatorSteeringCommitsPendingSuffixBeforeNewResponse(t *testing.T) {
+func TestCoordinatorSteeringCommitsActiveResponseBeforePendingSuffix(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		run := newStopTestRun(t, 2)
 		store := persistTestRun(t, run)
@@ -129,16 +129,19 @@ func TestCoordinatorSteeringCommitsPendingSuffixBeforeNewResponse(t *testing.T) 
 		initial := run.calls[0].request
 		run.update(t, 0, operation.StatusCompleted)
 		run.input(t, externalEvent(t, 1, "steer", "steering input"))
-		if len(run.calls) != 2 || run.calls[0].ctx.Err() == nil {
-			t.Fatal("steering did not replace the request")
+		if len(run.calls) != 1 || run.calls[0].ctx.Err() != nil {
+			t.Fatal("new input replaced the request")
 		}
+		first := textResponse("First response.")
+		run.respond(t, 0, first)
 		want := initial
-		want.Input = append(append([]llm.Item(nil), initial.Input...),
+		want.Input = append(append([]llm.Item(nil), initial.Input...), first.Output...)
+		want.Input = append(want.Input,
 			llm.Item{Type: llm.ItemToolResult, Data: llm.ToolResult{CallID: "call-0", Output: []llm.ToolResultOutput{{Kind: llm.ToolResultText, Value: string(operation.StatusCompleted)}}}},
 			llm.Item{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleUser, Text: "steering input"}},
 		)
-		if !reflect.DeepEqual(run.calls[1].request, want) {
-			t.Fatal("replacement request omitted or reordered pending inputs")
+		if len(run.calls) != 2 || !reflect.DeepEqual(run.calls[1].request, want) {
+			t.Fatal("follow-up request omitted or reordered the response and pending inputs")
 		}
 		run.update(t, 1, operation.StatusCompleted)
 		response := textResponse("Current response.")
@@ -146,7 +149,7 @@ func TestCoordinatorSteeringCommitsPendingSuffixBeforeNewResponse(t *testing.T) 
 		want.Input = append(want.Input, response.Output...)
 		want.Input = append(want.Input, llm.Item{Type: llm.ItemToolResult, Data: llm.ToolResult{CallID: "call-1", Output: []llm.ToolResultOutput{{Kind: llm.ToolResultText, Value: string(operation.StatusCompleted)}}}})
 		if len(run.calls) != 3 || !reflect.DeepEqual(run.calls[2].request, want) {
-			t.Fatal("new response did not land at the replacement request boundary")
+			t.Fatal("new response did not land at the follow-up request boundary")
 		}
 		run.input(t, stopInput(t, "stop", inbox.StopWhenIdle))
 		run.respond(t, 2, textResponse("Done."))

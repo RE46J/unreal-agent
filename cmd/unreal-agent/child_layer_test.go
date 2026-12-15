@@ -14,13 +14,53 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/opencodego"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
+	"github.com/unreallabsai/unreal-agent/harness/provider"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 )
 
-func TestChildRoleSelectionFollowsResolvedLayer(t *testing.T) {
+// childRoleFixture holds a Host, a parent Session and role settings whose
+// provider, model and effort differ per role, so a child's selection shows
+// which role it took.
+type childRoleFixture struct {
+	c      agentrunner.RuntimeConfig
+	scope  subagentModelScope
+	parent *host.Session
+	path   string
+}
+
+const (
+	workerModel     = "worker-model"
+	collectorModel2 = "collector-model"
+)
+
+// roleChoices are the fixture's role settings: lead on Codex, worker on
+// OpenCode Go and collector on Ollama, each with its own model and effort.
+func roleChoices() subagentModel {
+	saved := subagentModel{Version: 1, Provider: "openai-codex"}
+	saved.setRole("lead", subagentModelChoice{Provider: "openai-codex", Model: leadModel, Effort: "max"})
+	saved.setRole("worker", subagentModelChoice{Provider: opencodego.ProviderID, Model: workerModel, Effort: "high"})
+	saved.setRole("collector", subagentModelChoice{Provider: "ollama", Model: collectorModel2, Effort: "low"})
+	return saved
+}
+
+// roleSelection is what a start of this template must record: its own role's
+// settings, and the template's own effort when the role sets none.
+func roleSelection(name string) sessionstore.RuntimeSelection {
+	saved := roleChoices()
+	group := subagent.RoleGroup(name)
+	choice := saved.choice(group)
+	return sessionstore.RuntimeSelection{Version: 1, Provider: choice.Provider, Model: choice.Model, Effort: choice.Effort}
+}
+
+func newChildRoleFixture(t *testing.T) *childRoleFixture {
+	t.Helper()
 	cfg := codexServeConfiguration(t.TempDir(), "https://codex.invalid")
-	cfg.Providers = map[string]agentrunner.ProviderRuntime{opencodego.ProviderID: {Provider: openCodeGoRoute("deepseek-v4.1-flash")}}
+	cfg.Providers = map[string]agentrunner.ProviderRuntime{
+		opencodego.ProviderID: {Provider: openCodeGoRoute(workerModel)},
+		"ollama": {Provider: provider.Selection{Version: 1, Provider: "ollama", Model: provider.Model{ID: collectorModel2}, Endpoint: "http://127.0.0.1:11434",
+			Auth: credential.Reference{Method: credential.None}, Source: "test", MaxAttempts: 1}},
+	}
 	registry, err := registeredProviders(cfg.Runtime, cfg.Providers)
 	if err != nil {
 		t.Fatal(err)
@@ -32,9 +72,9 @@ func TestChildRoleSelectionFollowsResolvedLayer(t *testing.T) {
 		}),
 		Catalogs: map[string]func(context.Context) (modelcatalog.Catalog, error){},
 	}
-	for id, model := range map[string]string{"openai-codex": leadModel, opencodego.ProviderID: "deepseek-v4.1-flash"} {
+	for id, model := range map[string]string{"openai-codex": leadModel, opencodego.ProviderID: workerModel, "ollama": collectorModel2} {
 		c.Catalogs[id] = func(context.Context) (modelcatalog.Catalog, error) {
-			return modelcatalog.Catalog{Available: true, Authoritative: true, Models: []modelcatalog.Model{{ID: model, Efforts: []llm.ReasoningEffort{"low", "high", "max"}, DefaultEffort: "high"}}}, nil
+			return modelcatalog.Catalog{Available: true, Authoritative: true, Models: []modelcatalog.Model{{ID: model, Efforts: []llm.ReasoningEffort{"low", "medium", "high", "max"}, DefaultEffort: "medium"}}}, nil
 		}
 	}
 	build, raw, err := agentrunner.NewRuntimeFactory(c)
@@ -45,53 +85,73 @@ func TestChildRoleSelectionFollowsResolvedLayer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer h.Close()
+	t.Cleanup(func() { _ = h.Close() })
 	parent, err := h.Create(t.Context(), host.Options{ID: "parent", Configuration: raw, Policy: permission.Unrestricted()})
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "subagent-model.json")
-	saved := subagentModel{Version: 1, Provider: "openai-codex"}
-	saved.setRole("lead", subagentModelChoice{Provider: "openai-codex", Model: leadModel, Effort: "max"})
-	for _, role := range []string{"worker", "collector"} {
-		saved.setRole(role, subagentModelChoice{Provider: opencodego.ProviderID, Model: "deepseek-v4.1-flash", Effort: "max"})
-	}
-	if err := writeSubagentModel(path, saved); err != nil {
+	if err := writeSubagentModel(path, roleChoices()); err != nil {
 		t.Fatal(err)
 	}
-	scope := subagentModelScope{defaultFile: path, sessionDirectory: c.SessionDirectory}
+	return &childRoleFixture{c: c, scope: subagentModelScope{defaultFile: path, sessionDirectory: c.SessionDirectory}, parent: parent, path: path}
+}
+
+// childTemplateForRole is a start's template as the Host passes it: the
+// built-in template's own default model and effort.
+func (f *childRoleFixture) childTemplateForRole(t *testing.T, name string) subagent.Template {
+	t.Helper()
+	identity := f.c.Identity
+	identity.SystemPrompt = workerPrompt
+	if name == "collector" {
+		identity.SystemPrompt = collectorPrompt
+	} else if name == "lead" {
+		identity.SystemPrompt = leadPrompt
+	}
+	_, runtime, err := agentrunner.NewRuntimeFactory(agentrunner.RuntimeConfig{Identity: identity, Providers: f.c.Providers, SessionDirectory: f.c.SessionDirectory, Credentials: f.c.Credentials})
+	if err != nil {
+		t.Fatal(err)
+	}
+	model, effort := leadModel, leadEffort
+	if name == "collector" {
+		model, effort = collectorModel, collectorEffort
+	}
+	return subagent.Template{Workspace: identity.Workspace, Runtime: runtime, Policy: permission.Config{Tools: []string{"Finish"}},
+		Default: &subagent.RuntimeRequest{Provider: "openai-codex", Model: model, Effort: effort}}
+}
+
+// A worker or collector the main Session starts takes its own role's provider,
+// model and effort, while its layer still records the lead ancestry. A lead
+// template, a worker below a lead, and a per-start request keep their rules.
+func TestChildRoleSelectionFollowsResolvedLayer(t *testing.T) {
+	f := newChildRoleFixture(t)
 	for _, parentLayer := range []string{"main", "lead", "worker", "collector"} {
-		for _, name := range []string{"worker-low", "worker-max", "collector"} {
+		for _, name := range []string{"lead", "worker-low", "worker-max", "collector"} {
 			t.Run(parentLayer+"/"+name, func(t *testing.T) {
-				identity := cfg.Runtime
-				identity.SystemPrompt = workerPrompt
-				if name == "collector" {
-					identity.SystemPrompt = collectorPrompt
-				}
-				_, runtime, err := agentrunner.NewRuntimeFactory(agentrunner.RuntimeConfig{Identity: identity, Providers: registry, SessionDirectory: c.SessionDirectory, Credentials: c.Credentials})
+				base := f.childTemplateForRole(t, name)
+				resolve := childRuntimeResolverForLayer(f.c, f.scope, parentLayer)
+				chosen, err := resolve(t.Context(), f.parent, name, base, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
-				base := subagent.Template{Workspace: identity.Workspace, Runtime: runtime, Policy: permission.Config{Tools: []string{"Finish"}}, Default: &subagent.RuntimeRequest{Provider: "openai-codex", Model: collectorModel, Effort: "low"}}
-				resolve := childRuntimeResolverForLayer(c, scope, parentLayer, nil)
-				chosen, err := resolve(t.Context(), parent, name, base, nil)
-				if err != nil {
-					t.Fatal(err)
+				wantLayer := subagent.RoleGroup(name)
+				if parentLayer == "main" && wantLayer != "lead" {
+					wantLayer = "lead"
 				}
-				wantProvider, wantModel, wantLayer := opencodego.ProviderID, "deepseek-v4.1-flash", subagent.RoleGroup(name)
-				if parentLayer == "main" {
-					wantProvider, wantModel, wantLayer = "openai-codex", leadModel, "lead"
-				}
+				want := roleSelection(name)
 				selection := sessionstore.SelectionFromConfiguration(chosen.Runtime)
-				if chosen.Layer != wantLayer || selection == nil || selection.Provider != wantProvider || selection.Model != wantModel || selection.Effort != "max" {
-					t.Fatalf("layer=%q selection=%+v; want %s / %s / %s max", chosen.Layer, selection, wantLayer, wantProvider, wantModel)
+				if chosen.Layer != wantLayer || selection == nil || selection.Provider != want.Provider || selection.Model != want.Model || selection.Effort != want.Effort {
+					t.Fatalf("layer=%q selection=%+v; want %s / %s / %s / %s", chosen.Layer, selection, wantLayer, want.Provider, want.Model, want.Effort)
 				}
-				if err := childTemplateValidator(c)(base, chosen); err != nil {
-					t.Fatal("recorded layer/runtime rejected during replay", err)
+				// The lead's own template carries its workers; the others replay alone.
+				if name != "lead" {
+					if err := childTemplateValidator(f.c)(base, chosen); err != nil {
+						t.Fatal("recorded layer/runtime rejected during replay", err)
+					}
 				}
 				// Full per-start runtime requests keep their existing selection rules.
-				explicit := &subagent.RuntimeRequest{Provider: opencodego.ProviderID, Model: "deepseek-v4.1-flash", Effort: "low"}
-				chosen, err = resolve(t.Context(), parent, name, base, explicit)
+				explicit := &subagent.RuntimeRequest{Provider: opencodego.ProviderID, Model: workerModel, Effort: "low"}
+				chosen, err = resolve(t.Context(), f.parent, name, base, explicit)
 				selection = sessionstore.SelectionFromConfiguration(chosen.Runtime)
 				if err != nil || chosen.Layer != wantLayer || selection == nil || selection.Provider != explicit.Provider || selection.Model != explicit.Model || selection.Effort != explicit.Effort {
 					t.Fatalf("explicit request changed: %+v layer=%q err=%v", selection, chosen.Layer, err)
@@ -99,23 +159,9 @@ func TestChildRoleSelectionFollowsResolvedLayer(t *testing.T) {
 				// The optional layer does not invalidate old recorded configurations.
 				legacy := chosen
 				legacy.Layer = ""
-				if err := childTemplateValidator(c)(base, legacy); err != nil {
-					t.Fatal("legacy start rejected", err)
-				}
-				// An unavailable worker route must neither block a direct lead
-				// selection nor fall back to Codex below the lead.
-				unavailable := c
-				unavailable.Health = map[string]func(context.Context) error{opencodego.ProviderID: func(context.Context) error { return errors.New("worker disconnected") }}
-				resolved, err := childRuntimeResolverForLayer(unavailable, scope, parentLayer, nil)(t.Context(), parent, name, base, nil)
-				if parentLayer == "main" {
-					selection := sessionstore.SelectionFromConfiguration(resolved.Runtime)
-					if err != nil || selection == nil || selection.Provider != "openai-codex" || selection.Model != leadModel || selection.Effort != "max" {
-						t.Fatal("unavailable worker blocked a direct lead selection", selection, err)
-					}
-				} else {
-					var refusal *subagent.RuntimeError
-					if !errors.As(err, &refusal) || refusal.Code != "provider_unavailable" {
-						t.Fatal("unavailable child role fell back", err)
+				if name != "lead" {
+					if err := childTemplateValidator(f.c)(base, legacy); err != nil {
+						t.Fatal("legacy start rejected", err)
 					}
 				}
 				encoded, err := json.Marshal(chosen)
@@ -128,5 +174,37 @@ func TestChildRoleSelectionFollowsResolvedLayer(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An unavailable role route refuses the start instead of falling back to the
+// lead's or another connection, whoever starts the child.
+func TestChildRoleSelectionDoesNotFallBack(t *testing.T) {
+	f := newChildRoleFixture(t)
+	unavailable := f.c
+	unavailable.Health = map[string]func(context.Context) error{opencodego.ProviderID: func(context.Context) error { return errors.New("worker disconnected") }}
+	for _, parentLayer := range []string{"main", "lead"} {
+		base := f.childTemplateForRole(t, "worker-low")
+		_, err := childRuntimeResolverForLayer(unavailable, f.scope, parentLayer)(t.Context(), f.parent, "worker-low", base, nil)
+		var refusal *subagent.RuntimeError
+		if !errors.As(err, &refusal) || refusal.Code != "provider_unavailable" {
+			t.Fatalf("%s: an unavailable role fell back: %v", parentLayer, err)
+		}
+	}
+}
+
+// A built-in child with no role settings file keeps the template's own default
+// model and effort on the Session's connection.
+func TestBuiltinChildWithoutRoleSettingsKeepsTemplateDefault(t *testing.T) {
+	f := newChildRoleFixture(t)
+	base := f.childTemplateForRole(t, "worker-medium")
+	base.Default = &subagent.RuntimeRequest{Provider: "openai-codex", Model: leadModel, Effort: "medium"}
+	chosen, err := childRuntimeResolverForLayer(f.c, subagentModelScope{}, "main")(t.Context(), f.parent, "worker-medium", base, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selection := sessionstore.SelectionFromConfiguration(chosen.Runtime)
+	if selection == nil || selection.Provider != "openai-codex" || selection.Model != leadModel || selection.Effort != "medium" || chosen.Layer != "lead" {
+		t.Fatalf("built-in default changed: layer=%q selection=%+v", chosen.Layer, selection)
 	}
 }

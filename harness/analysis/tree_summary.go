@@ -23,7 +23,7 @@ import (
 // that the projection or the summary uses changes. TestNodeSummaryVersion
 // records a fingerprint of those types and a digest of a fixed tree's
 // summaries for each version, and fails until both are updated together.
-const summaryVersion = 1
+const summaryVersion = 3
 
 // frozenNode is the report input of a finished child, decoded from the
 // summary beside its archived record instead of replayed from that record.
@@ -313,8 +313,8 @@ type childStartSummary struct {
 }
 
 type reviewSummary struct {
-	Decision   string
-	Rejections int
+	Decision                  string
+	Rejections, Continuations int
 }
 
 type timingSummary struct{ Start, End time.Time }
@@ -427,7 +427,7 @@ func summarizeMetrics(m *sessionMetrics) metricsSummary {
 	}
 	s.Reviews = make(map[string]reviewSummary, len(m.reviews))
 	for handle, review := range m.reviews {
-		s.Reviews[handle] = reviewSummary{review.decision, review.rejections}
+		s.Reviews[handle] = reviewSummary{review.decision, review.rejections, review.continuations}
 	}
 	s.Times = make(map[operation.ID]timingSummary, len(m.times))
 	for id, times := range m.times {
@@ -495,7 +495,7 @@ func thawMetrics(s metricsSummary) *sessionMetrics {
 	}
 	m.reviews = make(map[string]reviewEvidence, len(s.Reviews))
 	for handle, review := range s.Reviews {
-		m.reviews[handle] = reviewEvidence{review.Decision, review.Rejections}
+		m.reviews[handle] = reviewEvidence{review.Decision, review.Rejections, review.Continuations}
 	}
 	m.times = make(map[operation.ID]operationTiming, len(s.Times))
 	for id, times := range s.Times {

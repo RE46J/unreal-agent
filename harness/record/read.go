@@ -19,6 +19,13 @@ type Query struct {
 	Text   string
 }
 
+// IncludesTime applies the same bounds to index entries and final matches.
+// Legacy checkpoints without timestamps only match an unbounded query.
+func (q Query) IncludesTime(at time.Time) bool {
+	return q.From.IsZero() && q.Before.IsZero() || !at.IsZero() &&
+		(q.From.IsZero() || !at.Before(q.From)) && (q.Before.IsZero() || at.Before(q.Before))
+}
+
 type Match struct {
 	Locator Locator
 	Kind    Kind

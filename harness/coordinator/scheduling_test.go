@@ -198,20 +198,19 @@ func TestCoordinatorRunDefersCompletionsUntilModelFinishes(t *testing.T) {
 						submitTestInput(t, inputs, externalEvent(t, 2, "steering", "summarize results"))
 						synctest.Wait()
 						synctest.Sleep(2 * slurpIdleTimeout)
-					} else {
-						first.response <- response
-						synctest.Wait()
-						synctest.Sleep(2 * slurpIdleTimeout)
+						if len(calls) != 1 || first.ctx.Err() != nil {
+							t.Fatal("steering canceled or overlapped the active request")
+						}
 					}
+					first.response <- response
+					synctest.Wait()
+					synctest.Sleep(2 * slurpIdleTimeout)
 					if len(calls) != 2 {
 						t.Fatalf("model requests = %d, want 2", len(calls))
 					}
 					next := calls[1]
 					assertCompletedResults(t, next.request, 3)
 					if steer {
-						if !errors.Is(first.ctx.Err(), context.Canceled) {
-							t.Fatal("steering did not cancel active model request")
-						}
 						last := next.request.Input[len(next.request.Input)-1]
 						if last.Type != llm.ItemMessage || last.Data.(llm.Message).Text != "summarize results" {
 							t.Fatalf("steering missing from request: %#v", next.request)
@@ -222,7 +221,7 @@ func TestCoordinatorRunDefersCompletionsUntilModelFinishes(t *testing.T) {
 					if len(calls) != 2 || len(store.appendedTurns) != 2 {
 						t.Fatalf("model requests = %d, turns = %d, want 2 each", len(calls), len(store.appendedTurns))
 					}
-					if !steer && !reflect.DeepEqual(store.appendedResponses[0].Response, response) {
+					if len(store.appendedResponses) != 2 || !reflect.DeepEqual(store.appendedResponses[0].Response, response) {
 						t.Fatalf("active model response was not preserved: %#v", store.appendedResponses)
 					}
 					cancel()

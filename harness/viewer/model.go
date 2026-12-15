@@ -34,7 +34,34 @@ type decodedChild struct {
 	err   error
 }
 
+type childAttempt struct {
+	id     operation.ID
+	rework uint64
+}
+
+// The edge keeps the original handle, even if the snapshot arrives in ID
+// order rather than in the order in which attempts were requested.
+func (p *projection) rememberAttempt(child Child, id operation.ID) {
+	if child.rework == 0 || p.attempts[child.handle].rework > child.rework {
+		return
+	}
+	if p.attempts == nil {
+		p.attempts = make(map[operation.ID]childAttempt)
+	}
+	p.attempts[child.handle] = childAttempt{id, child.rework}
+}
+
+func (p *projection) childStatus(handle operation.ID, status operation.Status) operation.Status {
+	if a, ok := p.attempts[handle]; ok {
+		if latest, exists := p.operations[a.id]; exists {
+			return latest.Status
+		}
+	}
+	return status
+}
+
 type projection struct {
+	attempts             map[operation.ID]childAttempt
 	compact              *childDisplay
 	children             map[operation.ID]decodedChild
 	view                 host.View
@@ -71,6 +98,10 @@ type projection struct {
 	managedPolicyMode    string
 	selection            *sessionstore.RuntimeSelection
 	observedModel        string
+	// oldModelHandles are the child start handles this Session's history
+	// records as started on a superseded model version under "all" (Job 4,
+	// section 5), keyed by handle so rows() can mark exactly those children.
+	oldModelHandles map[operation.ID]bool
 }
 type Model struct {
 	version  uint64
@@ -161,6 +192,7 @@ func (m *Model) setOperation(p *projection, op operation.Operation) bool {
 			selection.Binding = ""
 			child.Selection = &selection
 		}
+		p.rememberAttempt(child, op.ID)
 		decoded := decodedChild{child, ok, err}
 		childChanged = !reflect.DeepEqual(p.children[op.ID], decoded)
 		if ok || err != nil {
@@ -419,6 +451,17 @@ func (m *Model) observeItem(p *projection, item host.HistoryItem, keepRecent boo
 		if a := data.Activity; a != nil && a.Kind == "usage_limit_wait" {
 			p.usageWaitUntil = a.RetryAt
 		}
+		if data.Activity != nil && data.Activity.Kind == llm.ActivityModelVersionOld && data.Activity.VersionOld != nil && data.Activity.VersionOld.Handle != "" && !strings.HasSuffix(data.Activity.VersionOld.Source, "(lead)") {
+			// Job 4, section 5: this Session recorded one of its children as
+			// started on a superseded version. Remember the handle so the
+			// child's card can show the old mark from the record alone. A
+			// "role worker (lead)" note carries the lead's handle but is about
+			// a worker bound below it, so it does not mark the lead's card.
+			if p.oldModelHandles == nil {
+				p.oldModelHandles = map[operation.ID]bool{}
+			}
+			p.oldModelHandles[operation.ID(data.Activity.VersionOld.Handle)] = true
+		}
 		if data.Kind == sessionstore.HostContext && data.Context != nil && data.Context.Conversation != nil && data.Context.Conversation.Usage != nil {
 			addUsage(&p.usage, *data.Context.Conversation.Usage)
 		}
@@ -442,10 +485,12 @@ func (m *Model) observeItem(p *projection, item host.HistoryItem, keepRecent boo
 		clear(p.operations)
 		clear(p.unfinished)
 		clear(p.children)
+		clear(p.attempts)
 		p.operationRawCapacity = 0
 		p.managedPolicyMode = ""
 		p.selection = nil
 		p.observedModel = ""
+		clear(p.oldModelHandles)
 	case sessionstore.ModelResponse:
 		if data.Response.Model != "" {
 			p.observedModel = SafeText(data.Response.Model)
@@ -486,6 +531,9 @@ func (m *Model) observeItem(p *projection, item host.HistoryItem, keepRecent boo
 			}
 		}
 	case inbox.Input:
+		if peer, e := data.DecodePeerMessage(); e == nil && peer.Kind == "message" && peer.Rework != 0 {
+			p.finish, p.end = nil, nil
+		}
 		switch data.Kind {
 		case inbox.InputExternal:
 			var text string
@@ -698,15 +746,20 @@ func (m *Model) rows(now time.Time) []Row {
 				r.ParentID = parent
 				r.ParentRuntime = p.runtime
 				r.ParentOperationID = op.ID
-				r.ParentOperationStatus = op.Status
+				r.ParentOperationStatus = p.childStatus(op.ID, op.Status)
 				r.Label = child.Label
-				if terminal(op.Status) || p.runtime == RuntimeStopped {
+				if terminal(r.ParentOperationStatus) || p.runtime == RuntimeStopped {
 					r.ModelPhase = ""
 				}
 				if r.Selection == nil && child.Selection != nil {
 					copy := *child.Selection
 					copy.Binding = ""
 					r.Selection = &copy
+				}
+				// Job 4, section 5: the parent Session's own canonical
+				// history recorded this start handle as a kept old version.
+				if p.oldModelHandles[op.ID] {
+					r.OldModel = true
 				}
 
 				byID[child.ID] = r

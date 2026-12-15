@@ -23,7 +23,7 @@ import (
 
 func TestModelRefreshRegistersNewlyAuthenticatedProviderInRunningHost(t *testing.T) {
 	f, cli := normalFixture(t, true, false)
-	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		before, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.providers", ID: id})
 		if err != nil {
 			t.Fatal(err)
@@ -105,7 +105,7 @@ func TestModelRefreshRegistersNewlyAuthenticatedProviderInRunningHost(t *testing
 func TestClaudeCodeUpdateWaitCatalogRecoversOnRefresh(t *testing.T) {
 	f, cli := normalFixture(t, true, true)
 	l := launcher{start: f.start, choose: func([]string) (string, error) { return claudeagent.ProviderID, nil }}
-	l.attach = func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l.attach = func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		query := modelRequest{Action: "model.catalog", ID: id, Provider: claudeagent.ProviderID, Refresh: true}
 		before, err := c.Inspect(ctx, id, 0, 128)
 		if err != nil {
@@ -163,7 +163,7 @@ func TestUnavailableStartupGuidanceHasCommandsAndNoInternalCodes(t *testing.T) {
 
 func TestModelRefreshAddsCodexAfterClaudeOnlyStartup(t *testing.T) {
 	f, cli := normalFixture(t, false, true)
-	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		writeCodexAuth(t, filepath.Join(os.Getenv("HOME"), ".codex", "auth.json"), "synthetic-later-token", "synthetic-account")
 		out, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.catalog", ID: id, Provider: "openai-codex", Refresh: true})
 		if err != nil || out.Catalog == nil || !out.Catalog.Available {

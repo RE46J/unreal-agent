@@ -6,6 +6,7 @@ import (
 
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
+	"github.com/unreallabsai/unreal-agent/harness/tool"
 )
 
 type submitted struct{ specs []operation.Spec }
@@ -81,6 +82,50 @@ func TestLongResultKeepsHeadAndTail(t *testing.T) {
 	text := got.Output[0].Value
 	if !strings.HasPrefix(text, "HEAD") || !strings.HasSuffix(text, "TAIL") || !strings.Contains(text, "bytes truncated") {
 		t.Fatalf("bounded result lost its head, tail or marker: %d chars", len(text))
+	}
+}
+
+// Each CLI's translator names that CLI and its record tool in its messages;
+// Claude Code's stay as they were.
+func TestMessagesNameTheCLI(t *testing.T) {
+	copilot := func(results *Results) *Translator { return NewFor(results, "Copilot CLI", tool.CopilotCLIName) }
+	failed := NewResults()
+	failed.Put("call_claude", Result{IsError: true})
+	failed.Put("call_copilot", Result{IsError: true})
+	for _, c := range []struct {
+		translator *Translator
+		call       llm.ToolCall
+		want       string
+	}{
+		{New(NewResults()), llm.ToolCall{CallID: "a", Arguments: `{}`}, "claude_code call has no tool name"},
+		{New(NewResults()), llm.ToolCall{CallID: "a", Arguments: `{"tool":"Read"}`}, "Claude Code reported no result for this call"},
+		{New(nil), llm.ToolCall{CallID: "a", Arguments: `{"tool":"Read"}`}, "Claude Code results are not recorded in this session"},
+		{New(failed), llm.ToolCall{CallID: "call_claude", Arguments: `{"tool":"Bash"}`}, "Claude Code reported that the call failed"},
+		{copilot(NewResults()), llm.ToolCall{CallID: "a", Arguments: `{}`}, "copilot_cli call has no tool name"},
+		{copilot(NewResults()), llm.ToolCall{CallID: "a", Arguments: `{"tool":"view"}`}, "Copilot CLI reported no result for this call"},
+		{copilot(nil), llm.ToolCall{CallID: "a", Arguments: `{"tool":"view"}`}, "Copilot CLI results are not recorded in this session"},
+		{copilot(failed), llm.ToolCall{CallID: "call_copilot", Arguments: `{"tool":"bash"}`}, "Copilot CLI reported that the call failed"},
+	} {
+		if status := c.translator.Translate(&submitted{}, c.call); status.Error != c.want {
+			t.Errorf("%s: error %q, want %q", c.call.Arguments, status.Error, c.want)
+		}
+	}
+	for translator, want := range map[*Translator]string{New(nil): `claude_code call "x" has 0 operations, want 1`, copilot(nil): `copilot_cli call "x" has 0 operations, want 1`} {
+		if _, err := translator.TranslateResult("x", tool.CallStatus{}, nil); err == nil || err.Error() != want {
+			t.Errorf("error %v, want %s", err, want)
+		}
+	}
+	// A Copilot CLI call becomes the same value receipt as a Claude Code one.
+	results := NewResults()
+	results.Put("call_1", Result{Content: "Created file /w/new.txt with 5 characters", WrittenPaths: []string{"/w/new.txt"}})
+	ctx := &submitted{}
+	status := copilot(results).Translate(ctx, llm.ToolCall{CallID: "call_1", Name: tool.CopilotCLIName, Arguments: `{"tool":"create","input":{"path":"/w/new.txt"}}`})
+	if status.Error != "" || len(ctx.specs) != 1 {
+		t.Fatalf("status=%+v specs=%d", status, len(ctx.specs))
+	}
+	canonical, err := decode(completed(ctx.specs[0]))
+	if err != nil || canonical.Tool != "create" || canonical.Content != "Created file /w/new.txt with 5 characters" || !canonical.Complete {
+		t.Fatalf("canonical=%+v err=%v", canonical, err)
 	}
 }
 

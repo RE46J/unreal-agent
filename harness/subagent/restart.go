@@ -19,7 +19,7 @@ import (
 // when its process dies. Never infer death merely from missing Finish or age.
 func (m *Manager) RetainOperation(ctx context.Context, op operation.Operation) (bool, error) {
 	p, err := DecodePlan(op)
-	if err != nil || p.Action != "start" {
+	if err != nil || p.Action != "start" && p.Action != "continue" {
 		return false, nil
 	}
 	if resumableStart(op) && m.usage != nil {
@@ -36,7 +36,7 @@ func (m *Manager) RetainOperation(ctx context.Context, op operation.Operation) (
 	// readers still open the untouched canonical record explicitly by ID.
 	if terminalStatus(op.Status) {
 		entry, err := store.ArchiveIndex(p.ChildID)
-		if err == nil && !entry.Pending && entry.ParentID == p.ParentID && entry.OperationID == op.ID {
+		if err == nil && !entry.Pending && entry.ParentID == p.ParentID && entry.OperationID == p.ChildHandle(op.ID) {
 			return false, nil
 		}
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -80,7 +80,7 @@ func (m *Manager) recordOrphanEnd(ctx context.Context, store *localfile.Store, i
 	if err != nil {
 		return nil, err
 	}
-	if view.Configuration != nil && (view.Configuration.ParentID != p.ParentID || view.Configuration.OperationID != id) {
+	if view.Configuration != nil && (view.Configuration.ParentID != p.ParentID || view.Configuration.OperationID != p.ChildHandle(id)) {
 		return &view, nil
 	}
 	if view.Finish == nil && view.End == nil {
@@ -106,14 +106,14 @@ func (m *Manager) watchRecovered(ctx context.Context, j *job, p Plan, state *ope
 		return operation.StatusFailed, err
 	}
 	ticker := time.NewTicker(time.Second)
-	defer m.checkChildUsage(ctx, p, id, nil)
+	defer m.checkChildUsage(ctx, p, p.ChildHandle(id), nil)
 	defer ticker.Stop()
 	var previous os.FileInfo
 	var view ChildView
 	finished := func(view ChildView) (operation.Status, error) {
 		var handle Handle
 		_ = json.Unmarshal(state.Handle, &handle)
-		handle.Version, handle.ParentID, handle.ChildID, handle.OperationID = 1, p.ParentID, p.ChildID, id
+		handle.Version, handle.ParentID, handle.ChildID, handle.OperationID = 1, p.ParentID, p.ChildID, p.ChildHandle(id)
 		handle.Finish, handle.FinishLocator, handle.Started = view.Finish, view.FinishLocator, true
 		if view.Configuration != nil {
 			handle.Brief = view.Configuration.Brief
@@ -135,7 +135,7 @@ func (m *Manager) watchRecovered(ctx context.Context, j *job, p Plan, state *ope
 			}
 			previous = info
 		}
-		if view.Finish != nil {
+		if view.Finish != nil && view.Finish.Rework == p.Rework {
 			return finished(view)
 		}
 		lock, err := store.AcquireWriter(p.ChildID)
@@ -155,7 +155,7 @@ func (m *Manager) watchRecovered(ctx context.Context, j *job, p Plan, state *ope
 			view, recordErr := m.recordOrphanEnd(ctx, store, id, p)
 			err = recordErr
 			err = errors.Join(err, lock.Close())
-			if err == nil && view != nil && view.Finish != nil {
+			if err == nil && view != nil && view.Finish != nil && view.Finish.Rework == p.Rework {
 				return finished(*view)
 			}
 			return operation.StatusCanceled, err
@@ -167,7 +167,7 @@ func (m *Manager) watchRecovered(ctx context.Context, j *job, p Plan, state *ope
 		case <-ctx.Done():
 			return operation.StatusCanceled, context.Cause(ctx)
 		case <-ticker.C:
-			m.checkChildUsage(ctx, p, id, nil)
+			m.checkChildUsage(ctx, p, p.ChildHandle(id), nil)
 		}
 	}
 }
@@ -178,7 +178,7 @@ func resumableStart(op operation.Operation) bool {
 
 func (m *Manager) retainQueuedWork(ctx context.Context, op operation.Operation) (bool, error) {
 	p, err := DecodePlan(op)
-	if err != nil || p.Action != "start" || !resumableStart(op) || m.usage == nil {
+	if err != nil || p.Action != "start" && p.Action != "continue" || !resumableStart(op) || m.usage == nil {
 		return false, nil
 	}
 	queued, _ := m.usage.isQueued(ctx, p.ParentID, op.ID, usageRestart)

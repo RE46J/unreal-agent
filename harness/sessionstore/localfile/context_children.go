@@ -27,6 +27,7 @@ type childBrief struct {
 }
 
 type childPlan struct {
+	Rework                                            uint64
 	Action, ParentID, Template, Handle, Text, Request string
 	Allow                                             bool
 	Configuration                                     *struct{ Runtime jsontext.Value }
@@ -121,6 +122,10 @@ func (o *contextObserver) child(handle string, p childPlan) contextstate.Child {
 	if child, ok := o.currentChild(handle); ok {
 		return child
 	}
+	return newContextChild(handle, p)
+}
+
+func newContextChild(handle string, p childPlan) contextstate.Child {
 	child := contextstate.Child{Handle: handle, Template: p.Template, State: contextstate.ChildRunning}
 	if p.Configuration != nil {
 		if selection := sessionstore.SelectionFromConfiguration(p.Configuration.Runtime); selection != nil {
@@ -156,6 +161,7 @@ func (o *contextObserver) reviewChild(review sessionstore.ChildReview) {
 		child.Accept = contextstate.AcceptRejected
 	}
 	child.LastEvent = o.source
+	child.ReviewedBy = review.By
 	o.add(contextstate.ChildChanged, child.Handle, contextstate.ChildUpdate{Child: child, Why: review.Reason})
 }
 
@@ -169,7 +175,14 @@ func (o *contextObserver) childInput(input inbox.Input, p inbox.PeerMessage) {
 	}
 	switch p.Kind {
 	case "ended":
-		o.queueChildReports(o.reports.ObservePeer(p), true, input.Deferred)
+		delivered := o.reports.ObservePeer(p)
+		if len(delivered) > 0 && p.Attempt != "" {
+			delivered[0] = operation.ID(p.Handle)
+		}
+		o.queueChildReports(delivered, true, input.Deferred)
+		if p.AutoAccepted {
+			o.idleDone(p)
+		}
 	case "progress", "ready":
 		o.recent("child_"+p.Kind, p.Text, p.Handle, "P1")
 	case "message":
@@ -186,6 +199,22 @@ func (o *contextObserver) childInput(input inbox.Input, p inbox.PeerMessage) {
 			o.saveChild(child, childCancellation{})
 		}
 	}
+}
+
+// idleDone leaves the parent a line to read with its next request. The notice
+// itself may be deferred or delivered; either way the row stays until the
+// parent's response acknowledges the report.
+func (o *contextObserver) idleDone(p inbox.PeerMessage) {
+	var title string
+	if plan, _, ok := o.childStartPlan(operation.ID(p.Handle)); ok {
+		title = firstContextLine(plan.Brief.Title)
+		if title == "" {
+			title = firstContextLine(plan.Text)
+		}
+	}
+	o.add(contextstate.IdleDoneAdded, p.Handle, contextstate.IdleDone{
+		Handle: p.Handle, Title: title, Line: firstContextLine(p.Text), Report: p.ReportLocator,
+	}, p.ReportLocator)
 }
 
 func (o *contextObserver) queueChildReports(handles []operation.ID, peer, deferred bool) {
@@ -253,7 +282,7 @@ func (o *contextObserver) acknowledgeChildReports(response sessionstore.ModelRes
 }
 
 func (o *contextObserver) operationIntent(op operation.Operation) {
-	if op.ToolName != "SubagentSend" {
+	if op.ToolName != "SubagentSend" && op.ToolName != "SubagentStart" {
 		return
 	}
 	state, err := operation.DecodeRemoteJobState(op)
@@ -261,7 +290,23 @@ func (o *contextObserver) operationIntent(op operation.Operation) {
 		return
 	}
 	p, ok := decodeChildPlan(state)
-	if !ok || p.Action != "send" || p.ParentID != o.id() {
+	if !ok || p.ParentID != o.id() {
+		return
+	}
+	if p.Action == "continue" && op.Status == operation.StatusReady {
+		start, _, owned := o.childStartPlan(operation.ID(p.Handle))
+		if !owned {
+			return
+		}
+		child := newContextChild(p.Handle, start)
+		child.Rework, child.LastEvent = p.Rework, o.source
+		delete(o.facts.PendingReports, operation.ID(p.Handle))
+		delete(o.facts.DeferredReports, operation.ID(p.Handle))
+		delete(o.facts.OfferedReports, operation.ID(p.Handle))
+		o.add(contextstate.ChildChanged, p.Handle, contextstate.ChildUpdate{Child: child, Reopened: true})
+		return
+	}
+	if p.Action != "send" {
 		return
 	}
 	if o.facts.Replies == nil {
@@ -311,7 +356,7 @@ func (o *contextObserver) childOperation(op operation.Operation, previous operat
 	if p.ParentID != o.id() && p.Action != "parent" {
 		return
 	}
-	if p.Action == "start" {
+	if p.Action == "start" || p.Action == "continue" {
 		o.childCheckpoint(op, previous, state, p)
 		return
 	}
@@ -377,9 +422,17 @@ func (o *contextObserver) childCheckpoint(op operation.Operation, previous opera
 		return
 	}
 	handle := string(op.ID)
+	if p.Action == "continue" {
+		handle = p.Handle
+	}
 	child := o.child(handle, p)
+	child.Rework = p.Rework
 	if wire.Brief != nil {
-		setChildBrief(&child, wire.Brief.Fields, p.Text)
+		task := p.Text
+		if p.Action == "continue" {
+			task = child.Title
+		}
+		setChildBrief(&child, wire.Brief.Fields, task)
 	}
 	o.childApprovals(handle, wire.Approvals, ended)
 	if !ended {

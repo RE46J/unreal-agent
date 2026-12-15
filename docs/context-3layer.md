@@ -41,7 +41,7 @@ The first rebuild can occur as soon as the complete input reaches W, including t
 
 The rebuilt input targets `max(1, floor(PostRebuildRatio × min(W, input budget)))` tokens. Long tool outputs and assistant messages can be excerpted to reach the target. This fit preserves incoming messages verbatim. Excerpted items keep head and tail text with L3 locators, or an omission marker and locator at zero allowance. If the required minimum exceeds the target, it can use the remaining input budget. The hard input budget can require excerpts of incoming messages as well. Typed images retain their bodies. If the smallest projection still exceeds the input budget, the request fails before inference with the header, L2, and tail measurements.
 
-After a rebuild, an estimated W tokens of growth triggers the next size-based rebuild. An input budget overflow or a header change can trigger one sooner. A provider overflow immediately rebuilds the window and retries the request once. Within a window, new entries append in recorded order. Large text tool results display a head and tail excerpt with locators for the original streams or receipt. Native image results retain their typed bodies. For a large source, `RecordShow` can return a byte range or page that fits the configured excerpt size.
+After a rebuild, W reported tokens of growth triggers the next size-based rebuild. W counts the growth the provider reports, not this builder's estimate: a Session learns its provider's ratio of reported to estimated tokens from completed requests and converts the growth before comparing it with W, so W means the same on every provider. Before a Session has measured its provider the ratio is 1 and the estimate alone decides, as before. An input budget overflow or a header change can trigger one sooner. A provider overflow immediately rebuilds the window and retries the request once. Within a window, new entries append in recorded order. Large text tool results display a head and tail excerpt with locators for the original streams or receipt. Native image results retain their typed bodies. For a large source, `RecordShow` can return a byte range or page that fits the configured excerpt size.
 
 The `window_boundary` record stores the causes, snapshot sequence, retained range, before and after input token counts, and whether the required minimum exceeded the target. The counts identify the estimator and whether the prior input used measured prefix usage. The first following Turn links to that boundary, and its response records cache read and write counts when reported. A fitted boundary records `Fit: excerpted`, the input budget, original required input and tail sizes, the fitted character allowance and the last unit it covers. Reopening from a restore checkpoint reuses the recorded L2 copy, tail and excerpt rules.
 
@@ -49,14 +49,20 @@ These keys are under `Context` in `runtime.json`.
 
 | Key | Default | Purpose |
 | --- | --- | --- |
-| `WindowThresholdTokens` | `200000` | Positive W for the first rebuild and growth between rebuilds. |
+| `WindowThresholdTokens` | `200000` | Positive W for the first rebuild and for the growth between rebuilds, in the tokens the provider reports. |
 | `PostRebuildRatio` | `0.5` | Fraction of W for the rebuilt input, strictly between 0 and 1. |
 | `L2TargetTokens` | `5000` | Token budget for the state copy within the rebuild target. Source-backed entries that exceed the budget remain available in L3. |
 | `RecentEventCount` | `0` | Use events since the previous boundary. At the first boundary, use events since the start of the active human request. A positive value selects the latest N for the copy. The full event history remains available. |
 | `ToolOutputExcerptChars` | `0` | Use the existing tool display allowance. A positive value sets the combined head and tail size in Unicode characters for each text part. |
 | `CacheRewarmMinutes` | `0` | Optional interval recorded for the PR7 cache comparison. Runtime requests remain driven by normal Session activity. |
 
-Use `Context.Routes` to override these keys and `InputBudget`, `FallbackWindow`, `ResponseReserve`, or `ProtocolReserve` for specific provider IDs. A child first inherits the common settings, then applies the settings for the provider of its current selection, then applies `Context.Routes.<provider>.Roles.<role>` for its resolved role (`lead`, `worker`, or `collector`). The main Session uses the common and provider settings. Omitted fields inherit their previous values. Every effective policy must keep `L2TargetTokens` within the rebuild target computed from W and the ratio. The builder further caps L2 when the model's input budget or request header leaves less room.
+Use `Context.Roles` to override these keys for a child role on every provider, and `Context.Routes` to override them plus `InputBudget`, `FallbackWindow`, `ResponseReserve`, or `ProtocolReserve` for specific provider IDs.
+
+A child resolves its policy in this order: the common settings, then `Context.Roles.<role>`, then the settings for the provider of its current selection, then `Context.Routes.<provider>.Roles.<role>`. `<role>` is the role fixed at start: `lead`, `worker`, or `collector`. The main Session has no role and uses the common and provider settings.
+
+A child role has its own default, before any `Context.Roles` or `Context.Routes` entry: W 170,000 with a ratio of 50,000 / 170,000. Its rebuild therefore keeps about 50,000 reported tokens, and the next one starts after another 170,000 reported tokens, so its reported input before a rebuild is about 220,000. This default applies to every provider, so a child does not size its windows by the provider it runs on. The main Session keeps W 200,000 with a ratio of 0.5. An entry you write in `Context.Roles` or `Context.Routes` overrides the default field by field, and a provider or provider role entry wins over the common role entry. The first rebuild still happens when the whole input reaches W.
+
+Omitted fields inherit their previous values. Every effective policy must keep `L2TargetTokens` within the rebuild target computed from W and the ratio. The builder further caps L2 when the model's input budget or request header leaves less room.
 
 For example, merge this `Context` object into the Host's runtime configuration.
 
@@ -66,6 +72,9 @@ For example, merge this `Context` object into the Host's runtime configuration.
     "WindowThresholdTokens": 200000,
     "PostRebuildRatio": 0.5,
     "L2TargetTokens": 5000,
+    "Roles": {
+      "lead": {"WindowThresholdTokens": 160000}
+    },
     "Routes": {
       "claude": {"WindowThresholdTokens": 180000, "PostRebuildRatio": 0.6},
       "opencode-go": {
@@ -105,7 +114,9 @@ Responses providers use the native tool names. A Claude Code main uses the Host'
 
 | CLI after `unreal-agent` | Native tool | What it records |
 | --- | --- | --- |
-| `state show` | `StateShow` | Return the current state, including open question IDs and evidence locators. |
+| `state show` | `StateShow` | Return the current state, including open question IDs and evidence locators. The default view is unchanged. |
+| `state show --summary` | `StateShow({"summary":true})` | Return current counts, active and pending steps, and a link to the full state. |
+| `state show --section plan` | `StateShow({"section":"plan"})` | Return one top-level field. `section` takes precedence over `summary`. |
 | `state decide TEXT [--why TEXT]` | `StateDecide` | Record a decision and optional evidence, alternatives, and related IDs. |
 | `state plan ID --text TEXT [--status STATUS]` | `StatePlan` | Add or update a step. Position, owner, dependencies, and decision IDs can be set explicitly. |
 | `state rule add EXCERPT --source LOCATOR` | `StateRuleAdd` | Keep an exact quote from the specified user message. |
@@ -113,6 +124,8 @@ Responses providers use the native tool names. A Claude Code main uses the Host'
 | `state question TEXT [--id ID] [--source LOCATOR]` | `StateQuestion` | Record a note about a question. Send the question in the visible reply. The source can link an existing assistant record. |
 | `state answer ID --source LOCATOR` | `StateAnswer` | Link the open question to the user message that answers it and settle the wait. |
 | `state import SESSION --sessions DIR` | (CLI only) | Replay another Session's record read-only and copy its current rules, decisions, open plan steps and open questions into this Session's L2. IDs gain the source Session's name as a prefix; locators keep naming the source Session. Repeating an import leaves the state unchanged. |
+
+Native `StateShow` also accepts `max_output_length` in characters. Its shorter views link to the exact Operation state; the CLI links to current L2 (`rec:SESSION/context/state`). On native `read`, `grep` and `glob`, `summary:true` omits bodies and returns revisions or `captured_matches` with a locator. `RecordShow` can retrieve the full captured result, not data beyond the requested ranges or existing collection limits. Check `truncated` before treating a count as exhaustive.
 
 `state question answer` is also accepted. The CLI can take multiline text from stdin with `-`. Use `--help` after a command for its flags.
 

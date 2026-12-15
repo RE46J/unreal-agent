@@ -54,7 +54,11 @@ func (m *Manager) inspectChildren(ctx context.Context, p Plan) (string, error) {
 			}
 			line := fmt.Sprintf("%s · %s · %s · %s", row.Handle, row.State, row.UsageText(), row.Title)
 			if p.Action != "list" {
-				if op, ok := m.config.Owner.Operation(row.Handle); ok {
+				attempt, rework := m.config.Owner.ChildAttempt(row.Handle)
+				if rework > 0 {
+					line += fmt.Sprintf(" · rework %d", rework)
+				}
+				if op, ok := m.config.Owner.Operation(attempt); ok {
 					if handle, err := DecodeHandle(op); err == nil {
 						if handle.Finish != nil {
 							line += "\n" + handle.Finish.Result.Summary

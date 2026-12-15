@@ -71,8 +71,12 @@ func TestChildProgressWaitsForNextParentTurn(t *testing.T) {
 							t.Fatalf("next turn must contain progress once: %s", request)
 						}
 					}
-					if run.current.backgroundTurn != (wake != "user") {
-						t.Fatal("incorrect turn origin")
+					wantExternals := 1
+					if wake == "user" {
+						wantExternals++
+					}
+					if run.current.turnExternals != wantExternals {
+						t.Fatalf("turn includes %d human inputs, want %d", run.current.turnExternals, wantExternals)
 					}
 					run.respond(t, 1, textResponse("reviewed"))
 					if run.modelCallCount() != 2 || run.current.pendingInputs() != 0 {

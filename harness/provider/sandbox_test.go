@@ -63,7 +63,7 @@ func TestDockerSandboxOAuthProxyAndPerRequestValidation(t *testing.T) {
 		}
 		if reject.Load() {
 			w.WriteHeader(401)
-			io.WriteString(w, `{"error":{"message":"private-dummy","code":"private-dummy"}}`)
+			io.WriteString(w, `{"error":{"message":"dummy rejection","code":"private-dummy"}}`)
 			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -103,7 +103,8 @@ func TestDockerSandboxOAuthProxyAndPerRequestValidation(t *testing.T) {
 	reject.Store(true)
 	_, err = client.Respond(ctx, request, llm.RequestOptions{})
 	var failure *Error
-	if !errors.As(err, &failure) || failure.Code != "unauthenticated" || requests.Load() != 2 || strings.Contains(err.Error(), "private-dummy") {
+	// A 4xx keeps the provider's message; its code never shows.
+	if !errors.As(err, &failure) || failure.Code != "unauthenticated" || requests.Load() != 2 || strings.Contains(err.Error(), "private-dummy") || !strings.Contains(err.Error(), `message="dummy rejection"`) {
 		t.Fatal("401 was retried, leaked, or lost its safe type", err)
 	}
 	if err = os.WriteFile(source.AuthFile, []byte(`{"OPENAI_API_KEY":"sk-private-dummy"}`), 0644); err != nil {
@@ -188,6 +189,8 @@ func TestDockerSandboxForwardProxyProviderErrorsAreSafe(t *testing.T) {
 				}
 			} else if !errors.As(err, &failure) || failure.Code != test.code || strings.Contains(err.Error(), "private-fixture") || strings.Contains(err.Error(), openaicodex.SandboxAccessSentinel) {
 				t.Fatal("provider error lost its safe closed type")
+			} else if kept := strings.Contains(err.Error(), `message="fixture-response"`); kept != (test.status >= 400) {
+				t.Fatal("only a 4xx keeps the provider's message", err)
 			}
 			expected := int32(1)
 			if test.code == "proxy_unavailable" {

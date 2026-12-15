@@ -97,6 +97,7 @@ func (c *indexedChild) read(ctx context.Context, store *localfile.Store, id sess
 		if op.Type == operation.TypeRemoteJob {
 			reinterpreted(1)
 			child, ok, err := DecodeSubagent(id, op)
+			c.p.rememberAttempt(child, op.ID)
 			if child.Selection != nil {
 				child.Selection.Binding = ""
 			}
@@ -123,7 +124,7 @@ func (c *indexedChild) visible(id session.ID, owner *host.Session, path []sessio
 	out := childDisplay{Row: childDisplayModel.base(id, &c.p, time.Time{})}
 	for _, op := range out.Row.Operations {
 		if edge, ok := c.p.children[op.ID]; ok {
-			e := childDisplayEdge{Handle: op.ID, Status: op.Status, Child: edge.child}
+			e := childDisplayEdge{Handle: op.ID, Status: c.p.childStatus(op.ID, op.Status), Child: edge.child}
 			if edge.err != nil {
 				e.Error = edge.err.Error()
 			}

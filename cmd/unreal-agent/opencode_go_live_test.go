@@ -57,7 +57,7 @@ func TestLiveOpenCodeGoThroughHost(t *testing.T) {
 	}
 	store := filepath.Join(home, ".local", "state", "unreal-agent", "credentials")
 	f, cli := normalFixture(t, true, true)
-	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID) error {
+	l := launcher{start: f.start, attach: func(ctx context.Context, c *gateway.Client, id session.ID, _ string) error {
 		out, err := modelExchange(ctx, c.Extension, modelRequest{Action: "model.catalog", ID: id, Provider: opencodego.ProviderID, Refresh: true})
 		if err != nil || out.Catalog == nil || !out.Catalog.Available {
 			t.Fatal("real model list", err)

@@ -29,6 +29,7 @@ type HostRecord struct {
 	ChildReview         *ChildReview                  `json:",omitzero"`
 	Artifact            *ArtifactRecord               `json:",omitzero"`
 	Approval            *permission.Approval          `json:",omitzero"`
+	Reply               *Reply                        `json:",omitzero"`
 }
 
 const HostChildReview = "child_review"
@@ -36,12 +37,51 @@ const HostApproval = "approval"
 
 // ChildReview is a parent's optional assessment. It never changes the child's
 // outcome, permissions or scheduling. InputID makes transport retries idempotent.
+// By is empty for the parent and "harness" for the check that accepted a
+// child's work without waking the parent.
 type ChildReview struct {
 	InputID  inbox.ID
 	Handle   string
 	ChildID  string
 	Decision string
+	By       string `json:",omitzero"`
 	Reason   string `json:",omitzero"`
+}
+
+// ReviewByHarness marks an assessment the harness recorded itself.
+const ReviewByHarness = "harness"
+
+const HostReply = "reply"
+
+// ReplyClassAnswer is a reply-path answer to the user's question.
+const ReplyClassAnswer = "answer"
+
+// ReplyClassForward is a request the reply path passed to the working path.
+const ReplyClassForward = "forward"
+
+// ReplyClassStopMain stops only the coordinator's current work.
+const ReplyClassStopMain = "stop:main"
+
+// ReplyClassStopMainSub stops the coordinator and its children.
+const ReplyClassStopMainSub = "stop:main+sub"
+
+// Reply is one completed forked reply to a deferred user input. It is written
+// only after the reply path produced an answer; a failed reply path writes
+// nothing and the working path reads the input as usual. InputID ties the
+// record to the user input it answered. Class is one of answer, forward,
+// stop:main or stop:main+sub. Text is the answer shown to the user, without
+// the classification tag line. FirstTextMS is the forked call's time to its
+// first text, TotalMS its whole duration, and Usage whatever the provider
+// reported (nil when it reported nothing).
+type Reply struct {
+	InputID     inbox.ID
+	Class       string
+	Text        string
+	Model       string              `json:",omitzero"`
+	Effort      llm.ReasoningEffort `json:",omitzero"`
+	FirstTextMS int64               `json:",omitzero"`
+	TotalMS     int64               `json:",omitzero"`
+	Usage       *llm.Usage          `json:",omitzero"`
 }
 
 const HostEnded = "ended"
@@ -86,8 +126,19 @@ func (r HostRecord) Validate() error {
 		return r.Artifact.Validate()
 	case HostChildReview:
 		v := r.ChildReview
-		if v == nil || v.InputID == "" || v.Handle == "" || v.ChildID == "" || (v.Decision != "accept" && v.Decision != "reject") {
+		if v == nil || v.InputID == "" || v.Handle == "" || v.ChildID == "" || (v.Decision != "accept" && v.Decision != "reject") || (v.By != "" && v.By != ReviewByHarness) {
 			return fmt.Errorf("invalid child review")
+		}
+		return nil
+	case HostReply:
+		v := r.Reply
+		if v == nil || v.InputID == "" {
+			return fmt.Errorf("invalid reply")
+		}
+		switch v.Class {
+		case ReplyClassAnswer, ReplyClassForward, ReplyClassStopMain, ReplyClassStopMainSub:
+		default:
+			return fmt.Errorf("invalid reply class %q", v.Class)
 		}
 		return nil
 	case HostEnded:

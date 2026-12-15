@@ -18,29 +18,10 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/subagent/reporting"
 )
 
-// This projection deliberately contains only canonical lineage and control
-// fields. Host owns storage lifecycle; subagent owns execution and full plans.
-type archivePlan struct {
-	Version  uint32
-	Action   string
-	ParentID session.ID
-	ChildID  session.ID
-	Handle   operation.ID
-	Request  string
-}
+type archivePlan = identity.Plan
 
 func childArchivePlan(op operation.Operation) (archivePlan, bool) {
-	state, err := operation.DecodeRemoteJobState(op)
-	if err != nil {
-		return archivePlan{}, false
-	}
-	return decodeArchivePlan(state.Plan)
-}
-
-func decodeArchivePlan(plan operation.RemoteJobPlan) (archivePlan, bool) {
-	var p archivePlan
-	ok := plan.Type == "subagent" && plan.Version == 1 && json.Unmarshal(plan.Data, &p) == nil && p.Version == 1
-	return p, ok
+	return identity.OperationPlan(op)
 }
 
 // Parent messages carry a canonical kind, never a prose heuristic. A decision
@@ -49,10 +30,32 @@ func decodeArchivePlan(plan operation.RemoteJobPlan) (archivePlan, bool) {
 // Replay uses the first durable answer intent and the child's receipt, so an old
 // receipt cannot answer a later question merely by appearing later on disk.
 type childArchiveProjection struct {
+	attempts  map[operation.ID]childAttempt
 	seen      map[operation.ID]bool
 	pending   map[operation.ID][]operation.ID
 	starts    map[operation.ID]archiveStart
 	approvals map[operation.ID]archivePlan
+}
+
+type childAttempt struct {
+	id     operation.ID
+	rework uint64
+}
+
+// ChildAttempt maps the stable handle to its latest command, never mutating
+// the original start or an earlier receipt. Restore can replay out of order.
+func (s *Session) ChildAttempt(handle operation.ID) (operation.ID, uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unload, err := s.loadStopped(context.Background())
+	if err != nil {
+		return handle, 0
+	}
+	defer unload()
+	if a, ok := s.childArchive.attempts[handle]; ok {
+		return a.id, a.rework
+	}
+	return handle, 0
 }
 
 type archiveStart struct {
@@ -98,21 +101,37 @@ func (a *childArchiveProjection) observeItem(item sessionstore.Item) {
 }
 
 func (a *childArchiveProjection) observeOperation(op operation.Operation) {
-	delete(a.starts, op.ID)
 	delete(a.approvals, op.ID)
-	if !terminal(op.Status) || op.Type != operation.TypeRemoteJob {
+	if op.Type != operation.TypeRemoteJob {
 		return
 	}
 	state, err := operation.DecodeRemoteJobState(op)
 	if err != nil {
 		return
 	}
-	p, ok := decodeArchivePlan(state.Plan)
+	p, ok := identity.DecodePlan(state.Plan)
 	if !ok {
 		return
 	}
 	switch p.Action {
-	case "start":
+	case "start", "continue":
+		id := op.ID
+		if p.Action == "continue" {
+			id = p.Handle
+		}
+		if prior := a.attempts[id]; prior.rework > p.Rework {
+			return
+		}
+		if p.Action == "continue" {
+			if a.attempts == nil {
+				a.attempts = make(map[operation.ID]childAttempt)
+			}
+			a.attempts[id] = childAttempt{op.ID, p.Rework}
+		}
+		delete(a.starts, id)
+		if !terminal(op.Status) {
+			return
+		}
 		var handle struct{ Approvals []struct{ ID string } }
 		if len(state.Handle) > 0 && json.Unmarshal(state.Handle, &handle) != nil {
 			return
@@ -124,7 +143,7 @@ func (a *childArchiveProjection) observeOperation(op operation.Operation) {
 		if a.starts == nil {
 			a.starts = make(map[operation.ID]archiveStart)
 		}
-		a.starts[op.ID] = start
+		a.starts[id] = start
 	case "approve":
 		if op.Status == operation.StatusCompleted {
 			if a.approvals == nil {
@@ -137,10 +156,14 @@ func (a *childArchiveProjection) observeOperation(op operation.Operation) {
 
 // Caller holds the parent's writer ownership and stable canonical projection.
 // retry is true only for eligible children whose executor has not drained yet.
-func (a *childArchiveProjection) archiveSettledChildren(ctx context.Context, store *localfile.Store, parent session.ID, reports *reporting.AnalysisIndex, archived map[operation.ID]bool) (retry bool, result error) {
+func (a *childArchiveProjection) archiveSettledChildren(ctx context.Context, store *localfile.Store, parent session.ID, reports *reporting.AnalysisIndex, archived map[operation.ID]bool) (retry bool, settled []session.ID, result error) {
 	for id, start := range a.starts {
 		p := start.plan
-		if archived[id] || !reports.Has(id) || p.ParentID != parent {
+		receipt := id
+		if latest, ok := a.attempts[id]; ok {
+			receipt = latest.id
+		}
+		if archived[id] || !reports.Has(receipt) || p.ParentID != parent {
 			continue
 		}
 		child := identity.ChildID(parent, id)
@@ -148,6 +171,16 @@ func (a *childArchiveProjection) archiveSettledChildren(ctx context.Context, sto
 			continue
 		}
 		if entry, err := store.ArchiveIndex(child); err == nil && !entry.Pending {
+			if p.Action == "continue" && entry.Rework < p.Rework {
+				if err := store.UpdateArchivedChild(ctx, entry, start.status, p.Rework); errors.Is(err, localfile.ErrWriterOwned) {
+					retry = true
+					continue
+				} else if err != nil {
+					result = errors.Join(result, err)
+					continue
+				}
+				settled = append(settled, child)
+			}
 			archived[id] = true
 			continue
 		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -195,18 +228,19 @@ func (a *childArchiveProjection) archiveSettledChildren(ctx context.Context, sto
 				continue
 			}
 		}
-		moved, err := store.ArchiveChild(ctx, localfile.ArchiveEntry{ChildID: child, ParentID: parent, OperationID: id, Status: start.status})
+		moved, err := store.ArchiveChild(ctx, localfile.ArchiveEntry{ChildID: child, ParentID: parent, OperationID: id, Status: start.status, Rework: p.Rework})
 		if errors.Is(err, fs.ErrNotExist) {
 			continue // A rejected/failed start can have no child record.
 		}
 		result = errors.Join(result, err)
 		if moved {
+			settled = append(settled, child)
 			archived[id] = true
 		} else if err == nil {
 			retry = true
 		}
 	}
-	return retry, result
+	return retry, settled, result
 }
 
 func (s *Session) wakeChildArchive() {
@@ -218,11 +252,14 @@ func (s *Session) wakeChildArchive() {
 
 func (s *Session) archiveChildren(ctx context.Context) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.archivedChildren == nil {
 		s.archivedChildren = make(map[operation.ID]bool)
 	}
-	retry, err := s.childArchive.archiveSettledChildren(ctx, s.store, s.ID, &s.childReports, s.archivedChildren)
+	retry, settled, err := s.childArchive.archiveSettledChildren(ctx, s.store, s.ID, &s.childReports, s.archivedChildren)
+	s.mu.Unlock()
+	// Compression must not hold the parent Session mutex. Finish a committed
+	// move even if shutdown cancels the archive loop just after settlement.
+	err = errors.Join(err, compressSettled(context.WithoutCancel(ctx), s.store, settled))
 	if err != nil && ctx.Err() == nil {
 		slog.WarnContext(ctx, "archive settled children", "session", s.ID, "error", err)
 	}
@@ -267,7 +304,18 @@ func archiveStoppedParent(ctx context.Context, store *localfile.Store, parent se
 		reports.ObserveOperation(op)
 		archive.observeOperation(op)
 	}
-	return archive.archiveSettledChildren(ctx, store, parent, &reports, make(map[operation.ID]bool))
+	retry, settled, err := archive.archiveSettledChildren(ctx, store, parent, &reports, make(map[operation.ID]bool))
+	return retry, errors.Join(err, compressSettled(ctx, store, settled))
+}
+
+func compressSettled(ctx context.Context, store *localfile.Store, ids []session.ID) error {
+	var result error
+	for _, id := range ids {
+		if err := store.CompressArchive(ctx, id); err != nil && !errors.Is(err, localfile.ErrWriterOwned) {
+			result = errors.Join(result, err)
+		}
+	}
+	return result
 }
 
 // A stopped parent has no Session loop to observe its child's lease release.

@@ -35,6 +35,39 @@ func (translator *fixedTranslator) TranslateResult(
 	return translator.result, nil
 }
 
+// The claude_code and copilot_cli records are listed with the static tools but
+// never offered to a model, and resolve in history only when configured.
+func TestRecordToolsAreListedNotOffered(t *testing.T) {
+	names := StaticNames()
+	if len(names) < 2 || names[len(names)-2] != ClaudeCodeName || names[len(names)-1] != CopilotCLIName {
+		t.Fatalf("static names end with %v", names)
+	}
+	for _, definition := range NewRegistry(StaticTranslators{}, names...).StaticDefinitions() {
+		if definition.Tool.Name == ClaudeCodeName || definition.Tool.Name == CopilotCLIName {
+			t.Fatalf("record tool %s is offered to a model", definition.Tool.Name)
+		}
+	}
+	copilot := &fixedTranslator{}
+	configured := NewRegistry(StaticTranslators{CopilotCLI: copilot}, CopilotCLIName)
+	if got, exists := configured.Resolve(CopilotCLIName); !exists || got != copilot {
+		t.Fatalf("resolve copilot_cli = (%#v, %t)", got, exists)
+	}
+	if got, exists := ResolveHistory(configured, CopilotCLIName); !exists || got != copilot {
+		t.Fatalf("history copilot_cli = (%#v, %t)", got, exists)
+	}
+	if _, exists := ResolveHistory(configured, ClaudeCodeName); exists {
+		t.Fatal("an unconfigured claude_code record resolves in history")
+	}
+	unconfigured := NewRegistry(StaticTranslators{}, CopilotCLIName)
+	got, exists := unconfigured.Resolve(CopilotCLIName)
+	if !exists || got.Translate(nil, llm.ToolCall{}).Error != `static tool "copilot_cli" is not configured` {
+		t.Fatalf("unconfigured copilot_cli = (%#v, %t)", got, exists)
+	}
+	if _, exists := ResolveHistory(unconfigured, CopilotCLIName); exists {
+		t.Fatal("an unconfigured copilot_cli record resolves in history")
+	}
+}
+
 func TestRegistryHasFixedDefinitionsAndInjectedTranslators(t *testing.T) {
 	translators := StaticTranslators{
 		Bash:      &fixedTranslator{},

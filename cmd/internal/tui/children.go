@@ -403,7 +403,7 @@ func childRail(s Snapshot, u UIState, l layout, height int) []line {
 	if u.cache != nil {
 		snapshot.cards, snapshot.beads = u.cache.workCards(s, u)
 	} else {
-		snapshot.cards, snapshot.beads = buildWorkCards(s, u.Viewer, u.Now)
+		snapshot.cards, snapshot.beads = buildWorkCards(s, u.Viewer, u.Now, u.displayNames, u.displayRouteMarks)
 	}
 	out, _, _ := workCardPane(snapshot, u, l.rail, height-len(detail), true)
 	return append(out, detail...)

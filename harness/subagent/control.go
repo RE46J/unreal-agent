@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/v2"
 	"fmt"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
@@ -47,6 +48,53 @@ func validateControl(owner *host.Session, r ControlRequest) (operation.Operation
 	}
 	return operation.Operation{}, fmt.Errorf("child ownership mismatch")
 }
+
+// ContinuationPlan binds the request to an ended attempt. Only the durable
+// start can supply the template, runtime, brief and capabilities.
+func ContinuationPlan(owner *host.Session, handle operation.ID, text string) (Plan, error) {
+	if owner == nil {
+		return Plan{}, fmt.Errorf("child owner unavailable")
+	}
+	start, ok := owner.Operation(handle)
+	p, err := DecodePlan(start)
+	if !ok || err != nil || p.Action != "start" || p.ParentID != owner.ID {
+		return Plan{}, fmt.Errorf("child ownership mismatch")
+	}
+	id, rework := owner.ChildAttempt(handle)
+	current, ok := owner.Operation(id)
+	if !ok || !terminalStatus(current.Status) {
+		return Plan{}, fmt.Errorf("child is running; use subagent send %s", handle)
+	}
+	next := Plan{Version: 1, Action: "continue", ParentID: owner.ID, Handle: handle, Text: text, Rework: rework + 1, Notify: true}
+	return next, next.Validate()
+}
+
+func ContinueChild(ctx context.Context, owner *host.Session, r ControlRequest) (host.Receipt, error) {
+	if _, err := validateControl(owner, r); err != nil {
+		return host.Receipt{}, err
+	}
+	if old, ok := owner.OperationIntent(r.InputID); ok {
+		var spec operation.Spec
+		if old.ToolName != "SubagentStart" || json.Unmarshal(old.Spec, &spec) != nil {
+			return host.Receipt{}, host.ErrConflict
+		}
+		p, err := DecodePlan(operation.Operation{ID: operation.ID(old.OperationID), Type: spec.Type, Version: spec.Version, State: spec.State, MaxOutputLength: spec.MaxOutputLength})
+		if err != nil || p.Action != "continue" || p.Text != r.Text || p.Handle != r.OperationID {
+			return host.Receipt{}, host.ErrConflict
+		}
+		return owner.SubmitOperation(ctx, r.ParentGeneration, r.InputID, operation.ID(old.OperationID), old.ToolName, spec)
+	}
+	plan, err := ContinuationPlan(owner, r.OperationID, r.Text)
+	if err != nil {
+		return host.Receipt{}, err
+	}
+	spec, err := NewSpec(plan)
+	if err != nil {
+		return host.Receipt{}, err
+	}
+	return owner.SubmitOperation(ctx, r.ParentGeneration, r.InputID, StartOperationID(owner.ID, r.InputID), "SubagentStart", spec)
+}
+
 func SteerChild(ctx context.Context, owner *host.Session, r ControlRequest) (host.Receipt, error) {
 	if _, err := validateControl(owner, r); err != nil {
 		return host.Receipt{}, err
@@ -91,7 +139,10 @@ func ResumeChild(ctx context.Context, owner *host.Session, r ControlRequest) err
 	if err = context.Cause(ctx); err != nil {
 		return err
 	}
-	if op.Status == operation.StatusCompleted || op.Status == operation.StatusCanceled || op.Status == operation.StatusFailed {
+	if attempt, n := owner.ChildAttempt(r.OperationID); n != 0 {
+		op, _ = owner.Operation(attempt)
+	}
+	if terminalStatus(op.Status) {
 		return fmt.Errorf("terminal child cannot be resumed")
 	}
 	// No dispatch is necessary: the owning Coordinator already owns this op.

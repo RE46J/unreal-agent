@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"sync"
 
 	"github.com/unreallabsai/unreal-agent/harness/operation"
@@ -17,7 +16,7 @@ import (
 // It owns no decoded history; callers close it when done.
 type HistoryPrefix struct {
 	mu        sync.RWMutex
-	file      *os.File
+	file      RecordFile
 	size      int64
 	last      sessionstore.Sequence
 	items     []int64
@@ -87,7 +86,7 @@ func (s *Store) ReadStoppedHistory(ctx context.Context, snapshot sessionstore.Sn
 
 // replayStoppedPrefix leaves its descriptor open on success so the indexed
 // reader can use the same inode even if the path is subsequently replaced.
-func (s *Store) replayStoppedPrefix(ctx context.Context, snapshot sessionstore.Snapshot, size int64, index *restoreIndex) (_ storedState, _ *os.File, err error) {
+func (s *Store) replayStoppedPrefix(ctx context.Context, snapshot sessionstore.Snapshot, size int64, index *restoreIndex) (_ storedState, _ RecordFile, err error) {
 	if err := context.Cause(ctx); err != nil {
 		return storedState{}, nil, err
 	}
@@ -208,7 +207,7 @@ func (s *Store) readIndexedOperation(sessionID session.ID, id operation.ID, size
 }
 
 type indexedRecordReader struct {
-	file      *os.File
+	file      RecordFile
 	size      int64
 	items     []int64
 	inherited sessionstore.Sequence
@@ -216,7 +215,7 @@ type indexedRecordReader struct {
 	next      int64
 }
 
-func newIndexedRecordReader(file *os.File, size int64, items []int64, inherited sessionstore.Sequence) indexedRecordReader {
+func newIndexedRecordReader(file RecordFile, size int64, items []int64, inherited sessionstore.Sequence) indexedRecordReader {
 	return indexedRecordReader{file: file, size: size, items: items, inherited: inherited, input: bufio.NewReader(nil), next: -1}
 }
 

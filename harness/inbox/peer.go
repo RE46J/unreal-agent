@@ -32,6 +32,12 @@ type PeerMessage struct {
 	// from historical text that sometimes bundled several child reports.
 	ReportIncluded bool           `json:",omitzero"`
 	ReportLocator  record.Locator `json:",omitzero"`
+	// Attempt identifies the distinct continuation receipt on an ended notice.
+	Attempt string `json:",omitzero"`
+	Rework  uint64 `json:",omitzero"` // explicit continuation, or its ended notice
+	// AutoAccepted marks an ended notice whose work the harness checked and
+	// accepted itself, so reading it needs no turn of its own.
+	AutoAccepted bool `json:",omitzero"`
 }
 
 func (p PeerMessage) Validate() error {
@@ -43,6 +49,9 @@ func (p PeerMessage) Validate() error {
 		if err != nil || p.Kind != "ended" || a.Kind != record.ChildReport || a.Session != p.Sender || a.Handle != p.Handle {
 			return fmt.Errorf("invalid peer report locator")
 		}
+	}
+	if p.AutoAccepted && p.Kind != "ended" {
+		return fmt.Errorf("invalid peer auto-accepted notice")
 	}
 	return nil
 }

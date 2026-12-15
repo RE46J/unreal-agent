@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -14,13 +15,86 @@ import (
 // BriefFields are the optional facts supplied by the delegating agent.
 // Text (including any paths and commands) is kept as supplied.
 type BriefFields struct {
-	BudgetSteps        int    `json:"budget_steps,omitzero"`
-	Title              string `json:"title,omitzero"`
-	Purpose            string `json:"purpose,omitzero"`
-	Inputs             string `json:"inputs,omitzero"`
-	Outputs            string `json:"outputs,omitzero"`
-	Verification       string `json:"verification,omitzero"`
-	AcceptanceCriteria string `json:"acceptance_criteria,omitzero"`
+	BudgetSteps        int          `json:"budget_steps,omitzero"`
+	Title              string       `json:"title,omitzero"`
+	Purpose            string       `json:"purpose,omitzero"`
+	Inputs             string       `json:"inputs,omitzero"`
+	Outputs            string       `json:"outputs,omitzero"`
+	Verification       string       `json:"verification,omitzero"`
+	AcceptanceCriteria string       `json:"acceptance_criteria,omitzero"`
+	MachineCheck       MachineCheck `json:"machine_check,omitzero"`
+}
+
+// MachineCheck is what the harness checks when the child ends: the command it
+// runs in the work root, and the globs of the files the child may change.
+// A value, not a pointer or slice, keeps a resent brief comparable with ==.
+type MachineCheck struct {
+	Command string `json:"command,omitzero"`
+	Paths   string `json:"paths,omitzero"`
+}
+
+// Set reports whether the parent supplied a machine check.
+func (c MachineCheck) Set() bool { return c != MachineCheck{} }
+
+// Globs are the allowed paths, separated by commas or newlines.
+func (c MachineCheck) Globs() []string {
+	var globs []string
+	for _, field := range strings.FieldsFunc(c.Paths, func(r rune) bool { return r == ',' || r == '\n' }) {
+		if glob := strings.TrimSpace(field); glob != "" {
+			globs = append(globs, glob)
+		}
+	}
+	return globs
+}
+
+// Validate checks the shape of a supplied machine check. The check itself runs
+// when the child ends; this only rejects a brief the harness cannot use.
+func (c MachineCheck) Validate() error {
+	if !c.Set() {
+		return nil
+	}
+	if strings.TrimSpace(c.Command) == "" {
+		return fmt.Errorf("machine_check.command is required")
+	}
+	if strings.ContainsRune(c.Command, 0) {
+		return fmt.Errorf("machine_check.command contains NUL")
+	}
+	globs := c.Globs()
+	if len(globs) == 0 {
+		return fmt.Errorf("machine_check.paths requires at least one glob")
+	}
+	for _, glob := range globs {
+		if err := validateGlob(glob); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// validateGlob accepts path.Match patterns relative to the work root. Every
+// level is a pattern, so a segment may be a literal path component or a match.
+func validateGlob(glob string) error {
+	if strings.ContainsRune(glob, 0) {
+		return fmt.Errorf("machine_check.paths %q contains NUL", glob)
+	}
+	if strings.ContainsRune(glob, '\\') {
+		return fmt.Errorf("machine_check.paths %q uses \\; separate path levels with /", glob)
+	}
+	if strings.HasPrefix(glob, "/") {
+		return fmt.Errorf("machine_check.paths %q is absolute; use a path relative to the work root", glob)
+	}
+	clean := path.Clean(glob)
+	for segment := range strings.SplitSeq(clean, "/") {
+		if segment == ".." {
+			return fmt.Errorf("machine_check.paths %q leaves the work root", glob)
+		}
+	}
+	for segment := range strings.SplitSeq(clean, "/") {
+		if _, err := path.Match(segment, ""); err != nil {
+			return fmt.Errorf("machine_check.paths %q is not a valid pattern", glob)
+		}
+	}
+	return nil
 }
 
 // DelegationBrief records the launch conditions once. Neither displaying nor
@@ -145,6 +219,11 @@ func (b DelegationBrief) fields() []briefField {
 	}
 	if b.Fields.BudgetSteps > 0 {
 		fields = append(fields, briefField{"budget_steps", "Q6", fmt.Sprintf("%d model calls across this Session and all its children. Tell your parent before exceeding it.", b.Fields.BudgetSteps)})
+	}
+	if check := b.Fields.MachineCheck; check.Set() {
+		fields = append(fields, briefField{"machine_check", "Q6", "Command: " + check.Command + "\n" +
+			"Allowed paths: " + strings.Join(check.Globs(), ", ") + "\n" +
+			"After you finish, the harness runs this command in the work root and checks that every file you changed matches an allowed path and that no test was removed or skipped."})
 	}
 	return fields
 }

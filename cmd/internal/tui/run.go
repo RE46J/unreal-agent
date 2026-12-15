@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -66,6 +67,9 @@ type Config struct {
 	Command             func(context.Context, string) (string, bool)
 	ModelCatalog        func(context.Context) (modelcatalog.Catalog, error)
 	RefreshModelCatalog func(context.Context) (modelcatalog.Catalog, error)
+	// ModelVersions shows (value "") or sets (value "latest"/"all") the
+	// model-versions.json switch behind /model versions.
+	ModelVersions       func(context.Context, string) (value, path, problem string, err error)
 	SelectModel         func(context.Context, string, uint64, sessionstore.RuntimeSelection) error
 	ProviderCatalogs    func(context.Context) ([]modelcatalog.Provider, error)
 	ProviderCatalog     func(context.Context, string, bool) (modelcatalog.Catalog, error)
@@ -81,6 +85,10 @@ type Config struct {
 	// OpenCodeGoKeyCommand is the shell command /login shows for saving the
 	// OpenCode Go key; empty shows only the guidance.
 	OpenCodeGoKeyCommand string
+	// DisplayFile is display.json, holding short model display names for the
+	// work cards (see display.go). Empty means display names apply only for
+	// this run and are not saved.
+	DisplayFile string
 	// title is shared with Terminal, which restores it when Run could not.
 	title *terminalTitle
 }
@@ -204,7 +212,8 @@ func Run(ctx context.Context, c Config) error {
 	defer func() { cancel(); <-watchDone }()
 	var editor Editor
 	defer editor.Clear()
-	u := UIState{cache: &bodyCache{measureMemory: memory != nil}, View: ViewSplit}
+	display := loadDisplay(c.DisplayFile)
+	u := UIState{cache: &bodyCache{measureMemory: memory != nil}, View: ViewSplit, displayNames: display.config.ModelNames, displayRouteMarks: display.config.RouteMarks, splitConfig: display.config}
 	if c.InitialView != "" {
 		u.View = c.InitialView
 	}
@@ -1193,6 +1202,35 @@ func Run(ctx context.Context, c Config) error {
 			}
 			line = command
 			parts := strings.Fields(line)
+			switch joined := strings.Join(parts[:min(3, len(parts))], " "); {
+			case joined == "/model versions" || joined == "/model versions latest" || joined == "/model versions all":
+				want := ""
+				if len(parts) == 3 {
+					want = parts[2]
+				}
+				if want != "" && want != "latest" && want != "all" {
+					notice("usage: /model versions [latest | all]", "warning")
+					continue
+				}
+				start("model versions", func(ctx context.Context) commandResult {
+					if c.ModelVersions == nil {
+						return commandResult{text: "model versions unavailable in this host", kind: "warning"}
+					}
+					value, path, problem, err := c.ModelVersions(ctx, want)
+					if err != nil {
+						return commandResult{text: err.Error(), kind: "error"}
+					}
+					text := "model versions: " + value
+					if path != "" {
+						text += " (" + path + ")"
+					}
+					if problem != "" {
+						text += "\nmodel-versions.json が読めません（latest として扱います）: " + problem
+					}
+					return commandResult{text: text}
+				})
+				continue
+			}
 			switch parts[0] {
 			case "/permissions":
 				if len(parts) != 1 {
@@ -1215,6 +1253,145 @@ func Run(ctx context.Context, c Config) error {
 					continue
 				}
 				u.View, u.Sheet, u.Picker = chosen, nil, nil
+				previousWidth = -1
+			case "/display":
+				if c.DisplayFile != "" {
+					display = loadDisplay(c.DisplayFile)
+					u.displayNames = display.config.ModelNames
+					u.displayRouteMarks = display.config.RouteMarks
+					u.splitConfig = display.config
+				}
+				if len(parts) == 1 {
+					u.Sheet = &Sheet{Title: "display", Lines: display.lines(c.DisplayFile, frame.Width)}
+					continue
+				}
+				if parts[1] == "width" || parts[1] == "chat" || parts[1] == "gap" || parts[1] == "work" {
+					kind := parts[1]
+					if kind == "width" {
+						kind = "work"
+					}
+					lo, hi := splitPartRange(kind)
+					usage := fmt.Sprintf("usage: /display %s N|+|-|%s", parts[1], map[string]string{"chat": "auto|default", "gap": "auto", "work": "auto|default"}[kind])
+					if len(parts) != 3 {
+						notice(usage, "warning")
+						continue
+					}
+					fits := func() bool {
+						_, _, _, fb := resolveSplitWidths(frame.Width, display.config)
+						return !fb
+					}
+					apply := func(changed string, err error) {
+						u.splitConfig = display.config
+						if err != nil {
+							notice(err.Error(), "warning")
+							return
+						}
+						if !fits() {
+							notice(changed+": この画面の幅では入らないので既定の幅で表示します", "warning")
+						} else {
+							notice(changed, "")
+						}
+						previousWidth = -1
+					}
+					switch parts[2] {
+					case "auto":
+						changed, err := display.setSplitAuto(c.DisplayFile, kind, frame.Width, frame.View == ViewSplit)
+						apply(changed, err)
+					case "default":
+						if kind == "gap" {
+							notice(usage, "warning")
+							continue
+						}
+						changed, err := display.setSplitDefault(c.DisplayFile, kind)
+						apply(changed, err)
+					case "+", "-":
+						if frame.View != ViewSplit {
+							notice(kind+" can only be adjusted in Split view", "warning")
+							continue
+						}
+						actualChat, actualGap, actualWork, _ := resolveSplitWidths(frame.Width, display.config)
+						actual := map[string]int{"chat": actualChat, "gap": actualGap, "work": actualWork}[kind]
+						target := actual + 4
+						if parts[2] == "-" {
+							target = actual - 4
+						}
+						if parts[2] == "+" && target > hi {
+							notice(fmt.Sprintf("cannot widen %s further (maximum %d)", kind, hi), "warning")
+							continue
+						}
+						if target < lo {
+							target = lo
+						}
+						if target > hi {
+							target = hi
+						}
+						if target == actual {
+							if parts[2] == "-" {
+								notice(fmt.Sprintf("cannot narrow %s further", kind), "warning")
+							} else {
+								notice(fmt.Sprintf("cannot widen %s further on this screen", kind), "warning")
+							}
+							continue
+						}
+						changed, err := display.setSplitColumns(c.DisplayFile, kind, target)
+						apply(changed, err)
+					default:
+						n, err := strconv.Atoi(parts[2])
+						if err != nil || n < lo || n > hi {
+							notice(fmt.Sprintf("display %s must be an integer from %d to %d", kind, lo, hi), "warning")
+							continue
+						}
+						changed, err := display.setSplitColumns(c.DisplayFile, kind, n)
+						apply(changed, err)
+					}
+					continue
+				}
+				if parts[1] == "route" {
+					if len(parts) < 3 || len(parts) > 4 {
+						notice("usage: /display route PROVIDER [MARK]", "warning")
+						continue
+					}
+					mark := ""
+					if len(parts) == 4 {
+						mark = parts[3]
+						if msg := displayRouteErr(mark); msg != "" {
+							notice(msg, "warning")
+							continue
+						}
+					}
+					changed, err := display.setRouteMark(c.DisplayFile, parts[2], mark)
+					u.displayNames = display.config.ModelNames
+					u.displayRouteMarks = display.config.RouteMarks
+					u.splitConfig = display.config
+					if err != nil {
+						notice(err.Error(), "warning")
+						continue
+					}
+					notice(changed, "")
+					previousWidth = -1
+					continue
+				}
+				if parts[1] != "name" || len(parts) < 3 || len(parts) > 4 {
+					notice("usage: /display name MODEL [NAME]", "warning")
+					continue
+				}
+				name := ""
+				if len(parts) == 4 {
+					name = parts[3]
+					if msg := displayNameErr(name); msg != "" {
+						notice(msg, "warning")
+						continue
+					}
+				}
+				changed, err := display.setModelName(c.DisplayFile, parts[2], name)
+				u.displayNames = display.config.ModelNames
+				u.displayRouteMarks = display.config.RouteMarks
+				u.splitConfig = display.config
+				if err != nil {
+					notice(err.Error(), "warning")
+					continue
+				}
+				notice(changed, "")
 				previousWidth = -1
 			case "/export":
 				if len(parts) > 2 || len(parts) == 2 && parts[1] != "last" && parts[1] != "all" && parts[1] != "pick" {

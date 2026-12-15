@@ -41,7 +41,7 @@ func backgroundTurn(s Snapshot) bool {
 		case "you":
 			return false
 		case "peer", "child":
-			if !quietPeerKind(s.Entries[i].PeerKind) {
+			if !quietPeerKind(s.Entries[i].PeerKind) && !s.Entries[i].PeerQuiet {
 				return true
 			}
 		}

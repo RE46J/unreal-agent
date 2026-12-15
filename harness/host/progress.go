@@ -2,6 +2,7 @@ package host
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -72,6 +73,24 @@ type progressAdapter struct {
 }
 
 func (a *progressAdapter) RequiresFullToolBatch() bool { return llm.RequiresToolBatch(a.next) }
+
+// Reply passes the forked call through with the Session's current
+// conversation state filled in: it is not a canonical turn, so it publishes
+// no progress and records no conversation state.
+func (a *progressAdapter) Reply(ctx context.Context, req llm.ReplyRequest) (llm.ReplyResult, error) {
+	s := a.session
+	s.mu.Lock()
+	if !s.running || ctx.Err() != nil {
+		s.mu.Unlock()
+		return llm.ReplyResult{}, errors.ErrUnsupported
+	}
+	req.Options.ConversationTokens, req.Options.ConversationBindings = s.conversationStateLocked()
+	s.mu.Unlock()
+	if replier, ok := a.next.(llm.Replier); ok {
+		return replier.Reply(ctx, req)
+	}
+	return llm.ReplyResult{}, errors.ErrUnsupported
+}
 
 // ModelBusy reports whether a model call of this Session is in flight, and
 // a channel that closes when that changes.

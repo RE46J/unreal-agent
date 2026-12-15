@@ -426,7 +426,11 @@ func (store *Store) publishInitialState(state storedState) error {
 	if err != nil {
 		return err
 	}
-	if err := publishFile(store.directory, store.sessionPath(state.Snapshot.Session.ID), encoded); err != nil {
+	// A second replacement can reuse the first log's inode. Do not let a
+	// saved prefix from that generation look like an append to the new log.
+	path := store.sessionPath(state.Snapshot.Session.ID)
+	_ = os.Remove(path + recordIndexSuffix)
+	if err := publishFile(store.directory, path, encoded); err != nil {
 		store.evictCachedWriteState(state.Snapshot.Session.ID)
 		return err
 	}
@@ -483,6 +487,14 @@ func (store *Store) append(
 	if err != nil {
 		store.evictCachedWriteState(id)
 		return err
+	}
+	// A continuation already owns the writer lease. Materialize an archived
+	// gzip only on the first write, never for observation or a lease probe.
+	if path != store.sessionPath(id) {
+		if err := restoreForAppend(path); err != nil {
+			store.evictCachedWriteState(id)
+			return err
+		}
 	}
 	if err := appendFile(path, committedSize, encoded); err != nil {
 		store.evictCachedWriteState(id)

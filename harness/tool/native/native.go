@@ -98,8 +98,37 @@ func (t translator) TranslateResult(id string, status tool.CallStatus, operation
 			if result.Version != files.Version {
 				return llm.ToolResult{}, operation.ErrUnsupported
 			}
-			// This bounded typed payload never comes from truncated TerminalResult.
-			text = string(files.EncodeResult(result))
+			// Summarize only the display copy. RecordShow reads the original
+			// Handle, including all captured ranges and match context.
+			var view struct {
+				Summary bool `json:"summary"`
+			}
+			if result.Locator != "" {
+				if err := json.Unmarshal(state.Plan.Data, &view); err != nil {
+					return llm.ToolResult{}, err
+				}
+			}
+			if view.Summary {
+				var captured *int
+				if t.action == "grep" || t.action == "glob" {
+					captured = new(len(result.Matches))
+				}
+				result.Content, result.Matches = "", nil
+				for i := range result.Files {
+					result.Files[i].Ranges = nil
+				}
+				data, err := json.Marshal(struct {
+					files.Result
+					Summary  bool `json:"summary"`
+					Captured *int `json:"captured_matches,omitzero"`
+				}{result, true, captured})
+				if err != nil {
+					return llm.ToolResult{}, err
+				}
+				text = string(data)
+			} else {
+				text = string(files.EncodeResult(result))
+			}
 		}
 	}
 	return llm.ToolResult{CallID: id, Output: []llm.ToolResultOutput{{Kind: llm.ToolResultText, Value: text}}}, nil

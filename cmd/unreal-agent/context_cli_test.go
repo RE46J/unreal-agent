@@ -121,6 +121,19 @@ func TestContextCLIRoundTripInReadOnly(t *testing.T) {
 	if err := json.Unmarshal([]byte(run("state", "show")), &state); err != nil {
 		t.Fatal(err)
 	}
+	for _, check := range []struct{ flag, section, want string }{
+		{"--summary", "", `"decisions": 1`},
+		{"--section", "plan", `"section": "plan"`},
+	} {
+		args := []string{"state", "show", check.flag}
+		if check.section != "" {
+			args = append(args, check.section)
+		}
+		view := run(args...)
+		if !strings.Contains(view, check.want) || !strings.Contains(view, "Verify") || strings.Contains(view, "Durable evidence") || !strings.Contains(view, "/context/state") {
+			t.Fatalf("state view %s: %s", check.flag, view)
+		}
+	}
 	decision, step := state.Decisions["choice"], state.Plan.Steps[0]
 	if decision.Reason != "Durable evidence" || decision.Locator == "" || !slices.Equal(decision.Basis, []record.Locator{source}) ||
 		len(decision.Rejected) != 1 || step.Position != 3 || step.Status != contextstate.PlanDoing ||

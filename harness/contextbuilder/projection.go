@@ -210,6 +210,7 @@ func (b *builder) contextResponse(response llm.Response) {
 			if source, ok := b.source.Data.(sessionstore.ModelResponse); ok {
 				if estimate, found := b.turnEstimates[source.TurnID]; found {
 					b.lastEstimate = estimate
+					b.observeCalibration(b.provider, b.request.Model.ID, estimate.tokens, input)
 				}
 			}
 		}

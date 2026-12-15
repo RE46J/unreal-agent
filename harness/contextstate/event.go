@@ -23,6 +23,7 @@ const (
 	QuestionChanged  EventKind = "question_to_user"
 	ArtifactChanged  EventKind = "artifact"
 	IssueChanged     EventKind = "issue"
+	IdleDoneAdded    EventKind = "done_while_idle"
 	RecentChanged    EventKind = "recent_events"
 	RecentObserved   EventKind = "recent_event"
 	MetricsChanged   EventKind = "metrics"
@@ -60,6 +61,7 @@ func (e Event) Validate() error {
 
 type ChildUpdate struct {
 	Child
+	Reopened       bool   `json:"reopened,omitempty"`
 	CancelRecorded bool   `json:"cancel_recorded,omitempty"`
 	Why            string `json:"why,omitempty"`
 }

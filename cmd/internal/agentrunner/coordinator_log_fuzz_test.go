@@ -134,12 +134,14 @@ func FuzzCoordinatorLogMatchesExecution(f *testing.F) {
 					submitMessage()
 					pending = nextCall()
 				case 1:
-					interrupted := pending
 					submitMessage()
-					pending = nextCall()
-					if !errors.Is(interrupted.ctx.Err(), context.Canceled) {
-						t.Fatal("steering did not interrupt the pending model request")
+					submitted[len(submitted)-1].Deferred = true
+					synctest.Wait()
+					if pending.ctx.Err() != nil {
+						t.Fatal("steering interrupted the pending model request")
 					}
+					complete(pending, action)
+					pending = nextCall()
 				case 2:
 					duplicate := submitted[len(submitted)-1]
 					duplicate.Payload = logJSON(t, "duplicate: "+text)
@@ -242,6 +244,7 @@ func assertCoordinatorExecutionLog(t *testing.T, items []sessionstore.Item, subm
 	t.Helper()
 	var inputs []inbox.Input
 	var previous session.TurnID
+	var deferred bool
 	var recordedAt time.Time
 	turns := 0
 	responses := make(map[int]llm.Response)
@@ -254,7 +257,16 @@ func assertCoordinatorExecutionLog(t *testing.T, items []sessionstore.Item, subm
 		switch value := item.Data.(type) {
 		case inbox.Input:
 			inputs = append(inputs, value)
+			deferred = deferred || value.Deferred
+		case sessionstore.HostRecord:
+			if !deferred || value.Kind != sessionstore.HostContext || value.Context == nil || value.Context.Kind != "deferred_inputs" {
+				t.Fatalf("unexpected context boundary: %+v", value)
+			}
+			deferred = false
 		case session.Turn:
+			if deferred {
+				t.Fatal("turn started without projecting queued inputs")
+			}
 			if value.ID == "" || turnIDs[value.ID] || value.PreviousTurnID != previous || value.Type != session.TurnRegular {
 				t.Fatalf("invalid turn chain: %#v after %q", value, previous)
 			}

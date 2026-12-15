@@ -77,6 +77,36 @@ func TestClaudeChildUsesParentApprovalAndReturnsReport(t *testing.T) {
 	}
 	requireClaudeTestChild(t, h, id, "claude-sonnet-5-5", "high", "Sonnet report")
 	inspectInteractive(t, h.client, "designer", func(v host.View) bool { return hasChildReport(v, handle, "Sonnet report") })
+	// A changed role affects the next start, not an explicit continuation.
+	if _, err := h.chooseRole(t, "collector", "claude", "opus", "max"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := json.Marshal(map[string]string{"file_path": marker, "content": "revised by child"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.claude.Set(t, testclaude.Config{Catalog: claudeChildCatalog, AgentFinal: "Second report", AgentSteps: []testclaude.AgentStep{{Tool: "Write", Input: second}}})
+	h.mustCLI(t, "", "continue", string(handle), "--text", "Re-review the same file.")
+	waited = h.mustCLI(t, "", "wait", string(handle), "--timeout", "20s")
+	next := regexp.MustCompile(`approval needed: request (\S+): write Claude Code Write`).FindStringSubmatch(waited)
+	if next == nil || !strings.Contains(waited, "rework: 1") {
+		t.Fatal("missing approval for rework", waited)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "written by child" {
+		t.Fatalf("reused the previous approval: %q %v", data, err)
+	}
+	h.mustCLI(t, "", "approve", string(handle), next[1], "allow")
+	h.waitReport(t, string(handle), "Second report")
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "revised by child" {
+		t.Fatalf("approved rework: %q %v", data, err)
+	}
+	requireClaudeTestChild(t, h, id, "claude-sonnet-5-5", "high", "Second report")
+	calls := slices.DeleteFunc(h.claude.Calls(t), func(call testclaude.Call) bool {
+		return !slices.Contains(call.Environment, claudeagent.SubagentSessionEnv+"="+string(id))
+	})
+	if len(calls) != 2 || claudeCallOption(calls[0], "--session-id") == "" || claudeCallOption(calls[1], "--resume") != claudeCallOption(calls[0], "--session-id") || claudeCallOption(calls[1], "--model") != "claude-sonnet-5-5" || claudeCallOption(calls[1], "--effort") != "high" {
+		t.Fatalf("Claude did not continue the recorded conversation (%d calls)", len(calls))
+	}
 	if h.codexCalls.Load() != 0 {
 		t.Fatal("the Claude child contacted Codex")
 	}
@@ -530,11 +560,15 @@ func TestClaudeChildResumesWithinHostContextBudget(t *testing.T) {
 	h.waitReport(t, string(handle), "follow-up complete")
 	child := requireClaudeTestChild(t, h, id, "opus", "max", "follow-up complete")
 
+	// The main Session keeps the common ratio. A child keeps its role's
+	// provider-neutral ratio unless the provider or its own role entry sets one,
+	// so the lead's W overrides arrive without the common 0.5.
 	for _, test := range []struct {
 		view          host.View
 		role          string
 		before, after int64
-	}{{mainView, "", 350_000, 360_000}, {child, "lead", 330_000, 340_000}} {
+		ratio         float64
+	}{{mainView, "", 350_000, 360_000, 0.5}, {child, "lead", 330_000, 340_000, contextengine.ChildRoleRebuildRatio}} {
 		view := test.view
 		var policies []sessionstore.WindowPolicy
 		var kinds []string
@@ -548,7 +582,7 @@ func TestClaudeChildResumesWithinHostContextBudget(t *testing.T) {
 			}
 		}
 		if !slices.Equal(kinds, []string{sessionstore.ContextWindowStart, sessionstore.ContextPolicyChanged}) ||
-			policies[0].WindowThresholdTokens != test.before || policies[0].PostRebuildRatio != 0.5 ||
+			policies[0].WindowThresholdTokens != test.before || policies[0].PostRebuildRatio != test.ratio ||
 			policies[1].WindowThresholdTokens != test.after || policies[1].PostRebuildRatio != 0.6 {
 			t.Fatalf("live policy was not recorded in %s: %v, %+v", view.Session.Session.ID, kinds, policies)
 		}

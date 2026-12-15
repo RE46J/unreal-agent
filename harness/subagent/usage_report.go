@@ -75,7 +75,7 @@ func (r *UsageReader) ReadSpend(ctx context.Context, root session.ID, now time.T
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	cutoff := usage.SpendCutoff(now)
-	entries, err := r.readTreeAt(ctx, root, false, usageReport, cutoff)
+	entries, err := r.readTreeAt(ctx, root, false, usageSpend, cutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -84,6 +84,11 @@ func (r *UsageReader) ReadSpend(ctx context.Context, root session.ID, now time.T
 	for _, entry := range entries {
 		partial = partial || entry.Partial
 		if n := entry.node; n != nil {
+			if s := n.spend; s != nil {
+				// An archived child whose samples all precede cutoff.
+				s.seed.Seed(spend)
+				continue
+			}
 			projected, err := r.windowProjection(ctx, n, entry.ID, cutoff)
 			if err != nil {
 				return nil, err

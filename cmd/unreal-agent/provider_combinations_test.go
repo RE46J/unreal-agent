@@ -222,10 +222,10 @@ func TestProviderCombinationsStaleConfiguredLoginKeepsSelection(t *testing.T) {
 				t.Fatal(err)
 			}
 			out, err := modelExchange(t.Context(), client.Extension, modelRequest{Action: "model.providers", ID: "stale-login"})
-			if err != nil || len(out.Providers) != 2 {
+			if err != nil || len(listedRoutes(t, out.Providers)) != 2 {
 				t.Fatal(err)
 			}
-			for _, p := range out.Providers {
+			for _, p := range listedRoutes(t, out.Providers) {
 				if (p.Availability == "available") != (!scenario.both && p.ID != unavailable) {
 					t.Fatal("stale configuration masqueraded as availability", p.ID, p.Availability)
 				}

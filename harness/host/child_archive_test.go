@@ -107,6 +107,19 @@ func TestArchiveSettlementRequiresEveryCanonicalCondition(t *testing.T) {
 			if tt.want && err != nil || !tt.want && !errors.Is(err, fs.ErrNotExist) {
 				t.Fatalf("archived=%v want=%v: %v", err == nil, tt.want, err)
 			}
+			if tt.want {
+				path, err := store.ResolveSessionPath(child)
+				checkHostRestore(t, err)
+				if _, err = os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal("uncompressed copy left", err)
+				}
+				if _, err = os.Stat(path + ".gz"); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, _, err = store.ReadSnapshot(t.Context(), child); err != nil {
+					t.Fatal(err)
+				}
+			}
 		})
 	}
 }

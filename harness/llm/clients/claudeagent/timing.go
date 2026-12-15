@@ -165,19 +165,31 @@ func (t *turn) recordTurnUsage(result *frame) {
 			totals[model] = remainingUsage(u, other, totals[model])
 		}
 		// The per-model rows are a breakdown of the execution, not extra usage.
-		t.recordActivity(llm.ActivityRecord{Kind: "claude_usage", ID: t.opt.Identity.TurnID, Provider: ProviderID, Model: model, EndedAt: t.now().UTC(), Usage: &u})
+		t.recordActivity(llm.ActivityRecord{Kind: "claude_usage", ID: t.opt.Identity.TurnID, Provider: ProviderID, Model: model, Reason: t.usageReason(), EndedAt: t.now().UTC(), Usage: &u})
 		t.resultUsage = &main
 	} else if t.sawNested && seenMain {
 		t.resultUsage = &main
 	}
 	for model, u := range totals {
 		if model != "" && model != "<synthetic>" {
-			t.recordActivity(llm.ActivityRecord{Kind: "provider_usage", ID: t.opt.Identity.TurnID, Provider: ProviderID, Model: model, EndedAt: t.now().UTC(), Usage: &u})
+			t.recordActivity(llm.ActivityRecord{Kind: "provider_usage", ID: t.opt.Identity.TurnID, Provider: ProviderID, Model: model, Reason: t.usageReason(), EndedAt: t.now().UTC(), Usage: &u})
 		}
 	}
 }
 
+// usageReason marks the usage of a cache keep-alive, which is not a turn.
+func (t *turn) usageReason() string {
+	if t.keepAlive {
+		return keepAliveReason
+	}
+	return ""
+}
+
 func remainingUsage(total, used, measured llm.Usage) llm.Usage {
+	// Never copy the whole execution's TTLs into the main model's share.
+	if used.CacheWriteInputTokens != 0 {
+		total.Raw = creationFrom(total).subtract(creationFrom(used)).raw()
+	}
 	for _, field := range []struct {
 		name llm.UsageField
 		dst  *int64
@@ -199,10 +211,17 @@ func remainingUsage(total, used, measured llm.Usage) llm.Usage {
 		}
 		*field.dst = max(field.min, *field.dst-field.used)
 	}
+	if total.CacheWriteInputTokens == measured.CacheWriteInputTokens && len(measured.Raw) > 0 && (len(total.Raw) == 0 || used.CacheWriteInputTokens != 0) {
+		total.Raw = measured.Raw
+	}
 	return total
 }
 
 func addUsage(a, b llm.Usage) llm.Usage {
+	if len(a.Raw) != 0 || len(b.Raw) != 0 {
+		c := creationFrom(b)
+		a.Raw = creationFrom(a).add(a.CacheWriteInputTokens, &c, b.CacheWriteInputTokens).raw()
+	}
 	a.InputTokens += b.InputTokens
 	a.CachedInputTokens += b.CachedInputTokens
 	a.CacheWriteInputTokens += b.CacheWriteInputTokens

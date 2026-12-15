@@ -42,6 +42,9 @@ var (
 )
 
 type Runtime struct {
+	// ReplyPath enables the forked reply path for this Session; it is Host
+	// process configuration, never part of the recorded Session identity.
+	ReplyPath bool
 	// RetainOperation preserves work whose independent executor is still live.
 	RetainOperation   func(context.Context, operation.Operation) (bool, error)
 	InterruptedInput  func(operation.Operation) (*inbox.Input, error)
@@ -52,11 +55,21 @@ type Runtime struct {
 	Selection         *sessionstore.RuntimeSelection
 	ApplySelection    func(sessionstore.RuntimeSelection) error
 	ValidateSelection func(sessionstore.RuntimeSelection) error
-	BeforeGeneration  func(context.Context) error
-	Builder           contextbuilder.Builder
-	LLM               llm.Adapter
-	Tools             tool.Registry
-	Operations        operation.Manager
+	// RewriteSelection (Job 4, DESIGN section 4-b) rewrites a selection whose
+	// model is a superseded version to the newest version's selection, using
+	// only the catalog the runtime already holds; it never reads a fresh one.
+	// ok == false leaves the selection unchanged. Nil disables rewriting.
+	RewriteSelection func(sessionstore.RuntimeSelection) (next sessionstore.RuntimeSelection, rewrite *llm.ModelVersionRewrite, ok bool)
+	// WarmSelectionCatalog (Job 4, section 4-b) reads the Session route's
+	// catalog once in the background when a resumed Session opens with none
+	// held yet, so the next boundary turn can rewrite. It must not block
+	// session creation. Nil disables warming.
+	WarmSelectionCatalog func(ctx context.Context, provider string)
+	BeforeGeneration     func(context.Context) error
+	Builder              contextbuilder.Builder
+	LLM                  llm.Adapter
+	Tools                tool.Registry
+	Operations           operation.Manager
 	// Close must cancel/drain its own handlers; it must not wait for Session.Wait.
 	// Normal completion calls it before the session context is canceled.
 	Close func() error
@@ -96,6 +109,9 @@ type Options struct {
 	Configuration jsontext.Value
 	Initial       []inbox.Input
 	Heartbeat     time.Duration
+	// ReplyPath enables the forked reply path for this Session; false (the
+	// default) keeps current behaviour exactly. See Runtime.ReplyPath.
+	ReplyPath bool
 
 	// Workspace, when set, is the root whose AGENTS.md a newly created session
 	// binds. Resume, restart, and fork replay the persisted snapshot instead.
@@ -213,6 +229,7 @@ func (s *Session) ObservationVersion() ObservationVersion {
 type Session struct {
 	owner                *Host
 	permissions          *permission.Controller
+	replyPath            bool
 	ID                   session.ID
 	Generation           string
 	StartAfter           sessionstore.Sequence
@@ -227,6 +244,7 @@ type Session struct {
 	background           *backgroundWork
 	lifecycle            string
 	finish               *sessionstore.FinishRecord
+	rework               uint64
 	mu                   sync.Mutex
 	snapshot             sessionstore.Snapshot
 	items                []sessionstore.Item // circular recent transcript
@@ -543,6 +561,19 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 	if s.selection == nil {
 		s.selection = s.runtime.Selection
 	}
+	if !created && s.runtime.WarmSelectionCatalog != nil && s.selection != nil {
+		// Job 4, DESIGN section 4-b: a resumed Session (Host restart,
+		// resume, or subagent continue reopening a child) may open with no
+		// catalog held for its route yet. Read it once in the background so
+		// the next boundary turn can rewrite a superseded selection; never
+		// block session opening on it. A freshly created Session (including
+		// a new child, whose start already picked the newest version) does
+		// not warm. Note: for a brand-new Session whose history held no
+		// selection at all, created == false is also taken below, matching
+		// the resume path; the warm hook itself decides whether a catalog
+		// is already held.
+		go s.runtime.WarmSelectionCatalog(cctx, s.selection.Provider)
+	}
 	if created && s.selection != nil && s.runtime.Selection != nil && s.selection.ContextWindow == 0 && s.runtime.Selection.ContextWindow > 0 && s.runtime.ApplySelection != nil {
 		// Catalog metadata is not part of immutable configuration identity. Bind
 		// the initial known window through the existing canonical selection and
@@ -569,6 +600,7 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 	// Register the initial batch without asynchronously forwarding individual
 	// messages. Coordinator consumes all of it before its first model decision.
 	var initial []inbox.Input
+	var requestedRework uint64
 	for _, input := range o.Initial {
 		pending, fresh, e := s.register(input)
 		if e != nil {
@@ -576,9 +608,19 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 		}
 		if fresh {
 			initial = append(initial, pending.input)
+			if peer, err := input.DecodePeerMessage(); err == nil && o.Lifecycle == "child" && peer.Kind == "message" && peer.Rework > s.rework {
+				requestedRework = peer.Rework
+			}
 		}
 	}
 	pending := s.pendingStop()
+	if requestedRework != 0 {
+		// This run belongs to a new instruction, not a stop of the old run.
+		if err = s.completeStops(ctx); err != nil {
+			return nil, err
+		}
+		pending = nil
+	}
 	dependencies := coordinator.Dependencies{SessionID: o.ID, Inbox: s.inbox, Restored: restored,
 		AfterRestore: func() {
 			s.background.start(s.archiveLoop)
@@ -604,7 +646,8 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 		SetIdle:            s.setCoordinatorIdle,
 		BeforeGeneration:   s.runtime.BeforeGeneration,
 		Sessions:           &serializedStore{s}, ContextBuilder: s.runtime.Builder, LLM: s.runtime.LLM, Tools: s.runtime.Tools,
-		Finished: func() bool { return s.Finish() != nil }, Operations: s.runtime.Operations, ToolHeartbeatInterval: o.Heartbeat, RestoredStop: pending, InitialInputs: initial}
+		Finished: func() bool { f := s.Finish(); return f != nil && f.Rework >= requestedRework }, Operations: s.runtime.Operations, ToolHeartbeatInterval: o.Heartbeat, ReplyPath: o.ReplyPath || s.runtime.ReplyPath, RestoredStop: pending, InitialInputs: initial}
+	s.replyPath = o.ReplyPath || s.runtime.ReplyPath
 	if o.Lifecycle == "child" && !o.TextOnlyChild {
 		dependencies.OnIdle = func(ctx context.Context, turn session.TurnID) error {
 			return s.commitUnreportedFinish(ctx, turn, o.ChildReportFromReply)
@@ -617,7 +660,7 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 		dependencies.AfterResponse = s.commitTextFinish
 		// Recover a crash between durable response and completion, without
 		// replaying inference or fabricating a Finish tool operation.
-		if s.latestOwnedResponse != "" {
+		if requestedRework == 0 && s.latestOwnedResponse != "" {
 			if err = s.commitTextFinish(ctx, s.latestOwnedResponse); err != nil {
 				return nil, err
 			}
@@ -797,6 +840,18 @@ func (s *Session) register(input inbox.Input) (*submission, bool, error) {
 		s.mu.Unlock()
 		return nil, false, ErrStopped
 	}
+	// Multiple CLI clients can observe the same terminal receipt. Recheck
+	// under the submission lock before assigning that attempt to an input.
+	if input.Kind == inbox.InputControl {
+		if op, e := sessionstore.DecodeOperationIntent(input); e == nil && op.ToolName == "SubagentStart" {
+			if plan, ok := childArchivePlan(op); ok && plan.Action == "continue" {
+				if s.childArchive.attempts[plan.Handle].rework >= plan.Rework || s.pendingContinuation(plan.Handle) {
+					s.mu.Unlock()
+					return nil, false, ErrConflict
+				}
+			}
+		}
+	}
 	p := &submission{input: input, done: make(chan struct{})}
 	if s.submissions == nil {
 		s.submissions = make(map[inbox.ID]submissionEntry)
@@ -907,6 +962,11 @@ func (s *Session) recordOperation(op operation.Operation, receipt sessionstore.S
 	s.publishMemory()
 	s.childReports.ObserveOperation(op)
 	s.childArchive.observeOperation(op)
+	if isRemote && !terminal(op.Status) && s.archivedChildren != nil {
+		if p, ok := childArchivePlan(op); ok && p.Action == "continue" {
+			delete(s.archivedChildren, p.Handle)
+		}
+	}
 	if s.lifecycle == "child" {
 		s.parentReply.observeOperation(op)
 	}
@@ -1126,7 +1186,7 @@ func (s *Session) rememberOwnedItem(item sessionstore.Item, notify bool) {
 		s.descendantChanges.reset()
 		s.memoryStates, s.memoryStateBytes = 0, 0
 		s.operationRevision++
-		s.finish = nil
+		s.finish, s.rework = nil, 0
 		s.selection = nil
 		s.pendingSelection = nil
 	}
@@ -1229,6 +1289,13 @@ func (s *Session) rememberOwnedItem(item sessionstore.Item, notify bool) {
 		}
 		if s.submissions == nil {
 			s.submissions = make(map[inbox.ID]submissionEntry)
+		}
+		if s.lifecycle == "child" && input.Kind == inbox.InputPeer {
+			if peer, err := input.DecodePeerMessage(); err == nil && peer.Kind == "message" && peer.Rework > s.rework {
+				// Only a committed continuation supersedes a report. Ordinary
+				// steering, late controls and restarts never reopen the child.
+				s.finish, s.rework = nil, peer.Rework
+			}
 		}
 		if entry := s.submissions[input.ID]; entry.sequence == 0 {
 			s.submissions[input.ID] = submissionEntry{sequence: item.Sequence}

@@ -86,7 +86,7 @@ func TestLargeSessionLauncherStartup(t *testing.T) {
 	done := make(chan error, 1)
 	start := time.Now()
 	go func() {
-		done <- f.run(ctx, []string{"main"}, func(ctx context.Context, client *gateway.Client, id session.ID) error {
+		done <- f.run(ctx, []string{"main"}, func(ctx context.Context, client *gateway.Client, id session.ID, _ string) error {
 			remote := viewer.Remote{ParentID: id, Parent: client, Call: client.Extension}
 			panel := viewer.NewPanel(ctx, id, viewer.NewClient(remote, viewer.New(viewer.SubagentOptions()), remote))
 			defer panel.Close()
