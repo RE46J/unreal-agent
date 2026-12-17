@@ -9,7 +9,7 @@ from harbor.models.trajectories import Agent, Observation, ObservationResult
 from harbor.models.trajectories.subagent_trajectory_ref import SubagentTrajectoryRef
 
 from harness_harbor.pricing import estimate as estimate_offline
-from harness_harbor.session_files import session_paths
+from harness_harbor.session_files import read_session, session_paths
 from harness_harbor.trajectory import convert
 
 FIELDS = {
@@ -36,7 +36,7 @@ def runtime_identity(value):
 
 def load_session(path):
     items, operations, identity = [], {}, {}
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    for number, line in enumerate(read_session(path).splitlines(), 1):
         try:
             envelope = json.loads(line)
         except json.JSONDecodeError:

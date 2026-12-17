@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 from security import Redactor, read_key
-from session_files import session_paths
+from session_files import read_session, session_paths
 
 
 def main(request):
@@ -63,10 +63,10 @@ def main(request):
     finally:
         logs.mkdir(parents=True, exist_ok=True)
         (logs / "sessions").mkdir(exist_ok=True)
-        for source in session_paths(state / "sessions").values():
+        for sid, source in session_paths(state / "sessions").items():
             # Export copies, not executable Session/replay state or provider auth.
-            (logs / "sessions" / source.name).write_text(
-                redactor.jsonl(source.read_text())
+            (logs / "sessions" / f"{sid}.session.jsonl").write_text(
+                redactor.jsonl(read_session(source)), encoding="utf-8"
             )
         for name in ("host.stdout", "host.stderr"):
             source = state / name

@@ -15,6 +15,11 @@ class SmokeAgent(UnrealAgent):
         finally:
             self._configuration = mode
         if mode != "gpt":
+            # Use the configured scenario, independent of the wording of
+            # the delegation instructions or the presence of other tools.
+            await self._upload_bytes(
+                environment, mode.encode(), str(self._remote / "bin/smoke-mode")
+            )
             await self._upload_bytes(
                 environment,
                 Path(__file__).with_name("fake_claude.py").read_bytes(),

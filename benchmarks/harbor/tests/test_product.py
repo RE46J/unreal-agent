@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import subprocess
 import sys
 import unittest
@@ -12,9 +13,11 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from fake_claude import smoke_command
 from harbor.environments.base import ExecResult
 from harbor.models.agent.context import AgentContext
 from harbor.models.trajectories import Agent
+from smoke_agent import SmokeAgent
 
 from harness_harbor.agent import UnrealAgent
 from harness_harbor.product import aggregate, export_product, usage_rows
@@ -229,6 +232,47 @@ class ProductTests(unittest.TestCase):
             key.chmod(0o644)
             with self.assertRaisesRegex(ValueError, "0600"):
                 agent._keys()
+
+    def test_smoke_delegation_uses_the_requested_scenario(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle(root)
+            peer = root / "install with spaces/bin/claude"
+            peer.parent.mkdir(parents=True)
+            mode_file = peer.with_name("smoke-mode")
+            for mode in ("claude-gpt", "claude", "gpt"):
+                agent = SmokeAgent(bundle=temporary, logs_dir=root, configuration=mode)
+                agent._remote = peer.parent.parent
+                environment = CapturingEnvironment()
+                with (
+                    patch.object(agent, "ensure_curl"),
+                    patch.object(agent, "ensure_system_dependencies"),
+                ):
+                    asyncio.run(agent.install(environment))
+                installed = environment.uploads
+                if mode == "gpt":
+                    self.assertNotIn(str(peer), installed)
+                    self.assertNotIn(str(mode_file), installed)
+                    continue
+                self.assertIn(str(peer), installed)
+                mode_file.write_bytes(installed[str(mode_file)][0])
+                command = smoke_command(peer)
+                if mode == "claude-gpt":
+                    self.assertEqual(
+                        shlex.split(command)[:5],
+                        [
+                            str(agent._remote / "unreal-agent"),
+                            "subagent",
+                            "start",
+                            "--template",
+                            "worker-max",
+                        ],
+                    )
+                else:
+                    self.assertEqual(command, "printf done > /app/answer")
+            mode_file.write_text("invalid")
+            with self.assertRaisesRegex(ValueError, "smoke scenario"):
+                smoke_command(peer)
 
     def test_install_uses_verified_snapshot_and_pinned_route_installer(self):
         with TemporaryDirectory() as temporary:
@@ -525,6 +569,7 @@ class ProductTests(unittest.TestCase):
         spec.loader.exec_module(peer)
         frames = []
         with TemporaryDirectory() as temporary:
+            Path(temporary, "smoke-mode").write_text("claude")
             incoming = [
                 {"type": "control_request", "request_id": "init", "request": {}},
                 {"type": "user", "message": {"role": "user", "content": "Task"}},
@@ -538,11 +583,7 @@ class ProductTests(unittest.TestCase):
                 patch.object(
                     peer.subprocess, "run", return_value=SimpleNamespace(stdout="done")
                 ) as shell,
-                patch.object(
-                    peer.sys,
-                    "argv",
-                    ["claude", "--append-system-prompt", "No GPT children available"],
-                ),
+                patch.object(peer, "__file__", str(Path(temporary) / "claude")),
             ):
                 peer.main()
             shell.assert_called_once()

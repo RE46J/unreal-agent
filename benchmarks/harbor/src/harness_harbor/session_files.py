@@ -1,8 +1,16 @@
 """Resolve canonical Session copies, including settled children, from the index."""
 
+import gzip
 import json
 import re
 from pathlib import Path
+
+
+def read_session(path: Path) -> str:
+    if path.suffix == ".gz":
+        with gzip.open(path, "rt", encoding="utf-8") as stream:
+            return stream.read()
+    return path.read_text(encoding="utf-8")
 
 
 def session_paths(directory: Path):
@@ -21,5 +29,11 @@ def session_paths(directory: Path):
                 raise ValueError("Archived Session index identity mismatch")
             # A pending move can still have its record in the live directory.
             # Each canonical record contributes exactly once to usage/costs.
-            paths.setdefault(child, archive / parent / child / f"{child}.session.jsonl")
+            if child not in paths:
+                plain = archive / parent / child / f"{child}.session.jsonl"
+                packed = plain.with_suffix(".jsonl.gz")
+                # Prefer restored JSONL when both survive a conversion.
+                paths[child] = (
+                    plain if plain.exists() or not packed.exists() else packed
+                )
     return paths

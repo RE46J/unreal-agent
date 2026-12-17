@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -385,12 +386,42 @@ func TestVerifyStopsTheCommandWithItsContext(t *testing.T) {
 	start := Snapshot(t.Context(), dir)
 	write(t, dir, "a.txt", "two\n")
 
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	// Cancel only after the shell has started its child. The git checks that
+	// precede the command can take longer than a fixed delay on a busy runner.
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	began := time.Now()
-	// The echo names the background process in the command's group, so the
-	// test can tell whether stopping the command stopped that process too.
-	result := Verify(ctx, dir, start, Check{Command: "sleep 30 & echo $!; wait", Globs: []string{"*.txt"}})
+	// Keep the shell alive to reap its own child on TERM. Otherwise an
+	// orphaned zombie can still answer kill -0 until the system reaps it.
+	// The trap never signals the child: Verify must stop the whole group.
+	const command = `trap 'wait "$child"; exit 143' TERM
+sleep 30 &
+child=$!
+echo "$child"
+: > ready
+wait "$child"`
+	done := make(chan Result, 1)
+	go func() {
+		done <- Verify(ctx, dir, start, Check{Command: command, Globs: []string{"*.txt"}})
+	}()
+	ready := filepath.Join(dir, "ready")
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		select {
+		case result := <-done:
+			t.Fatalf("command ended before cancellation: %+v", result)
+		case <-time.After(time.Millisecond):
+		}
+		if time.Since(began) > 5*time.Second {
+			t.Fatal("command did not start")
+		}
+	}
+	cancel()
+	result := <-done
 	if elapsed := time.Since(began); elapsed > 5*time.Second {
 		t.Fatalf("stopping took %s", elapsed)
 	}
@@ -398,10 +429,10 @@ func TestVerifyStopsTheCommandWithItsContext(t *testing.T) {
 		t.Fatalf("a stopped command passed: %+v", result)
 	}
 	pid := strings.TrimSpace(result.OutputTail)
-	if pid == "" {
+	if n, err := strconv.Atoi(pid); err != nil || n <= 0 {
 		t.Fatalf("the command named no process: %+v", result)
 	}
-	if err := exec.Command("bash", "-c", "kill -0 "+pid).Run(); err == nil {
+	if err := exec.Command("bash", "-c", `kill -0 "$1"`, "probe", pid).Run(); err == nil {
 		t.Fatalf("the command's process %s outlived the stop", pid)
 	}
 }

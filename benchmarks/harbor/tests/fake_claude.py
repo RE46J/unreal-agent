@@ -3,7 +3,7 @@
 
 import json
 import os
-import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -24,6 +24,25 @@ def ask(name, request):
         if message.get("response", {}).get("request_id") == name:
             return message["response"].get("response", {})
     return {}
+
+
+def smoke_command(binary: Path) -> str:
+    mode = binary.with_name("smoke-mode").read_text()
+    if mode == "claude":
+        return "printf done > /app/answer"
+    if mode != "claude-gpt":
+        raise ValueError(f"Unexpected Claude smoke scenario: {mode!r}")
+    return shlex.join(
+        [
+            str(binary.parent.parent / "unreal-agent"),
+            "subagent",
+            "start",
+            "--template",
+            "worker-max",
+            "--task",
+            "Run the smoke task and finish",
+        ]
+    )
 
 
 def main():
@@ -63,17 +82,9 @@ def main():
             "message": user["message"],
         }
     )
-    system = sys.argv[sys.argv.index("--append-system-prompt") + 1]
     marker = Path.home() / "smoke-delegated"
     if not marker.exists():
-        cli = re.search(r"- Start the lead,.*?: (\S+) subagent start", system)
-        command = (
-            cli[1]
-            + " subagent start --template worker-max"
-            + " --task 'Run the smoke task and finish'"
-            if cli
-            else "printf done > /app/answer"
-        )
+        command = smoke_command(Path(__file__).resolve())
         input_value = {"command": command}
         call_id = "smoke-bash"
         send(
