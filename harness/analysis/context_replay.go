@@ -86,7 +86,7 @@ type contextStateNote struct {
 
 type contextQuestionCount struct {
 	contextPosition
-	count int
+	marked, messages int
 }
 
 type contextReplay struct {
@@ -468,15 +468,17 @@ func (m *contextReplay) response(seq sessionstore.Sequence, at time.Time, v sess
 	if t.latest != nil {
 		p.window = t.latest.window
 	}
-	m.questions = append(m.questions, contextQuestionCount{p, userQuestions(v.Response.Output)})
+	marked, messages := questionCounts(v.Response.Output)
+	m.questions = append(m.questions, contextQuestionCount{p, marked, messages})
 }
 
 func isClaude(provider string) bool {
 	return provider == "claude" || provider == "claude-code" || provider == "claude-api" || provider == "claude-code-api"
 }
 
-func userQuestions(items []llm.Item) int {
-	n := 0
+// Compare marker use against visible assistant messages, not tool outputs,
+// internal reasoning, or empty replies. Do not infer questions from punctuation.
+func questionCounts(items []llm.Item) (marked, messages int) {
 	for _, item := range items {
 		msg, ok := item.Data.(llm.Message)
 		if !ok || item.Type != llm.ItemMessage || msg.Role != "" && msg.Role != llm.RoleAssistant {
@@ -484,16 +486,21 @@ func userQuestions(items []llm.Item) int {
 		}
 		switch msg.Phase {
 		case "", "commentary", "final", "final_answer":
-			first, _ := utf8.DecodeRuneInString(strings.TrimLeftFunc(msg.Text, unicode.IsSpace))
-			if first != '【' && !displaytext.UnsafeRune(first) {
+			text := strings.TrimLeftFunc(msg.Text, unicode.IsSpace)
+			first, _ := utf8.DecodeRuneInString(text)
+			if first == '【' || displaytext.UnsafeRune(first) {
+				text = strings.TrimSpace(displaytext.Message(msg.Text))
+			}
+			if text == "" {
 				continue
 			}
-			if _, ok := displaytext.Attention(displaytext.Message(msg.Text)); ok {
-				n++
+			messages++
+			if _, ok := displaytext.Attention(text); ok {
+				marked++
 			}
 		}
 	}
-	return n
+	return marked, messages
 }
 
 func (m *contextReplay) activity(seq sessionstore.Sequence, at time.Time, key ContextDimensions, a llm.ActivityRecord) {

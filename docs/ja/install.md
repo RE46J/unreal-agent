@@ -2,7 +2,7 @@
 
 **言語:** [English](../install.md) | 日本語
 
-Unreal Agent の共通キットは **Linux amd64**（WSL および Linux Docker Sandbox を含む）に対応します。1つのキットで Claude・ChatGPT のサブスクログインと、任意の OpenAI・Anthropic API キー接続を使えます。
+共通キットは **Linux amd64**（WSL と Linux Docker Sandbox を含む）に対応します。1つの環境で Claude、ChatGPT、GitHub Copilot、API キー、名前を付けた互換サービス、有効版の OpenCode Go を利用できます。
 
 ## 動作要件
 
@@ -18,9 +18,10 @@ Unreal Agent の共通キットは **Linux amd64**（WSL および Linux Docker 
 
 - **Claude を使う場合:** 公式の Claude Code CLI をインストールし、Bash で `claude` を起動して `/login` を実行します（Claude サブスクリプションでログイン）。
 - **Codex を使う場合:** 公式の Codex CLI をインストールし、Bash で `codex login` を実行します（ChatGPT サブスクリプションでログイン）。
+- **GitHub Copilot**　同じ環境に公式 CLI を導入し、`copilot login` を実行します。導入後に `/model` で接続先を選びます。
 - **Docker Sandbox のホスト管理 Codex OAuth を使う場合:** ホスト側で OAuth ログインを準備します。詳しくは [プロバイダ設定 — Docker Sandboxes Codex OAuth](providers.md#docker-sandboxes-codex-oauth) を参照してください。
 
-> **補足:** Unreal 内の `/login` から各社の公式 CLI を起動してログインできます。[ログインと互換サービスの追加](connections.md)も参照してください。両方のサブスクが未準備でもインストールは成功（終了コード `0`）します。後からログインしたら `/model refresh` を実行し、接続を選びます。インストールのやり直しは不要です。明示的に無効化したサブスク接続は、Codex は `bash development.sh --configure-providers --codex-auto`、Claude は `bash development.sh --configure-providers` で再び有効にします。
+> **補足:** Unreal 内の `/login` から各社の公式 CLI を起動してログインできます。[ログインと互換サービスの追加](connections.md)も参照してください。ログイン前でもインストールは成功（終了コード `0`）します。後からログインしたら `/model refresh` を実行し、接続を選びます。インストールのやり直しは不要です。明示的に無効化したサブスク接続は、Codex は `bash development.sh --configure-providers --codex-auto`、Claude は `bash development.sh --configure-providers` で再び有効にします。
 
 ### 任意: API キー接続を登録する
 
@@ -33,7 +34,7 @@ bash development.sh --openai-api-key-file /absolute/openai.key --anthropic-api-k
 
 設定に保存するのはファイルパスだけで、キーの値は保存しません。0600 でないファイルは拒否します。環境変数を使う場合は、`--openai-api-key-env NAME` または `--anthropic-api-key-env NAME` で変数名を明示します。
 
-**API はサブスクとは別課金です。** 環境変数 `OPENAI_API_KEY` や `ANTHROPIC_API_KEY` があるだけでは使いません。登録だけでは API を選択せず、起動後に `/model` の `OpenAI API（API キー・別課金）` または `Claude（API キー・別課金）` を選びます。API しか登録されていない場合も同じです。Session は選択を維持し、サブスクの認証切れでも API キーへ自動では切り替えません。初期接続の明示指定や `runtime.json` の参照先は [プロバイダ設定](providers.md#任意の-api-キー接続) を参照してください。
+**API はサブスクとは別課金です。** 環境変数 `OPENAI_API_KEY` や `ANTHROPIC_API_KEY` があるだけでは使いません。登録だけでは API を選択せず、起動後に `/model` の `OpenAI API（API キー・別課金）` または `Claude（API キー・別課金）` を選びます。API しか登録されていない場合も同じです。サブスクの認証切れには再ログインが必要です。自動切替には[別途許可](orchestration.md)が必要で、切替先の料金が発生する場合があります。初期接続の明示指定や `runtime.json` の参照先は [プロバイダ設定](providers.md#任意の-api-キー接続) を参照してください。
 
 ---
 
@@ -57,7 +58,7 @@ bash development.sh --openai-api-key-file /absolute/openai.key --anthropic-api-k
    ```
 
 3. インストール完了後に表示される接続状態を確認します。
-   新規導入時は利用可能なサブスクを優先し、両方使えれば Claude、片方ならそのサブスクで始まります。API 接続は `/model` で明示的に選びます。委譲には Unreal の子 Session を使います。メインエージェントは利用者の指示で `unreal-agent subagent model show/set` を使い、`all` または `lead`・`worker`・`collector` ごとに接続先、モデル、effort を設定・参照できます。保存済み設定のない役割では、OpenAI API の親は GPT の子に同じ API 接続を使い、他の親は Codex のサブスクを使います。選択した接続が利用できない場合は復旧手順を案内します。
+   新規導入時に Claude と ChatGPT がどちらも利用できる場合は Claude を優先します。Copilot、キーを使う接続や別のモデルは `/model` で選べます。子 Session には[役割ごとの候補](orchestration.md)を設定できます。組み込みの既定値と CLI 操作は[プロバイダ設定](providers.md)を参照してください。
 4. 開発したいプロジェクトのディレクトリへ移動し、名前付きセッションを起動します。
 
    ```bash
@@ -85,7 +86,7 @@ runtime ファイルを再読込する Host では、子の受付時と空き枠
 macOS では、この Git チェックアウトでリビジョンをインストールします（`REV` は必須で、完全または短縮のコミットハッシュ、あるいはタグやブランチなど Git がコミットに解決できるリビジョンを指定できます）。
 
 ```bash
-make mac-install REV=<commit>
+make mac-install REV=HEAD
 ```
 
 ビルドは分離した worktree で行われ、`~/.local/opt/unreal-agent/<rev>` に配置されます。`current` リンクがそこへ切り替わり、`~/.local/bin/unreal` が書き込まれます。新しい版、それが置き換えた版、実行中のプロセスが使っている版は残し、それ以外の版は削除します。
@@ -106,7 +107,7 @@ unreal --where NAME     # Session NAME があるフォルダを表示する
 
 （`unreal-agent folders ...` がラッパー無しの同じサブコマンドです。）
 
-フォルダは、カレントディレクトリを含む Git worktree のルート（Git の外ならそのディレクトリ）で、シンボリックリンクは解決されます。フォルダごとに1つの Host が動き、設定 `~/.config/unreal-agent/folders/<ID>/runtime.json` と状態 `~/.local/state/unreal-agent/folders/<ID>/` を持ちます（`<ID>` は `r-` + フォルダパスの SHA-256 の先頭16桁の16進）。既定フォルダ（`~/.config/unreal-agent/runtime.json` の `Runtime.Workspace`）はそのファイルと `~/.local/state/unreal-agent` をそのまま使い、追加フラグ無しで起動します。Claude のログイン、OpenCode Go の API キー、`unreal-agent subagent model` の選択は全フォルダで共有されます。Claude のサンドボックスはその Host の socket だけを許可するので、サブエージェント CLI も動きます。
+フォルダは、カレントディレクトリを含む Git worktree のルート（Git の外ならそのディレクトリ）で、シンボリックリンクは解決されます。フォルダごとに1つの Host が動き、設定 `~/.config/unreal-agent/folders/<ID>/runtime.json` と状態 `~/.local/state/unreal-agent/folders/<ID>/` を持ちます（`<ID>` は `r-` + フォルダパスの SHA-256 の先頭16桁の16進）。既定フォルダ（`~/.config/unreal-agent/runtime.json` の `Runtime.Workspace`）はそのファイルと `~/.local/state/unreal-agent` をそのまま使い、追加フラグ無しで起動します。Claude のログイン、OpenCode Go の API キー、子の役割の初期値は全フォルダで共有されます。各 Session では独自の選択が保存されます。Claude のサンドボックスはその Host の socket だけを許可するので、サブエージェント CLI も動きます。
 
 以前のリビジョンに戻すには `make mac-install REV=<older commit>` を実行します。
 
@@ -193,6 +194,6 @@ Sandbox が UTC の場合は、手順 2 の `development.sh` に `--time-zone As
 共通ランチャーはこの親ディレクトリを `--shared-state-directory` で渡し、同じ環境の全ワークスペース・instance で
 キーと `subagent-model.json` のロール初期値を共有し、モデル選択は Session ごとに保存します。Mac のランチャーも同じ保存先です。
 旧リポジトリ別モデル設定は共有ファイルがないときに起動時に移行し、元ファイルを残します。
-共有済みの選択は上書きしません。Session・ログの保存先は従来どおりです。[詳細](../opencode-go.md#サブエージェントのモデルを選ぶ)。
+共有済みの選択は上書きしません。Session・ログの保存先は従来どおりです。[詳細](opencode-go.md#roles)。
 
 `KIT.json` の `opencode_go_enabled` が `false` の配布物は、どちらのキー指定も「この配布物では OpenCode Go は使えません」と案内して拒否します。`unreal-agent-auth` でのキー登録も拒否し、環境変数や設定ファイルでは有効に戻せません。以前の Session は選択を保持して開き、`/model` でほかの接続を選ぶよう案内します。実行ファイル自体の判定は `unreal-agent --version` で確認できます。変更にはソースからの再ビルドが必要です。[配布手順](distribution.md#opencode-go-を無効にした配布物)を参照してください。

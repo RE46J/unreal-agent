@@ -27,7 +27,11 @@ and by people working on this repository.
 - Host/Session ownership, canonical Operations and receipts, Permission,
   Registry/Translator, the multi-provider runtime, Context Engine, Project
   Instructions, TUI/Orchestration, Markdown Export and the LSP/DAP boundaries.
-- No automatic fallback to another provider or to an API key.
+- Keep automatic alternatives off by default. Only individually approved
+  candidates for that purpose may receive work under the documented conditions
+  in [orchestration settings](docs/orchestration.md). Registration is not approval.
+- Update English guides and [Japanese translations](docs/ja/README.md) together.
+  See the [Japanese contributor notes](docs/ja/agent-guide.md).
 - Claude delegates through `~/.local/bin/unreal-agent subagent`. Unreal disables
   Claude Code's Agent, Task, and Monitor in its Sessions. Hand work to a child
   and end the turn to resume on its completion notice. Use `wait` for results

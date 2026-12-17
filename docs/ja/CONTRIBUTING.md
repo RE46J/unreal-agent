@@ -43,7 +43,7 @@ make build
 ```bash
 make prepush
 # 特定のリビジョン以降のコミット済み変更も含めて検査する場合:
-make prepush BASE=<rev>
+make prepush BASE=HEAD~1
 ```
 
 `make prepush` は以下を順番に実行します。
@@ -60,7 +60,7 @@ make prepush BASE=<rev>
 go test -race -count=1 -p 1 ./...
 ```
 
-CI では `main` への push、Pull Request、手動実行時に Ubuntu 上で `make test check build`（`-race` 込み）を実行し、別ジョブで Harbor、Docker スモークテスト、配布スクリプトのテストを実行します。
+CI は `main` への push、Pull Request、手動実行時に Ubuntu で `make test-ci check build` と Python テストを実行します。Go の競合検査では時間のかかった上位20件を表示します。別ジョブで Harbor と Docker のスモークテストを実行します。
 
 ## 維持すべき設計原則
 
@@ -68,9 +68,13 @@ CI では `main` への push、Pull Request、手動実行時に Ubuntu 上で `
 - **Host と Session の所有権:** バックグラウンドの Host が Session の状態、書き込みロック、正規（canonical）履歴を所有する。
 - **Operation と Receipt（受領証）:** Translator は純粋関数として保ち、副作用はすべて Operation Manager を通じて永続化された Receipt とともに実行する。
 - **権限の強制:** 実行境界（`permission.Policy` および対話的権限モード）で確実に検査する。
-- **プロバイダランタイム:** 別プロバイダや API キーへの自動フォールバックを行わない。
+- **プロバイダ**　下位候補への自動切替には、その用途と候補の組み合わせに対する明示的な許可が必要です。[オーケストレーションの規則](orchestration.md)とログイン検出を分けて扱います。
 - **コンテキストエンジンとプロジェクト指示書:** 決定論的なコンテキスト構築とスナップショット規則を維持する。
 - **LSP / DAP の分離:** 言語サーバーやデバッガのライフサイクルを推論や TUI 描画と混同しない。
+
+## ドキュメントの更新
+
+英語版を原本とし、`docs/ja/` の日本語版を一緒に更新します。コマンドと既定値を実装と照合し、過去の計測は現在の手順と区別します。[公開版の作業ルール](agent-guide.md)も参照してください。
 
 ## 関連ドキュメント
 

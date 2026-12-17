@@ -2,7 +2,7 @@
 
 **Language:** English | [日本語](ja/install.md)
 
-The Unreal Agent common kit runs on **Linux amd64** (including WSL and Linux Docker Sandboxes). One installation supports Claude and ChatGPT subscription logins and optional OpenAI / Anthropic API key connections.
+The common kit runs on **Linux amd64**, including WSL and Linux Docker Sandboxes. One installation covers Claude, ChatGPT, GitHub Copilot, optional API keys, named compatible services and OpenCode Go when enabled.
 
 ## System Requirements
 
@@ -18,9 +18,10 @@ For a subscription connection, prepare the login inside the Linux environment wh
 
 - **Claude:** Install the official Claude Code CLI, run `claude` in Bash, and execute `/login` inside Claude Code with your Claude subscription.
 - **Codex:** Install the official Codex CLI and run `codex login` in Bash with your ChatGPT subscription.
+- **GitHub Copilot:** Install the official `copilot` CLI in the same environment and run `copilot login`. Select the connection in `/model` after installation.
 - **Docker Sandbox (host-managed Codex OAuth):** Prepare the host login instead. See [Providers — Docker Sandboxes Codex OAuth](providers.md#docker-sandboxes-codex-oauth).
 
-> **Note:** Use `/login` to launch the official ChatGPT, Claude or Copilot login command. You can also change a managed API key or add a named OpenAI-compatible service from the terminal. With neither subscription ready, installation still succeeds (exit code `0`). After a later login, run `/model refresh` and select the connection; no reinstall is needed. If you explicitly disabled a subscription provider, re-enable it with `bash development.sh --configure-providers --codex-auto` for Codex or `bash development.sh --configure-providers` for Claude.
+> **Note:** Use `/login` to launch the official ChatGPT, Claude or Copilot login command. You can also change a managed API key or add a named OpenAI-compatible service from the terminal. See [connections](connections.md) for details. Installation also succeeds without a login (exit code `0`). After a later login, run `/model refresh` and select the connection; no reinstall is needed. If you explicitly disabled a subscription provider, re-enable it with `bash development.sh --configure-providers --codex-auto` for Codex or `bash development.sh --configure-providers` for Claude.
 
 ### Optional: Register an API Key Connection
 
@@ -33,7 +34,7 @@ bash development.sh --openai-api-key-file /absolute/openai.key --anthropic-api-k
 
 Settings store only the file paths, never key values. Files without permissions 0600 are rejected. Alternatively, explicitly name an environment source with `--openai-api-key-env NAME` or `--anthropic-api-key-env NAME`.
 
-**API billing is separate from the subscription.** Merely having `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in the environment never enables API use. Registration does not select an API connection: after launch, choose `OpenAI API（API キー・別課金）` or `Claude（API キー・別課金）` in `/model`. This also applies when only API connections are registered. Sessions keep their selection, and expired subscriptions never fall back to API keys. See [Providers](providers.md#optional-api-key-connections) for explicit initial selection and nonsecret `runtime.json` references.
+**API billing is separate from the subscription.** Merely having `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` in the environment never enables API use. Registration does not select an API connection: after launch, choose `OpenAI API（API キー・別課金）` or `Claude（API キー・別課金）` in `/model`. This also applies when only API connections are registered. An expired subscription login still needs reauthentication. Automatic alternatives require [separate approval](orchestration.md) and may incur charges. See [Providers](providers.md#optional-api-key-connections) for explicit initial selection and nonsecret `runtime.json` references.
 
 ---
 
@@ -57,7 +58,7 @@ Settings store only the file paths, never key values. Files without permissions 
    ```
 
 3. Check the printed connection summary.
-   Among ready subscriptions, a new installation starts with Claude when both are ready, or the ready subscription. API connections require explicit selection in `/model`. Delegation always uses Unreal child Sessions. On the user's instruction, the main agent uses `unreal-agent subagent model show/set` to read or change the connection, model, or effort for `lead`, `worker`, `collector`, or `all`. Without a saved choice, an OpenAI API parent uses its API connection for built-in GPT children. Other parents use the Codex subscription. If a role's connection is unavailable, Unreal reports the recovery steps.
+   On a fresh install, Unreal prefers Claude among ready Claude and ChatGPT logins. Use `/model` to choose Copilot, a key-based connection or a different model. Set [role-specific candidates](orchestration.md) for child Sessions. See [providers](providers.md) for built-in defaults and CLI options.
 4. Navigate to your project directory and start a named Session:
 
    ```bash
@@ -85,7 +86,7 @@ Hosts with a live runtime file reread the setting at child admission and while w
 On macOS, install a revision from this Git checkout (`REV` is required; it can be a full or abbreviated commit hash, or another revision Git resolves to a commit such as a tag or branch):
 
 ```bash
-make mac-install REV=<commit>
+make mac-install REV=HEAD
 ```
 
 The build runs in a detached worktree and installs to `~/.local/opt/unreal-agent/<rev>`; the `current` link is switched to it and `~/.local/bin/unreal` is written. The current version, the version it replaced and any version a running process still uses are kept; other versions are removed.
@@ -187,5 +188,7 @@ Pass these flags to `bash development.sh` during installation or update (not to 
 ### OpenCode Go key and distributor build choice
 
 Enabled kits also accept `bash development.sh --opencode-go-api-key-file /absolute/go.key` (a 0600 file) or `--opencode-go-api-key-env MY_GO_KEY` (an explicitly named environment variable). The key is stored in Unreal’s managed store without printing it; select OpenCode Go explicitly with `/model`.
+
+The common launcher shares the managed credential directory and default subagent choices across workspaces. An existing shared choice is preserved. Session records and logs remain workspace-specific. See [role selection](opencode-go.md#roles).
 
 A kit marked `opencode_go_enabled: false` in `KIT.json` rejects both options with a distribution-disabled message. Saving a key through `unreal-agent-auth` also fails in that build. Runtime settings and environment variables cannot restore the connection. An older Session choosing it stays open with guidance to use `/model` for another connection. Use `unreal-agent --version` to check the compiled choice; rebuilding from source is required to change it. See [distribution builds](distribution.md#distribution-builds-without-opencode-go).

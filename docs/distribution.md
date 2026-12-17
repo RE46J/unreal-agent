@@ -2,7 +2,7 @@
 
 **Language:** English | [日本語](ja/distribution.md)
 
-The official distribution format is the **Linux amd64 common kit** (`CGO_ENABLED=1` with Tree-sitter AST support). A single kit supports both Claude and Codex while keeping authentication owned by the external CLIs.
+The official distribution format is the **Linux amd64 common kit** (`CGO_ENABLED=1` with Tree-sitter AST support). One kit supports the [available connections](connections.md). The official CLIs or a configured proxy manage subscription logins. Supply keys separately when using key-based connections.
 
 ---
 
@@ -13,7 +13,7 @@ Before committing any change, run the pre-commit check script:
 ```bash
 make prepush
 # Or check all changes since a specific revision:
-make prepush BASE=<rev>
+make prepush BASE=HEAD~1
 ```
 
 ### What Runs Where
@@ -21,7 +21,7 @@ make prepush BASE=<rev>
 | Check Suite | Command / Workflow | What It Verifies |
 | --- | --- | --- |
 | **Local pre-commit** | `make prepush` | `gofmt`, `go vet`, affected Go package tests (or `./...` when non-Go files change), Python script tests (`scripts/test_*.py`), and Harbor checks if `benchmarks/harbor/` changed |
-| **Main CI** | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Full `make test check build` with `-race` on Ubuntu 24.04, Python script tests, Harbor adapter build & Docker smoke test |
+| **Main CI** | [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) | Full `make test-ci check build` with `-race` on Ubuntu 24.04, Python script tests, Harbor adapter build & Docker smoke test |
 | **Fuzzing** | [`.github/workflows/fuzz.yml`](../.github/workflows/fuzz.yml) | Scheduled/manual Go fuzzing (normal `go test` runs always execute seed corpora) |
 
 ---

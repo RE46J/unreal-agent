@@ -43,8 +43,10 @@ A **Session** is a persistent conversation tied to a workspace (your Git worktre
 
 1. **Slash commands:** Type `/` to open the command menu. Use `Up`/`Down` to navigate, `Tab` to autocomplete, and `Enter` to select.
 2. **Choose model & permissions:**
-   - `/model` — Switch provider (`Claude` or `Codex`), model, and reasoning effort.
-   - `/permissions` — Switch between `Read Only`, `Ask for Approval`, and `Full Access`.
+   - `/login` — [Sign in, update managed keys or add a compatible service](connections.md).
+   - `/model` — Select the connection, model and supported effort, or open [orchestration settings](orchestration.md).
+   - `/display` — Change model names, connection markers and Split layout.
+   - `/permissions` — Review pending actions or change permission mode.
 3. **Send tasks:** Type your message and press `Enter`.
 4. **Navigate:** Use `Page Up` / `Page Down` (or mouse wheel) to scroll history. Run `/help` at any time to view commands and shortcuts.
 
@@ -140,7 +142,7 @@ Each call shares one `max_bytes` allowance across its results. The default is 16
 
 ### Copy to Clipboard (`/copy`)
 
-- `/copy` — Opens an interactive message picker. Use `Up`/`Down` to move, `Space` to toggle multiple messages, and `Enter` to copy.
+- `/copy` — Choose **すべて** for the full conversation or use ↑↓ to pick messages. Press `Space` to select several, `Enter` to copy or `L` for the latest public reply. The picker loads earlier pages as needed.
 - `/copy last` — Copies the latest public agent response.
 - `/copy all` — Copies the entire public conversation as Markdown.
 
@@ -152,7 +154,7 @@ Each call shares one `max_bytes` allowance across its results. The default is 16
 - Direct shortcuts: `/export last`, `/export all`, `/export pick`.
 - Files are written to `${XDG_STATE_HOME:-$HOME/.local/state}/unreal-agent/exports` and the exact path is printed in the TUI.
 
-Both `/copy` and `/export` read from the complete canonical history (even messages scrolled off-screen) and omit internal reasoning, compaction markers, and routine background child traffic.
+Both `/copy` and `/export` read from the complete canonical history (even messages scrolled off-screen) and omit internal reasoning, compaction markers, and routine background child traffic. Opening the picker starts with the newest page. For context beyond the public transcript, [look up original evidence](context-3layer.md) or [restore an externally stored child](cold-archive.md).
 
 ---
 

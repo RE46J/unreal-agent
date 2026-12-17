@@ -19,11 +19,12 @@ type configuration struct {
 	Protocol  int
 	SignedOut bool
 	// DelayMS stalls the CLI before it answers connect, as a slow start does.
-	DelayMS int
-	Catalog jsontext.Value
-	Model   string
-	Steps   []step
-	Final   string
+	DelayMS        int
+	Catalog        jsontext.Value
+	Model          string
+	QuotaSnapshots jsontext.Value
+	Steps          []step
+	Final          string
 }
 
 type step struct {
@@ -336,8 +337,12 @@ func playSteps(p *peer, session, model string, c configuration) bool {
 			p.event(session, "tool.execution_complete", map[string]any{"toolCallId": call, "success": false, "error": map[string]any{"code": "denied", "message": "denied by hook"}})
 			continue
 		}
-		if !approve(p, session, call, s) {
+		approved, answered := approve(p, session, call, s)
+		if !answered {
 			return false
+		}
+		if !approved {
+			continue
 		}
 		if p.ask("hooks.invoke", map[string]any{"sessionId": session, "hookType": "postToolUse", "input": map[string]any{
 			"toolCallId": call, "toolName": s.Tool, "toolArgs": s.Input,
@@ -350,7 +355,11 @@ func playSteps(p *peer, session, model string, c configuration) bool {
 	if strings.TrimSpace(c.Final) != "" {
 		p.event(session, "assistant.message", map[string]any{"messageId": "final", "content": c.Final})
 	}
-	p.event(session, "assistant.usage", usageData(model, 200, 20))
+	usage := usageData(model, 200, 20)
+	if c.QuotaSnapshots.Kind() == '{' {
+		usage["quotaSnapshots"] = c.QuotaSnapshots
+	}
+	p.event(session, "assistant.usage", usage)
 	p.event(session, "session.idle", map[string]any{"mode": "interactive"})
 	return true
 }
@@ -377,7 +386,8 @@ func denied(result jsontext.Value) bool {
 
 // approve asks Unreal for the call's permission and waits for its answer, as
 // the real CLI does after an empty preToolUse answer.
-func approve(p *peer, session, call string, s step) bool {
+// A rejection ends just this call. An abort or disconnect ends the turn.
+func approve(p *peer, session, call string, s step) (approved, answered bool) {
 	request := map[string]any{"kind": "shell", "toolCallId": call, "intention": "fake call"}
 	switch s.Tool {
 	case "bash", "powershell":
@@ -394,34 +404,41 @@ func approve(p *peer, session, call string, s step) bool {
 	for {
 		m := p.next()
 		if m == nil {
-			return false
+			return false, false
 		}
 		switch m.Method {
 		case "session.abort":
 			p.reply(m, map[string]any{})
 			p.event(session, "session.idle", map[string]any{"mode": "interactive"})
-			return false
+			return false, false
 		case "session.permissions.handlePendingPermissionRequest":
-			p.reply(m, map[string]any{})
 			var params struct {
-				Result struct {
-					Kind string `json:"kind"`
+				SessionID string `json:"sessionId"`
+				RequestID string `json:"requestId"`
+				Result    struct {
+					Kind     string `json:"kind"`
+					Feedback string `json:"feedback"`
 				} `json:"result"`
 			}
-			_ = json.Unmarshal(m.Params, &params)
-			approved := strings.HasPrefix(params.Result.Kind, "approve")
+			if json.Unmarshal(m.Params, &params) != nil || params.SessionID != session || params.RequestID != requestID ||
+				(params.Result.Kind != "approve-once" && (params.Result.Kind != "reject" || params.Result.Feedback == "")) {
+				p.fail(m, -32602, "invalid permission answer")
+				return false, false
+			}
+			p.reply(m, map[string]any{})
+			approved = params.Result.Kind == "approve-once"
 			p.event(session, "permission.completed", map[string]any{"requestId": requestID, "toolCallId": call,
 				"result": map[string]any{"kind": map[bool]string{true: "approved", false: "denied-interactively-by-user"}[approved]}})
 			if !approved {
 				p.event(session, "tool.execution_complete", map[string]any{"toolCallId": call, "success": false, "error": map[string]any{"code": "denied", "message": "rejected"}})
 			}
-			return approved
+			return approved, true
 		default:
 			if !m.isRequest() {
 				continue
 			}
 			p.fail(m, -32601, "Unhandled method "+m.Method)
-			return false
+			return false, false
 		}
 	}
 }

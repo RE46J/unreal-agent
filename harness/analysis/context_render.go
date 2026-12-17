@@ -91,6 +91,8 @@ var recordColumns = []contextColumn{
 
 var questionColumns = []contextColumn{
 	{"user_questions", "【要確認】 questions", ""},
+	{"assistant_messages", "Assistant messages", ""},
+	{"marked_message_percent", "Messages marked 【要確認】", "%"},
 	{"work_seconds", "Observed work time", " s"},
 	{"questions_per_hour", "Questions per work hour", ""},
 }
@@ -344,6 +346,7 @@ func contextNotes(r *ContextMeasurements) []string {
 	lines := []string{
 		"Tree totals include archived descendants. Boundary sizes and intervals are means of known samples in rollups.",
 		"Cache hit ratio uses paired cache reads and total input. List-price equivalents in USD use " + r.PriceTable,
+		"Question counts cover messages starting with 【要確認】. Their share uses nonempty assistant messages in the same group.",
 		"Work time is the union of recorded turn and tool intervals per Session. Tree work hours sum Session hours.",
 		"Child reviews use the strategy at delegation and the child's model. Rejection rate uses normally ended children with explicit reviews.",
 	}

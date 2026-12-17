@@ -43,7 +43,7 @@ Before every commit, run:
 ```bash
 make prepush
 # Or include committed changes since a base revision:
-make prepush BASE=<rev>
+make prepush BASE=HEAD~1
 ```
 
 What `make prepush` runs:
@@ -60,7 +60,7 @@ Before completing a milestone, run the full Go test suite with the race detector
 go test -race -count=1 -p 1 ./...
 ```
 
-CI runs `make test check build` (including the race detector) on pushes to `main`, pull requests, and manual runs, alongside separate jobs for Harbor, Docker smoke tests, and distribution scripts.
+For pushes to `main`, pull requests and manual runs, CI runs `make test-ci check build` and the Python tests on Ubuntu. The Go race test report lists the 20 slowest tests. A separate job runs Harbor and Docker smoke tests.
 
 ## Architectural Rules to Preserve
 
@@ -68,9 +68,13 @@ When modifying the codebase, keep these core boundaries intact:
 - **Host & Session ownership:** The background Host owns Session state, writer locks, and canonical history.
 - **Canonical Operations & Receipts:** Translators are pure; side effects run through the Operation Manager with durable receipts.
 - **Permission enforcement:** Checked at concrete execution boundaries (`permission.Policy` and interactive permission modes).
-- **Provider runtime:** No automatic fallback to another provider or to an API key.
+- **Provider runtime.** Switching to a lower-ranked candidate requires explicit approval for that purpose and exact candidate. Keep [orchestration rules](docs/orchestration.md) separate from login discovery.
 - **Context Engine & Project Instructions:** Deterministic projection and snapshot rules.
 - **LSP & DAP isolation:** Language server and debugger lifecycles remain separate from inference and TUI rendering.
+
+## Documentation changes
+
+Use the English guide as the source and update its Japanese counterpart in `docs/ja/` together. Check the commands and defaults against the implementation. Keep historical measurements separate from current instructions. See the [public agent guidance](AGENTS.md).
 
 ## Related Developer Documentation
 

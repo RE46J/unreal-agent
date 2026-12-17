@@ -4,13 +4,14 @@
 
 ## Login Required or Expired
 
-If you see `auth required`, `external_reauth_required`, `OAuth session expired`, or `OAuth token has expired`, the active provider's external login needs to be refreshed. Unreal never switches providers automatically or falls back to an API key.
+If you see `auth required`, `external_reauth_required`, `OAuth session expired`, or `OAuth token has expired`, the active provider's external login needs to be refreshed. A login error on its own does not trigger [automatic switching](orchestration.md).
 
 ### How to Fix
 
 1. **Refresh the login in the same Linux environment where Unreal runs:**
    - **Claude:** Open a Bash shell, run `claude`, and execute `/login` inside Claude Code. *(In a Docker Sandbox on Windows, you can run `sbx exec -it <sandbox> claude`.)*
    - **Codex (Standard):** Run `codex login` in Bash.
+   - **GitHub Copilot.** Use `/login` → GitHub Copilot or run `copilot login` in Bash.
    - **Codex (Docker Sandbox OAuth):** Repair the host OAuth login (`sbx secret set openai --oauth`) and Sandbox proxy route. See [Providers](providers.md#docker-sandboxes-codex-oauth).
 2. **Reload the provider in Unreal:** Return to Unreal and run `/model refresh` (or select the provider in `/model`).
 3. **Resume if stopped:** If the Session stopped due to the error, run `/resume`.
@@ -47,15 +48,24 @@ If `unreal` does not start or points to the wrong command:
 
 ## Models Are Missing or Out of Date
 
-1. Confirm that the external CLI (`claude` or `codex`) is installed and signed in.
+1. For subscription logins, check the relevant CLI (`claude`, `codex` or `copilot`) in the environment running Unreal.
 2. **For standard Codex OAuth:** If `models_cache.json` is missing on a fresh install, start the `codex` CLI once so it populates its local model cache.
 3. Run `/model refresh` inside Unreal to re-probe provider availability and model catalogs.
+4. For a named compatible service, press `R` in its model list. If discovery fails, keep using registered models or [add a model ID manually](connections.md). For older versions see `/model versions`.
 
 > **Notes:**
 > - In Docker Sandbox Codex OAuth mode, if a live `codex app-server` catalog query fails or times out, Unreal retains the last successful cached catalog (`~/.cache/unreal-agent/codex-cli-catalog.json`).
 > - A model appearing in the catalog does not guarantee that your subscription tier has entitlement to run it.
 
 ---
+
+## Starting and finishing child agents
+
+An accepted request can still be starting (起動中) or queued (順番待ち). Split and Orchestration exclude both from the working count. Open the child for its first model response and progress.
+
+- A lead can start even if a configured worker model is missing. Check the role and connection in the warning. Correct the selection before starting that worker. Existing version substitution rules still apply.
+- If the start result is uncertain, `/children retry-start` reuses the original input ID. Resolve a rejected connection or model before starting again.
+- Finished children leave the active list without waiting for user input. Their reports stay in history. Continuing a child shows its latest assignment.
 
 ## Reconnecting, Resuming, and Retrying
 

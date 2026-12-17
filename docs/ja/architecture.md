@@ -38,11 +38,12 @@ Unreal Agent は、**会話履歴とツール実行の所有権を持つバッ�
 
 ## 3. プロバイダ・コンテキスト・外部プロトコル統合
 
-[ランタイム構成](../../cmd/internal/agentrunner/runtime.go) は、同じ Host の背後に2つのサブスクリプション経路を統合しています。
+[ランタイム](../../cmd/internal/agentrunner/runtime.go)は複数の接続先を同じ Host に統合します。
 
 - **Codex (`openai-codex`):** Unreal 内蔵の Responses アダプタとツール実行パイプラインを使用します。
 - **Claude (`claude`):** Claude Code CLI を起動し、会話管理と内蔵ツールは CLI に任せつつ、承認判定を Unreal が担います。CLI が実行を辞退した Bash コマンドは Unreal の Bash 実行器で処理します。
-- **外部所有の認証情報:** ランタイム設定には秘匿情報を含まない選択状態のみを記録し、認証トークンは外部 CLI（または Docker Sandbox プロキシ）が所有します。エラー時に別プロバイダへ自動切替することはありません。
+- **GitHub Copilot（`github-copilot`）**　公式 CLI がログインを管理し、Unreal とは JSON-RPC で通信します。承認と操作の記録は Unreal が担います。
+- **API と互換接続**　[プロバイダ設定](providers.md)と[接続プロファイル](connections.md)は認証情報の参照先を保持します。OAuth トークンは外部 CLI またはプロキシが管理します。自動切替は[許可済みの候補](orchestration.md)だけに限ります。
 - **LSP / DAP の分離:** 言語サーバー（`harness/lsp`）およびデバッガ（`harness/dap`）は独立したライフサイクルを持ちます。LSP によるファイル編集は共通の Mutation サービスを経由し、モデル推論や TUI 描画、認可ロジックとは分離されています。
 
 ---
@@ -77,7 +78,7 @@ Unreal Agent は、**会話履歴とツール実行の所有権を持つバッ�
    ```
    ※ 共通キットのラッパーとは異なり、引数なしで `bin/unreal` を実行するとセッション一覧ではなく `default` という名前のセッションを開きます。
 
-初回起動時に設定ファイルが存在しない場合、プロバイダ自動検出が走って `runtime.json` を生成します（両方使える場合は Claude を優先。`UNREAL_HARNESS_LLM_PROVIDER` と `UNREAL_HARNESS_LLM_MODEL` で明示指定も可能）。必要に応じてバックグラウンド Host を起動し、準備完了を待ってからセッションへ接続します。
+初回起動時に設定ファイルが存在しない場合、プロバイダ自動検出が走って `runtime.json` を生成します（Claude と ChatGPT がどちらも使える場合は Claude を優先。`UNREAL_HARNESS_LLM_PROVIDER` と `UNREAL_HARNESS_LLM_MODEL` で明示指定も可能）。必要に応じてバックグラウンド Host を起動し、準備完了を待ってからセッションへ接続します。
 
 ### 既存 Host との互換性確認
 

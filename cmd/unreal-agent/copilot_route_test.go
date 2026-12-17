@@ -25,6 +25,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/profile"
 	"github.com/unreallabsai/unreal-agent/harness/provider"
+	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 	"github.com/unreallabsai/unreal-agent/harness/tool"
@@ -603,5 +604,96 @@ func TestCopilotRouteSaysWhyItIsUnavailable(t *testing.T) {
 	}
 	if reply.Error != "provider_unavailable" {
 		t.Fatalf("the refusal = %+v", reply)
+	}
+}
+
+// Exercise actual Host decisions over the protocol fixture. An interrupted
+// prompt must leave no permission behind or complete as an accepted tool.
+func TestCopilotRouteAsksForShellAndResumes(t *testing.T) {
+	f := testcopilot.New(t)
+	t.Setenv("UNREAL_TESTCOPILOT_DIR", f.Directory)
+	c, _, _ := startInteractiveHost(t, copilotRouteConfiguration(t, f), "--normal-runtime")
+	for _, action := range []string{"allow", "deny", "interrupt"} {
+		t.Run(action, func(t *testing.T) {
+			id := session.ID("copilot-ask-" + action)
+			v, err := c.Open(t.Context(), host.Create, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			control, err := c.WatchPermissions(t.Context(), id, v.Generation)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer control.Cancel()
+			setGatewayHumanMode(t, control, permission.Ask)
+			before := len(f.Openings(t))
+			if action == "interrupt" {
+				// Establish a conversation whose binding the next two processes must reuse.
+				f.Set(t, testcopilot.Config{Final: "Ready for instructions"})
+				submitInteractive(t, c, v, "start", "Start the conversation.")
+				inspectInteractive(t, c, id, func(v host.View) bool {
+					return hasFinalText(v, "Ready for instructions") && v.Progress == nil
+				})
+			}
+
+			f.Set(t, testcopilot.Config{Final: "Shell decision received", Steps: []testcopilot.Step{
+				{Tool: "bash", Input: []byte(`{"command":"printf hello > greeting.txt"}`), Result: "written"},
+			}, QuotaSnapshots: []byte(`{"chat":{"remainingPercentage":99},"premium_interactions":{"remainingPercentage":37,"resetDate":"2027-01-01T00:00:00Z"}}`)})
+			submitInteractive(t, c, v, "write", "Write the greeting.")
+			pending := inspectInteractive(t, c, id, func(v host.View) bool { return len(v.Permissions.Pending) == 1 })
+			request := pending.Permissions.Pending[0]
+			if request.Tool != tool.BashName || !strings.Contains(request.Scope, "greeting.txt") || len(pending.Operations) != 0 {
+				t.Fatalf("pending request = %+v, operations = %v", request, pending.Operations)
+			}
+			if action == "interrupt" {
+				f.Set(t, testcopilot.Config{Final: "Resumed after interruption"})
+				input := inbox.Input{ID: "interrupt", Kind: inbox.InputControl, Payload: []byte(`{"Mode":"interrupt"}`)}
+				if _, err := c.Submit(t.Context(), id, v.Generation, input); err != nil {
+					t.Fatal(err)
+				}
+				inspectInteractive(t, c, id, func(v host.View) bool {
+					return len(v.Permissions.Pending) == 0 && v.Progress == nil
+				})
+				submitInteractive(t, c, v, "resume", "Resume without writing.")
+				end := inspectInteractive(t, c, id, func(v host.View) bool {
+					return hasFinalText(v, "Resumed after interruption") && v.Progress == nil
+				})
+				if hasFinalText(end, "Shell decision received") || len(end.Operations) != 0 || len(end.Permissions.Pending) != 0 {
+					t.Fatal("interrupted tool completed or left a pending permission")
+				}
+				opens := f.Openings(t)[before:]
+				if len(opens) != 3 || opens[0].Method != "session.create" || opens[1].Method != "session.resume" || opens[2].Method != "session.resume" ||
+					opens[0].SessionID == "" || opens[0].SessionID != opens[1].SessionID || opens[1].SessionID != opens[2].SessionID {
+					t.Fatalf("conversation openings = %+v", opens)
+				}
+				return
+			}
+			allow := action == "allow"
+			if _, err := control.Request(t.Context(), permission.ControlRequest{Action: "decide", Expected: pending.Permissions.Revision, Operation: request.ID, Allow: allow}); err != nil {
+				t.Fatal(err)
+			}
+			end := inspectInteractive(t, c, id, func(v host.View) bool {
+				return hasFinalText(v, "Shell decision received") && v.Progress == nil
+			})
+			status := copilotRecordStatus(t, end)
+			if len(end.Permissions.Pending) != 0 {
+				t.Fatal("pending approval after decision")
+			}
+			if allow {
+				if status.Error != "" || len(status.WaitingFor) != 1 || len(end.Operations) != 1 || end.Operations[0].ID != status.WaitingFor[0] || end.Operations[0].Status != operation.StatusCompleted {
+					t.Fatalf("approved receipt = %+v, operations = %+v", status, end.Operations)
+				}
+			} else if status.Error != "rejected" || len(status.WaitingFor) != 0 || len(end.Operations) != 0 {
+				t.Fatalf("rejected receipt = %+v, operations = %+v", status, end.Operations)
+			}
+			tail, err := c.InspectBefore(t.Context(), id, 0, 1)
+			if err != nil || tail.HistoryState == nil {
+				t.Fatalf("missing history state: %v", err)
+			}
+			usage := tail.HistoryState.SubscriptionUsage
+			if len(usage) != 1 || usage[0].Provider != copilotagent.ProviderID || usage[0].Window != "monthly" || usage[0].UsedPercent == nil || *usage[0].UsedPercent != 63 || usage[0].ResetsAt.Format(time.DateOnly) != "2027-01-01" {
+				t.Fatalf("month = %+v", usage)
+			}
+		})
 	}
 }

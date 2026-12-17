@@ -4,28 +4,36 @@
 
 **Language:** English | [日本語](ja/providers.md)
 
-Unreal Agent supports Claude and ChatGPT subscription logins, optional OpenAI and Anthropic API connections, and OpenCode Go under a single installation and `/model` menu. **API key connections require explicit selection or approval as an alternative.** OpenAI and Anthropic APIs bill separately. OpenCode Go uses its subscription key. When starting a child by purpose or explicitly applying the main selection, only alternatives approved with B in [orchestration settings](orchestration.md) are eligible for automatic switching. See [OpenCode Go](#opencode-go-api-key).
+One installation supports Claude, ChatGPT, GitHub Copilot, OpenAI and Anthropic API keys, OpenCode Go and named OpenAI-compatible services. [Set up a connection](connections.md), then select it in `/model`. Registration alone does not select a key-based connection.
 
 ---
 
 ## Switching Models (`/model`)
 
-1. Run `/model` in the TUI and choose a connection: `ChatGPT（サブスク）`, `Claude（サブスク）`, `OpenAI API（API キー・別課金）`, or `Claude（API キー・別課金）`. `OpenCode Go` appears after its key is saved. API connections require explicit registration.
+1. Open `/model` and choose a connection. Use `/login` to sign in, register OpenCode Go or add a named service. The [installer](install.md) can register separate OpenAI and Anthropic API key sources.
 2. Select a model from that connection's catalog, then choose any available reasoning effort and Fast mode options.
-3. After signing in later or updating an external CLI, run `/model refresh` to re-check authentication and reload models, then select the provider in `/model`. Reinstallation is unnecessary. An existing Session keeps its selected provider until you change it.
+3. After changing an external login, run `/model refresh` to rediscover connections. For a named service, open it and press `R` to refresh its models.
 
 Unreal applies the selected connection, model, effort, and Fast mode to the next request after the current tool batch completes. Claude Code ends its current CLI turn at that boundary and continues in a fresh conversation with the completed tool results and queued messages. A running generation and any tool approvals follow their normal course. The TUI shows the pending selection until it is applied, then confirms the switch. An idle Session uses the selection for its next request.
+
+Alternatives default to manual selection. Only individually approved candidates are eligible for [automatic switching](orchestration.md) on availability checks or qualifying main-session quota rejections. The alternative receives task content and may incur separate charges.
 
 During a usage-limit wait, choosing a different model or connection immediately resumes the pending work. Changes to effort or Fast mode on the same model and connection apply when the wait ends.
 
 > **Notes:**
-> - On first launch, Unreal prefers a ready Claude or ChatGPT login: **Claude** if both subscriptions are ready, or the ready one. Registering an API connection does not select it. Even with only API connections registered, open `/model` to choose one, or explicitly set `UNREAL_HARNESS_LLM_PROVIDER=openai` or `claude-api` for the initial selection. `UNREAL_HARNESS_LLM_MODEL` can also select its model.
+> - On first launch, Unreal prefers a ready Claude or ChatGPT login: **Claude** if both subscriptions are ready, or the ready one. Registering an API connection does not select it. Even with only API connections registered, open `/model` to choose one, or explicitly set `UNREAL_HARNESS_LLM_PROVIDER=openai`, `claude-api` or `opencode-go` for the initial selection. `UNREAL_HARNESS_LLM_MODEL` can also select its model.
 > - Unavailable providers remain listed with their status and login instructions so you can see why they are disabled.
-> - With neither subscription ready, Unreal still starts. The first input shows login instructions, or directs you to `/model` when an API connection is registered. `/login` displays subscription sign-in steps.
+> - You can start without a Claude or ChatGPT login. Use `/login` to sign in and `/model` to choose an available connection.
 > - Explicitly disabled providers remain disabled after login. Re-enable Codex with `bash development.sh --configure-providers --codex-auto`, or Claude with `bash development.sh --configure-providers`.
 > - Model visibility does not guarantee inference access: the selected subscription or API account determines model access. Listing connections in `/model` does not run inference. OpenAI API catalogs are requested only after choosing that connection; Go discovery reads its public catalog without a key.
 
 ---
+
+## GitHub Copilot
+
+Run `/login` → **GitHub Copilot** or `copilot login` in the environment running Unreal. Discovery runs in the background. Select GitHub Copilot in `/model` and choose a concrete model from the CLI’s `models.list`. Auto and Fusion are excluded. Use `/model refresh` if the CLI has just been installed or updated.
+
+The `github-copilot` connection uses the official CLI in headless mode over JSON-RPC. The CLI owns the login. Unreal handles approval requests and records observed tool activity. Check `/usage` for monthly allowance data when the CLI reports it.
 
 ## Claude (via Claude Code CLI)
 
@@ -147,22 +155,22 @@ The Codex CLI is unnecessary when the proxy route is valid and a model catalog i
 
 ## OpenCode Go (API key)
 
-Unreal can add OpenCode Go as an additional provider with an API key saved in the managed credential store. It connects only to the OpenCode Go subscription endpoint (`https://opencode.ai/inference/go/openai/v1`, Responses API), never the pay-as-you-go Zen endpoint. Unreal offers the 24 models the fork's live survey verified through that endpoint, DeepSeek V4.1 Flash (`deepseek-v4.1-flash`) first. MiMo-V2.6-Flash, the two Contributor models (prompts are used for training) and the Free models are not offered.
+OpenCode Go uses its subscription key and the Responses endpoint at `https://opencode.ai/inference/go/openai/v1`. The model picker intersects the models supported by this build with the current public Go catalog. Availability and plan limits can change.
 
 ### Setup
 
-1. Save the key in the managed store (`~/.local/state/unreal-agent/credentials`, provider `opencode-go`, id `primary`) with `unreal-agent-auth login ... --key-stdin`. `/login` in the TUI shows the exact command for your installation.
-2. Run `/model refresh`. `/model` then lists `OpenCode Go · available`; no Host restart is needed.
-3. Choosing it in `/model` switches only the conversation's own model. Pick a model from the 24; models that list reasoning efforts then ask for the effort, and models whose list names none skip that step.
+1. Choose OpenCode Go in `/login` and save the key in the masked field.
+2. If you saved it outside the TUI, run `/model refresh`.
+3. Choose OpenCode Go and a model in `/model`, then choose effort if offered.
 
 ### How It Works
 
 - **Provider ID:** `opencode-go`
-- **Registration:** No config is needed. The provider is registered only while a key is saved in the managed store; without one nothing changes, `/model` does not list it, and nothing is sent to OpenCode.
+- **Registration.** The managed key enables discovery. If no key is registered, the setup option can still appear.
 - **Selection:** Saving a key only registers the connection. Choose OpenCode Go in `/model` or `unreal-agent subagent model`, or set `UNREAL_HARNESS_LLM_PROVIDER=opencode-go` explicitly at first launch. It is excluded from automatic initial selection.
 - The OpenCode Go connection sends requests only to the Go subscription endpoint above. Automatically switching to another connection requires explicit approval for that candidate and purpose.
 
-Full details: [OpenCode Go](opencode-go.md) (Japanese).
+See [OpenCode Go](opencode-go.md) for CLI setup and [billing](opencode-go-billing.md) for usage fields.
 
 ---
 
@@ -212,7 +220,7 @@ For OpenCode Go, omitting effort from a saved role uses the highest effort for l
 
 Use `subagent start --model ID [--provider ID] [--effort LEVEL]` for a single start. With only a model ID, Unreal looks for a unique match in the available registered catalogs. When multiple providers offer the model, the error lists their IDs. Supply `--provider` to select one. Separately billed API connections require an explicit selection. An explicit provider must be available and offer the requested model. Main and nested `SubagentStart` tool calls accept the same optional `model`, `provider`, and `effort` fields.
 
-A role assigned to Claude starts an Unreal child Session using the same Claude Code route as the main Session. Its model and effort come from the saved role setting. The Orchestra view shows the child, usage belongs to its Session, and approval requests go to its parent. Worker and collector role choices apply below a lead, which may use any configured provider. If the Host has no templates yet, the CLI reports when a restart is needed. See [the detailed CLI instructions](opencode-go.md#サブエージェントのモデルを選ぶ).
+A role assigned to Claude starts an Unreal child Session using the same Claude Code route as the main Session. Its model and effort come from the saved role setting. The Orchestra view shows the child, usage belongs to its Session, and approval requests go to its parent. Worker and collector role choices apply below a lead, which may use any configured provider. If the Host has no templates yet, the CLI reports when a restart is needed. See [the detailed CLI instructions](opencode-go.md#roles).
 
 ### Distributor-disabled OpenCode Go
 

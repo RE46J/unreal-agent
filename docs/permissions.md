@@ -26,6 +26,8 @@ When in **Ask for Approval** mode:
 2. Review the displayed tool name, command, or file target.
 3. Select **Allow** (focused by default) or **Deny**.
 
+If the target changes or disappears while the confirmation is open, the TUI returns you to the list or asks you to review it again. Open `/permissions` and select the pending operation again. The previous decision is never applied to a replacement request.
+
 ### Approval Lifecycle Rules
 
 - **Single-operation scope:** Selecting **Allow** grants permission for that specific operation only. Switching to **Full Access** is a separate explicit choice.
@@ -37,6 +39,7 @@ When in **Ask for Approval** mode:
 
 ## How Permissions Apply to Claude and Sub-Agents
 
+- **GitHub Copilot.** Unreal handles permission requests from the official CLI through the same approval flow.
 - **Claude Code:** Built-in Claude Code tool calls pass through Unreal's permission hook. If Claude Code refuses to run a Bash command on its own, Unreal handles it through Unreal's Bash executor under your selected permission mode (`Read Only`, `Ask for Approval`, or `Full Access`).
 - **Child agents (Sub-agents):** Child agents inherit the parent Session's permission mode (up to the configured maximum policy). Rather than interrupting you with separate approval popups for every child, child requests are routed to the parent agent, which only asks you when your confirmation is needed.
 

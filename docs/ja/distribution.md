@@ -2,7 +2,7 @@
 
 **言語:** [English](../distribution.md) | 日本語
 
-Unreal Agent の公式配布形式は **Linux amd64 向け共通キット**（CGO / Tree-sitter 有効）です。Claude と Codex の両方で同じキットを使用し、認証情報は外部 CLI が管理します。
+Unreal Agent の公式配布形式は **Linux amd64 向け共通キット**（CGO / Tree-sitter 有効）です。[各接続先](connections.md)で同じキットを使います。サブスクのログインは公式 CLI または設定済みのプロキシが管理します。キーを使う場合は別途登録します。
 
 ---
 
@@ -13,7 +13,7 @@ Unreal Agent の公式配布形式は **Linux amd64 向け共通キット**（CG
 ```bash
 make prepush
 # 特定のベースリビジョン以降のコミット済み変更も含めて検査する場合:
-make prepush BASE=<rev>
+make prepush BASE=HEAD~1
 ```
 
 ### 検査の内容
@@ -21,7 +21,7 @@ make prepush BASE=<rev>
 | 区分 | コマンド / ワークフロー | 検証内容 |
 | --- | --- | --- |
 | **コミット前チェック** | `make prepush` | `gofmt`、`go vet`、変更された Go パッケージと逆依存先のテスト（Go 以外の変更時は全 Go テスト）、`scripts/test_*.py`、および `benchmarks/harbor/` 変更時の Harbor テスト |
-| **通常 CI** | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | Ubuntu 24.04 上での `make test check build`（全パッケージ `-race` 付き）、Python テスト、Harbor アダプタのビルド・Docker スモークテスト |
+| **通常 CI** | [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) | Ubuntu 24.04 上での `make test-ci check build`（全パッケージ `-race` 付き）、Python テスト、Harbor アダプタのビルド・Docker スモークテスト |
 | **Fuzzing** | [`.github/workflows/fuzz.yml`](../../.github/workflows/fuzz.yml) | 定期・手動実行の Go ファジング（通常のテスト実行でも保存済みシードコーパスは毎回実行されます） |
 
 ---

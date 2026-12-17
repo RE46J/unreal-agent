@@ -89,7 +89,7 @@ endpoint. Product role prompts and effort levels are reused (lead: max,
 collector: medium, workers: their named effort); model names in the lead prompt
 follow the measurement model. `thinking_level: "none"` omits reasoning settings
 for the parent and all descendants. Without it, the parent's default stays high.
-The normal product's 45-second child-report batching is preserved.
+A child’s completion report can wake an idle parent immediately, without a fixed batching delay.
 
 ### Transport
 

@@ -4,28 +4,36 @@
 
 **言語:** [English](../providers.md) | 日本語
 
-Unreal Agent は共通の `/model` で、Claude・ChatGPT のサブスク、任意の OpenAI・Anthropic API 接続、OpenCode Go に対応します。**API キーを使う接続は、利用者が明示的に選択するか、切替先として許可した場合に限り使います。** OpenAI・Anthropic API は別課金、OpenCode Go は Go のサブスク用キーです。用途を指定した子の起動時やメイン候補の明示適用時には、[オーケストレーション設定](orchestration.md) で B を押して許可した候補だけが自動切替の対象です。[OpenCode Go](#opencode-go-api-key) も参照してください。
+1つの環境で Claude、ChatGPT、GitHub Copilot、OpenAI・Anthropic の API キー、OpenCode Go、名前を付けた OpenAI 互換サービスに対応します。[ログインと接続設定](connections.md)の後、`/model` で選びます。キーを登録するだけでは、その接続を選択しません。
 
 ---
 
 ## モデルの選択と切り替え (`/model`)
 
-1. TUI で `/model` を入力し、`ChatGPT（サブスク）`、`Claude（サブスク）`、`OpenAI API（API キー・別課金）`、`Claude（API キー・別課金）` から接続を選びます。キーを保存すると `OpenCode Go` も選べます。API の行は明示的に登録した場合だけ表示されます。
+1. `/model` で接続先を選びます。サブスクのログイン、OpenCode Go の登録、互換サービスの追加には `/login` を使います。別課金の OpenAI・Anthropic API のキー参照先は[インストーラー](install.md)からも指定できます。
 2. その接続のモデル一覧からモデルを選び、対応する場合は推論の深さ（effort）と Fast モードを選択します。
-3. 後からログインした場合や外部 CLI を更新した場合は、`/model refresh` で認証状態とモデル一覧を再検出し、`/model` で選択します。インストールのやり直しは不要です。既存 Session のプロバイダは自分で選び直すまで維持されます。
+3. 外部でログインし直した場合は `/model refresh` で接続先を再検出します。互換サービスのモデル一覧は接続先を開いて `R` で更新します。
 
 作業中に選んだ接続先、モデル、effort、Fast モードは、現在のツール一式が完了したあとのリクエストから適用します。Claude Code はその時点で CLI のターンを終え、ツール結果と届いたメッセージを新しい会話に引き継ぎます。実行中の生成とツール、承認は通常どおり進みます。TUI は適用まで「モデル切り替え待ち」と表示し、適用時に切り替えを知らせます。入力待ちの Session では次のリクエストから適用します。
+
+第2候補以降への切替は既定で手動です。起動時などの利用可否判定や、メインで条件を満たす利用枠の拒否があった場合、個別に許可した候補だけが[自動切替](orchestration.md)の対象です。切替先に作業内容が渡り、別料金が発生する場合があります。
 
 利用上限による待機中にモデルか接続先を変えると、進行中の作業をすぐに再開します。同じモデル・接続先で effort や Fast モードだけを変えた場合は、待機が終わると適用します。
 
 > **補足:**
 > - 初回起動時は利用できる Claude・ChatGPT のログインを優先し、両方使えれば **Claude**、片方ならその接続で始まります。API キーの登録だけではその接続を選択しません。API キーを使う接続しかなくても、起動後に `/model` で選ぶか、初期接続を `UNREAL_HARNESS_LLM_PROVIDER=openai`、`claude-api`、`opencode-go` で明示します。`UNREAL_HARNESS_LLM_MODEL` でモデルも指定できます。
 > - 未ログインのプロバイダもメニュー内に理由と準備手順付きで表示されます。
-> - サブスクが両方未準備でも起動します。最初の入力ではログイン手順を案内し、API 接続が登録済みなら `/model` へ案内します。`/login` でもサブスクの手順を確認できます。
+> - Claude や ChatGPT にログインしていなくても起動できます。`/login` で認証し、`/model` で利用できる接続先を選んでください。
 > - 明示的に無効化したプロバイダはログインだけでは有効になりません。Codex は `bash development.sh --configure-providers --codex-auto`、Claude は `bash development.sh --configure-providers` で再び有効にします。
 > - モデル一覧に表示されていても、実際の利用可否は選択したサブスクまたは API アカウントの権限に依存します。接続一覧の表示では推論しません。OpenAI API のモデル一覧はその接続を選んでから取得し、Go の自動検出はキーなしで公開モデル一覧を読みます。
 
 ---
+
+## GitHub Copilot
+
+`/login` →「GitHub Copilot」または Unreal が動く環境で `copilot login` を実行します。接続先はバックグラウンドで検出されます。`/model` で GitHub Copilot を開き、公式 CLI の `models.list` が返す具体的なモデルを選びます。Auto と Fusion は対象外です。CLI の導入・更新直後は `/model refresh` で再検出できます。
+
+`github-copilot` 接続は公式 CLI をヘッドレスモードで起動し、JSON-RPC で通信します。ログインは公式 CLI が管理し、Unreal は承認要求を扱い、観測した操作を記録します。CLI が月間枠を報告した場合は `/usage` で確認できます。
 
 ## Claude（Claude Code CLI 連携）
 
@@ -146,22 +154,22 @@ bash development.sh --openai-api-key-file /absolute/openai.key --anthropic-api-k
 <a id="opencode-go-api-key"></a>
 ## OpenCode Go（API キー）
 
-OpenCode Go は、管理ストアに API キーを保存すると追加できる 3 つ目のプロバイダです。接続先は OpenCode Go サブスクリプションのエンドポイント（`https://opencode.ai/inference/go/openai/v1`、Responses API）だけで、従量課金の Zen エンドポイントへは接続しません。利用できるのは、この窓口で実機に確かめた 24 個のモデルです（先頭は DeepSeek V4.1 Flash、`deepseek-v4.1-flash`）。MiMo-V2.6-Flash、Contributor の 2 個（送った内容が学習に使われる）、Free のモデルは出しません。
+OpenCode Go はサブスク用のキーと Responses エンドポイント `https://opencode.ai/inference/go/openai/v1` を使います。モデル一覧は、この版が対応するモデルのうち、現在の公開一覧にも載っているものです。利用可否と上限は変わる場合があります。
 
 ### セットアップ手順
 
-1. 管理ストア（`~/.local/state/unreal-agent/credentials`、`XDG_STATE_HOME` 設定時は `$XDG_STATE_HOME/unreal-agent/credentials`、プロバイダ `opencode-go`、id `primary`）に、`unreal-agent-auth login ... --key-stdin` でキーを保存します。共通キットのインストーラーと Mac のランチャーもこの保存先を使います。TUI の `/login` に、その環境での実際のコマンドが表示されます。
-2. `/model refresh` を実行します。`/model` に「OpenCode Go · available」と表示され、Host の再起動は不要です。
-3. `/model` で選ぶと、その会話自身のモデルだけが切り替わります。モデルは 24 個から選び、effort があるモデルは続けて effort も選びます（一覧に effort がないモデルは、その段階が出ません）。
+1. `/login` で OpenCode Go を選び、非表示の入力欄にキーを貼り付けて保存します。
+2. TUI の外でキーを設定した場合は `/model refresh` で接続先を再検出します。
+3. `/model` で OpenCode Go とモデルを選び、対応する場合は推論強度も選びます。
 
 ### 仕組み
 
 - **プロバイダ ID:** `opencode-go`
-- **登録:** config への登録は不要です。管理ストアにキーがある間だけ登録され、キーがなければ何も変わらず、`/model` に現れず、OpenCode へ何も送りません。
+- **登録**　管理ストアにキーがあると接続先を検出します。未登録でも設定用の項目は表示される場合があります。
 - **選択:** キーの保存は接続先の登録だけで、自動選択しません。`/model` か `unreal-agent subagent model` で選ぶか、初回に `UNREAL_HARNESS_LLM_PROVIDER=opencode-go` を明示します。自動の初期選択には含めません。
 - OpenCode Go 接続は上記の Go サブスクリプションのエンドポイントだけに送ります。別の接続への自動切替には、用途別の候補ごとに明示的な許可が必要です。
 
-詳細は [OpenCode Go](../opencode-go.md) を参照してください。
+CLI の設定方法は [OpenCode Go](opencode-go.md)、使用量の項目は[課金の記録](opencode-go-billing.md)を参照してください。
 
 ---
 
@@ -223,7 +231,7 @@ Version 1 の単一設定は全役割に適用します。Session ごとの選�
 メインと子の `SubagentStart` ツールも、任意の `model`、`provider`、`effort` フィールドを受け付けます。
 Claude を選んだ役割は、メインと同じ Claude Code 経路で Unreal の子 Session として起動します。役割のモデルと effort が適用され、オーケストラに表示されます。使用量は子 Session に記録し、承認要求は親に届きます。worker・collector の役割設定は lead 配下で適用され、lead 自身の接続先は別に選べます。
 テンプレートのない Host で設定した場合は、CLI が再起動後から有効と表示します。
-詳しい操作と effort の表は [OpenCode Go の手順](../opencode-go.md#サブエージェントのモデルを選ぶ)を参照してください。
+役割別の操作と推論強度は [OpenCode Go の手順](opencode-go.md#roles)を参照してください。
 
 ### 配布時に OpenCode Go を無効にした場合
 

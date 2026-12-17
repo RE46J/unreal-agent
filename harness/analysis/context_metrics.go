@@ -226,6 +226,7 @@ func (g contextGroups) report(questionsOnly bool) []ContextGroup {
 		c.ratio("within_hit_percent", "_within_paired_read", "_within_paired_input", 100)
 		c.ratio("record_previous_tail_percent", "record_previous_tail_calls", "_record_tail_checks", 100)
 		c.ratio("questions_per_hour", "user_questions", "work_seconds", 3600)
+		c.ratio("marked_message_percent", "user_questions", "assistant_messages", 100)
 		numbers := c.report()
 		columns := questionColumns
 		if !questionsOnly {

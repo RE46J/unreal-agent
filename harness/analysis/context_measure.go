@@ -79,11 +79,15 @@ func (m *contextReplay) project(observed bool, facts *sessionstore.ContextFacts,
 		group(m.position(note.after)).add("state_"+note.kind, 1, "measured")
 	}
 	for _, q := range m.questions {
-		group(q.contextPosition).add("user_questions", float64(q.count), "measured")
+		c := group(q.contextPosition)
+		c.add("user_questions", float64(q.marked), "measured")
+		c.add("assistant_messages", float64(q.messages), "measured")
 	}
 	for _, t := range m.invocations {
 		if !t.hasReply {
-			windows[t.window].groups.group(t.dimensions()).unknown("user_questions")
+			c := windows[t.window].groups.group(t.dimensions())
+			c.unknown("user_questions")
+			c.unknown("assistant_messages")
 		}
 	}
 	for _, read := range m.reads {
@@ -261,7 +265,9 @@ func (m *contextReplay) project(observed bool, facts *sessionstore.ContextFacts,
 		result.view.Windows = append(result.view.Windows, ContextWindow{OpenedBy: w.open, At: w.at, Groups: log.groups.report(false)})
 	}
 	for key, c := range result.groups {
-		result.strategy.group(ContextDimensions{Strategy: key.Strategy}).merge("user_questions", c["user_questions"])
+		dest := result.strategy.group(ContextDimensions{Strategy: key.Strategy})
+		dest.merge("user_questions", c["user_questions"])
+		dest.merge("assistant_messages", c["assistant_messages"])
 	}
 	result.view.Subscription = slices.Clone(m.subscription)
 	result.view.PolicyPeriods, result.routes, result.policy = m.policyPeriods(windows, observed, fallback.Provider, role)

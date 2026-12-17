@@ -4,6 +4,7 @@ import json
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from harbor.models.trajectories import (
     Agent,
@@ -41,7 +42,9 @@ USAGE_FIELDS = {
 }
 
 
-def bash_result(data: dict[str, Any]) -> str:
+def bash_result(
+    data: dict[str, Any], *, session_id: str | None = None
+) -> str | list[ContentPart]:
     status = data["Status"]
     operations = {op["ID"]: op for op in data.get("Operations", [])}
     waiting = status.get("WaitingFor") or []
@@ -84,7 +87,34 @@ def bash_result(data: dict[str, Any]) -> str:
             parts.append("Stderr capture: " + state["ErrPath"])
     if error:
         parts.append("Error: " + error)
-    return "\n".join(parts) if parts else "(no output)"
+    text = "\n".join(parts) if parts else "(no output)"
+    # The translator returns a single string. For a terminal preview the
+    # context builder appends a separate text part using all readable streams,
+    # even when only one was truncated. Never infer a locator from output text.
+    if session_id and any(
+        state.get(flag) for flag in ("OutTruncated", "ErrTruncated", "ErrorTruncated")
+    ):
+        # Match record.Address.Locator (Go url.PathEscape for each segment).
+        safe = "$&+:=@"
+        base = f"rec:{quote(session_id, safe=safe)}/output/{quote(op['ID'], safe=safe)}"
+        sources = [
+            f"{base}/{stream}"
+            for field, stream in (
+                ("OutPath", "stdout"),
+                ("ErrPath", "stderr"),
+                ("TerminalError", "error"),
+            )
+            if state.get(field)
+        ]
+        if sources:
+            return [
+                ContentPart(type="text", text=text),
+                ContentPart(
+                    type="text",
+                    text=f"[Full tool output via record show: {', '.join(sources)}]",
+                ),
+            ]
+    return text
 
 
 def view_image_result(
@@ -321,7 +351,7 @@ def convert(
             call_id = f"{child_id}/{data['CallID']}" if child_id else data["CallID"]
             step, name = calls[call_id]
             if name == "Bash":
-                content = bash_result(data)
+                content = bash_result(data, session_id=child_id or session_id)
             elif name == "ViewImage":
                 content = view_image_result(data, output_dir)
             elif name in {

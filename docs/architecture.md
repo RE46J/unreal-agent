@@ -38,11 +38,12 @@ Permissions are enforced at the concrete execution boundary:
 
 ## 3. Providers, Context, and Protocol Services
 
-The [runtime composition](../cmd/internal/agentrunner/runtime.go) unifies both subscription providers behind the same Host:
+The [runtime](../cmd/internal/agentrunner/runtime.go) connects several backends to the same Host.
 
 - **Codex (`openai-codex`):** Uses Unreal's Responses API adapter and Unreal's native/AST/Bash tool pipeline.
 - **Claude (`claude`):** Runs the external `claude` CLI (Claude Code), delegates tool approvals to Unreal, records CLI tool executions as observed Operations, and routes declined Bash commands through Unreal's Bash executor.
-- **External Credential Ownership:** Runtime selections store only non-secret provider/model metadata. Actual OAuth tokens remain owned by the external CLIs (or Docker Sandbox proxy). There is no automatic fallback between providers.
+- **GitHub Copilot (`github-copilot`).** The official CLI owns the login and communicates with Unreal over JSON-RPC. Approval and observation stay with Unreal.
+- **API and compatible connections.** [Provider settings](providers.md) and [connection profiles](connections.md) identify credentials by reference. OAuth tokens stay with the external CLI or proxy. Only [approved alternatives](orchestration.md) can receive work automatically.
 - **LSP & DAP Boundaries:** Language Server Protocol (`harness/lsp`) and Debug Adapter Protocol (`harness/dap`) managers run as separate resource owners. LSP workspace edits go through the shared atomic mutation service. Neither LSP nor DAP state is mixed into model inference or TUI rendering.
 
 ---
@@ -76,7 +77,7 @@ While daily users run the installed common-kit wrapper (`~/.local/bin/unreal`), 
    ```
    *(Unlike the common-kit wrapper, running bare `bin/unreal` without a name opens a Session named `default` instead of listing Sessions.)*
 
-On first launch, if no runtime config exists, native bootstrap discovers available providers (preferring Claude when both are available, unless overridden by `UNREAL_HARNESS_LLM_PROVIDER` / `UNREAL_HARNESS_LLM_MODEL`), writes `runtime.json`, starts the background Host, and attaches the TUI.
+On first launch, if no runtime config exists, native bootstrap discovers available providers (preferring Claude when Claude and ChatGPT are available, unless overridden by `UNREAL_HARNESS_LLM_PROVIDER` / `UNREAL_HARNESS_LLM_MODEL`), writes `runtime.json`, starts the background Host, and attaches the TUI.
 
 ### Existing Host Compatibility
 

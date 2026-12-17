@@ -34,6 +34,7 @@ import (
 // increment summaryVersion and add its row; keep the earlier rows. Replace
 // the current row only when this test's fixture itself changed.
 var summaryVersions = map[int]struct{ types, summaries string }{
+	6: {"8642f5e7cbbf9484080f54912ce296e712db28066fb3c5447f5331b6dd43ea3d", "3e679bb694f321e05f86e8929c2533ca8cbeda6e02d43c8ee023109d68553059"},
 	5: {"274ac80d425d0214f8d97744afe0d3aee7bd4feeb5fd33fcad94631a2d0e3bdb", "7925731aaa1a2e9b6b8e12b80b39db0b947de318e84da503f18f75f6fa87f909"},
 	4: {"005e859bfce784a46d3d370483f9eeff5d22089e50efcdd6b8b7c3a9da404660", "5b289d0c65606526814757eb936337c161dc41a12488e0135d414dce50bc0ce3"},
 	1: {"7e745d49a1b9ec914e50c0f9fa844be6802cd78a49be7b9f74b995d305ec2f76", "0e33fb630afe240af2227cd021a54f17f075ee36af267d1ba0b9df3db71b84da"},
@@ -304,8 +305,8 @@ func TestTreeReaderSummaryMatchesArchivedWorkerTreeGolden(t *testing.T) {
 		// archived lead is replayed first and then projected from its
 		// summary, while its live workers are replayed both times.
 		checkAnalysisGolden(t, data,
-			"0bab12e8b972e65b17fafb8c446fca2310376645d84c280f388793709e86e1f1",
-			"961a9b5fd699094b504c64edccac13d12406169902e6c6767781cfebd32eaeb1",
+			"a1c8258d0ea7f9fbf4ff5178c54c29a4889f2d70bdff35fb7d00afcd6ba6b3d0",
+			"e6f319a995ba0191e98c99647af8b61695d7284011d5e2deeade0a21a3fdee4c",
 			"cac51e545b87dee49901e34d8a2ef4688d6a10c691ab1f47a2d8530a95e22b84")
 		if a := owner.MemorySnapshot().Analysis; a.SummaryReads != int64(i) || a.SummaryWrites != int64(1-i) || a.RecordReads != int64(8-i) {
 			t.Fatalf("read %d: %+v", i, a)

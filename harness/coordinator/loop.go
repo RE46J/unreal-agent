@@ -20,6 +20,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/record"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"github.com/unreallabsai/unreal-agent/harness/subagent/identity"
 	"github.com/unreallabsai/unreal-agent/harness/subagent/reporting"
 	"github.com/unreallabsai/unreal-agent/harness/tool"
 )
@@ -126,10 +127,11 @@ type loopState struct {
 	instructionsBound bool
 	externalInputs    int
 
-	// interrupted holds the model after /stop main until the user's next
-	// input: externalInputs then exceeds interruptExternals.
+	// A stop holds the model until the user's next input, or in a child
+	// Session until its parent starts a new attempt.
 	interrupted        bool
 	interruptExternals int
+	childRework        uint64
 }
 
 type settledOperation struct {
@@ -1753,6 +1755,15 @@ func (current *coordinator) applyItem(item sessionstore.Item, decodedPeer *inbox
 			current.state.externalInputs++
 		}
 		if input.Kind == inbox.InputPeer {
+			// A child can persist StopHard before its owner reaps it. Only a
+			// newer assignment from its own parent supersedes that stop. Apply
+			// in history order so a subsequent stop still wins on replay.
+			if peer.Kind == "message" && peer.Rework > current.state.childRework &&
+				peer.Target == string(current.dependencies.SessionID) &&
+				identity.ChildID(session.ID(peer.Sender), operation.ID(peer.Handle)) == current.dependencies.SessionID {
+				current.state.childRework = peer.Rework
+				current.state.interrupted = false
+			}
 			if current.childReports != nil {
 				current.childReports.ObservePeer(peer)
 			}

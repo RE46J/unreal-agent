@@ -63,10 +63,8 @@ const defaultAbortWait = 3 * time.Second
 // Client runs Copilot CLI turns for one Session's workspace.
 type Client struct {
 	config Config
-	// decide answers one permission request (approval.go). Nil rejects
-	// every request.
+	// decide overrides the current turn's permission decision in tests.
 	decide    func(ctx context.Context, request permissionRequestedData) (approve bool, feedback string)
-	approver  approver
 	abortWait time.Duration
 }
 
@@ -97,9 +95,14 @@ func NewClient(config Config) (*Client, error) {
 	if !filepath.IsAbs(config.Subagents.Binary) || !filepath.IsAbs(config.Subagents.Socket) {
 		config.Subagents.Binary, config.Subagents.Templates = "", nil
 	}
-	client := &Client{config: config, approver: approver{cli: clihost.CommandPath(config.Subagents), contextCLI: config.Subagents.ContextCommand, dir: config.Directory}, abortWait: defaultAbortWait}
-	client.decide = client.approver.decide
-	return client, nil
+	return &Client{config: config, abortWait: defaultAbortWait}, nil
+}
+
+// The CLI can ask twice for a single shell call. Its toolCallId only
+// identifies that call within one turn, so never share the remembered
+// approval with another process, including a resumed conversation.
+func (c *Client) newApprover() *approver {
+	return &approver{cli: clihost.CommandPath(c.config.Subagents), contextCLI: c.config.Subagents.ContextCommand, dir: c.config.Directory}
 }
 
 func (c *Client) Close() error { return nil }
@@ -150,7 +153,12 @@ func (c *Client) run(ctx context.Context, request llm.Request, opt llm.RequestOp
 		// Without a window nothing rotates it, so input goes through Steering.
 		opt.AfterToolBatch = nil
 	}
-	t := newTurn(ctx, opt, request.Model, session, c.decide, c.approver.gate, c.config.Results)
+	a := c.newApprover()
+	decide := c.decide
+	if decide == nil {
+		decide = a.decide
+	}
+	t := newTurn(ctx, opt, request.Model, session, decide, a.gate, c.config.Results)
 	t.directory = c.config.Directory
 	t.measureFirst = request.Window != nil
 	env := append(environment(c.config.Environ()), subagents.Environment(opt.Identity.SessionID)...)

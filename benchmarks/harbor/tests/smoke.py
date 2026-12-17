@@ -130,6 +130,7 @@ def smoke(bundle: Path, configuration: str = "runner") -> None:
                         parts.append(("image", part["image_url"]))
                 observed.add((item["call_id"], tuple(parts)))
         exported = set()
+        saw_bounded_reference = False
         for step in trajectory.steps:
             if not step.observation:
                 continue
@@ -138,6 +139,16 @@ def smoke(bundle: Path, configuration: str = "runner") -> None:
                     continue
                 if isinstance(observation.content, str):
                     parts = [("text", observation.content)]
+                elif observation.source_call_id == "bounded":
+                    assert len(observation.content) == 2
+                    assert all(part.type == "text" for part in observation.content)
+                    parts = [("text", part.text) for part in observation.content]
+                    assert "184 bytes truncated" in parts[0][1]
+                    assert parts[1][1].startswith(
+                        "[Full tool output via record show: "
+                        f"rec:{trajectory.session_id}/output/"
+                    )
+                    saw_bounded_reference = True
                 else:
                     parts = []
                     for part in observation.content:
@@ -162,6 +173,7 @@ def smoke(bundle: Path, configuration: str = "runner") -> None:
         assert {call_id for call_id, _ in exported} == {"plain", "bounded", "image"}, (
             exported
         )
+        assert saw_bounded_reference, exported
         assert exported == observed, (exported, observed)
         assert len([s for s in trajectory.steps if s.source == "user"]) == 1
         metrics = result["agent_result"]

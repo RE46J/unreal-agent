@@ -4,13 +4,14 @@
 
 ## ログインが必要・認証期限切れと表示される
 
-`auth required`、`external_reauth_required`、`OAuth session expired`、`OAuth token has expired` などが表示された場合は、選択中のプロバイダの外部ログインを更新する必要があります。Unreal が自動的に別のプロバイダへ切り替えたり、API キーを使ったりすることはありません。
+`auth required`、`external_reauth_required`、`OAuth session expired`、`OAuth token has expired` などが表示された場合は、選択中のプロバイダの外部ログインを更新する必要があります。認証切れだけで[自動切替](orchestration.md)は発生しません。
 
 ### 対処手順
 
 1. **Unreal を動かしている Linux 環境で再ログインする:**
    - **Claude:** 別の Bash シェルを開き、`claude` を起動して Claude Code 内で `/login` を実行します（Windows 上の Docker Sandbox なら `sbx exec -it <sandbox> claude` を実行）。
    - **Codex（通常ログイン）:** Bash で `codex login` を実行します。
+   - **GitHub Copilot**　`/login` → GitHub Copilot または Bash の `copilot login` を使います。
    - **Codex（Docker Sandbox OAuth）:** ホスト側の OAuth ログイン（`sbx secret set openai --oauth`）と Sandbox のプロキシ設定を確認します（[プロバイダ設定](providers.md#docker-sandboxes-codex-oauth) 参照）。
 2. **Unreal 側で再検出する:** Unreal に戻り、`/model refresh` を実行する（または `/model` でそのプロバイダを選択する）と認証状態が再確認されます。
 3. **停止している場合は再開する:** エラーでセッションが停止していた場合は `/resume` を実行します。
@@ -44,9 +45,10 @@
 
 ## モデルが表示されない・一覧が古い
 
-1. 外部 CLI（`claude` または `codex`）がインストールされ、ログイン済みか確認します。
+1. サブスクの場合は Unreal の実行環境で対応する CLI（`claude`、`codex`、`copilot`）のログインを確認します。
 2. **通常の Codex OAuth の場合:** 初回導入直後で `models_cache.json` がまだ作られていない場合は、一度 `codex` CLI を開いてローカルのモデルキャッシュを生成させます。
 3. Unreal 内で `/model refresh` を実行します（起動時に未登録だったプロバイダも含めて再検出されます）。
+4. 名前を付けた互換サービスではモデル一覧で `R` を押します。更新できない場合も登録済みモデルは残ります。[モデル ID の手動追加](connections.md)も利用できます。古い世代は `/model versions` で確認します。
 
 > **補足:**
 > - Docker Sandbox Codex OAuth 経路で CLI からのモデル一覧取得が失敗した場合、前回成功したキャッシュ（`~/.cache/unreal-agent/codex-cli-catalog.json`）が引き続き表示されることがあります。

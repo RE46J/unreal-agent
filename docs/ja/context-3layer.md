@@ -1,10 +1,12 @@
 # 文脈の3層
 
-Provider 非依存の Host API で生記録を読む L3 と、現在の状態を扱う L2 を提供します。3層設計の進行は [Issue #41](https://github.com/TomyFovos/unreal-agent/issues/41) にあります。
+**言語**　[English](../context-3layer.md) | 日本語
+
+すべての接続先と役割で、直近の会話（L1）、現在の状態の写し（L2）、原文に戻るための参照（L3）を使います。[Issue #41](https://github.com/TomyFovos/unreal-agent/issues/41) で設計を確認できます。
 
 ## 正本を読む
 
-終了済みの子は [外部保管と復元](cold-archive.md) を利用できます。通常のアーカイブは従来どおり直接検索できます。
+終了済みの子は [外部保管と復元](cold-archive.md) を利用できます。[通常のアーカイブ](settled-child-archive.md)は従来どおり直接検索できます。
 
 同じ文脈で同じ引数の RecordShow・RecordFind が同じ本文を再度返した場合、初回の本文をモデルが参照できる間だけ、重複分を短い参照に置き換えます。検索自体は毎回実行します。結果が変わった場合や、文脈再構築で初回分が外れた場合は本文を渡します。操作の原記録は変わりません。文脈が予算を超えた場合は、現在の依頼、実行中の子、未読報告、規則、決定を先に入れ、残りの枠に過去の子の要約を入れます。
 
@@ -25,7 +27,7 @@ L2 の処理済み件数は `rec:<session>/context/<slot>` を参照します。
 
 ## 現在の状態を再生する
 
-L2 の13項目は `session`、`requests`、`rules`、`plan`、`decisions`、`children`、`approvals`、`waiting`、`questions_to_user`、`artifacts`、`issues`、`recent_events`、`metrics` です。各項目は出典の locator を持ちます。進行中の本人の依頼は予算に収まる限り原文を写し、混載入力は alias と出典を保持します。処理済みの項目は件数と L3 の一覧への locator に集約します。L2 の予算を超えた場合は、`record show rec:<session>/context/state` で記録された状態の全体と出典を、`record find` で過去の版を含む個々の記録を取得できます。
+L2 の14項目は `session`、`requests`、`rules`、`plan`、`decisions`、`children`、`approvals`、`waiting`、`questions_to_user`、`artifacts`、`issues`、`done_while_idle`、`recent_events`、`metrics` です。各項目は出典の locator を持ちます。進行中の本人の依頼は予算に収まる限り原文を写し、混載入力は alias と出典を保持します。処理済みの項目は件数と L3 の一覧への locator に集約します。L2 の予算を超えた場合は、`record show rec:<session>/context/state` で記録された状態の全体と出典を、`record find` で過去の版を含む個々の記録を取得できます。
 
 S6 には未終了の子と受入待ちの終了済みの子が載ります。明示的な受入・差し戻し・取消があれば処理済みです。過去の依頼で終了した未レビューの子は、親が終了報告を含むリクエストに応答した時点で処理済みとします。終了通知、子のツール結果、記録済みの `show` や `wait` の結果が報告の配信を示します。Operation の終了チェックポイントだけでは受入待ちが続きます。現在の依頼中に終了した未レビューの子は報告を読んだ後も受入待ちに残ります。処理済みの子は template・model・終わり方で集計します。レビューの統計は明示的な記録に基づきます。
 
@@ -153,7 +155,7 @@ Responses 系はネイティブツールを使います。Claude Code の統括�
 | L3 | 窓ごとの `record show` と `record find` の回数、ページ本文・抜粋のバイト数です。前の L1 末尾を参照した率は、照合できた呼び出しを分母とし、該当する locator が1件でもあればその呼び出しを1回と数えます。行やバイト範囲で指定しても同じ原文として照合します。 |
 | L2 | `state` の決定・計画・規則・受入・差し戻し・質問の記録数と、正規履歴の再生で得た機械イベントの種類別件数です。境界では未回答のユーザー・子の質問と保留中の承認を表示します。 |
 | 子のレビュー | 委任時の方式と子のモデルで集計し、子自身の方式も分かる場合は表示します。差し戻し率の分母は正常終了し、明示的な受入・差し戻しがある子です。正常終了した未レビューの子には別の件数を表示します。 |
-| ユーザーへの質問 | `【要確認】` で始まる表示対象のアシスタントメッセージを方式ごとに数えます。作業時間は各 Session の記録済みターンとツールの時間区間を重複なく足します。ツリーでは並行する子も含め、Session ごとの作業時間を足します。 |
+| ユーザーへの質問 | `/analyze` の **Export**（JSON・Markdown）で、表示対象のアシスタント発言数、`【要確認】` で始まる発言数、その割合と作業1時間あたりの件数を比較できます。空の発言・ツールのみの応答・内部の思考は分母に含めません。印のない質問は数えません。モデル、設定、文脈方式ごとに分母の大きさも確認してください。作業時間は各 Session の記録済みターンとツールの時間区間を重複なく足します。ツリーでは並行する子も含め、Session ごとの作業時間を足します。 |
 
 サブスク利用率は、取得できた利用枠・割合・リセット時刻を観測時点の値として表示します。定価換算は価格表に基づく USD 表示です。 [Codex の利用枠ヘッダー](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/rate_limits.rs) · [Claude Code の利用枠イベント](https://code.claude.com/docs/en/agent-sdk/typescript#sdkratelimitevent)
 

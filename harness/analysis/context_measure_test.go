@@ -473,3 +473,43 @@ func TestContextMeasurementsSeparateFastCohorts(t *testing.T) {
 		unknownNumber(t, n, "within_hit_percent")
 	}
 }
+
+func TestMarkedMessageRateByModelAndStrategy(t *testing.T) {
+	const strategy = contextengine.WindowThreeLayer
+	f := &measurementFixture{Accumulator: New("questions")}
+	for i, tc := range []struct{ model, text string }{
+		{"first", "\x1b[31m【要確認】\x1b[0m One."},
+		{"second", "Are you sure?"},
+		{"first", "Completed."},
+		{"empty", "   \x1b[0m "},
+	} {
+		id := string(rune('a' + i))
+		f.turn(2*i+1, id, strategy)
+		f.respond(2*i+2, id, "openai-codex", tc.model, tc.text, llm.Usage{InputTokens: 100})
+	}
+	r := f.ContextReport(true)
+	for _, scope := range []ContextScope{r.Sessions[0].ContextScope, r.Totals} {
+		first := reportGroup(t, scope.Groups, strategy, "first", "unknown")
+		measuredNumber(t, first, "assistant_messages", 2, "measured", 0)
+		measuredNumber(t, first, "marked_message_percent", 50, "derived", 0)
+		second := reportGroup(t, scope.Groups, strategy, "second", "unknown")
+		measuredNumber(t, second, "marked_message_percent", 0, "derived", 0)
+		empty := reportGroup(t, scope.Groups, strategy, "empty", "unknown")
+		unknownNumber(t, empty, "marked_message_percent")
+		measuredNumber(t, scope.Questions[0].Numbers, "assistant_messages", 3, "measured", 0)
+		measuredNumber(t, scope.Questions[0].Numbers, "marked_message_percent", 100.0/3, "derived", 0)
+	}
+}
+
+func TestMarkedMessagesExcludeInternalAndToolOutput(t *testing.T) {
+	marked, messages := questionCounts([]llm.Item{
+		{Type: llm.ItemToolCall},
+		{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleUser, Text: "【要確認】user"}},
+		{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleAssistant, Phase: "analysis", Text: "【要確認】private"}},
+		{Type: llm.ItemMessage, Data: llm.Message{Phase: "commentary", Text: "【要確認】One"}},
+		{Type: llm.ItemMessage, Data: llm.Message{Phase: "final_answer", Text: "Summary 【要確認】"}},
+	})
+	if marked != 1 || messages != 2 {
+		t.Fatalf("marked %d of %d", marked, messages)
+	}
+}

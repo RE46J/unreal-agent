@@ -1,8 +1,14 @@
 # Three-layer context
 
+**Language**　English | [日本語](ja/context-3layer.md)
+
 All providers and agent roles use a conversation window (L1), a copy of current state (L2), and locators for original evidence (L3). The three-layer design is tracked in [Issue #41](https://github.com/TomyFovos/unreal-agent/issues/41).
 
 ## Read canonical evidence
+
+[Locally archived children](settled-child-archive.md) remain searchable. [Restore externally stored records](cold-archive.md) before reading their contents.
+
+Unreal still runs repeated `RecordShow` and `RecordFind` calls. For identical arguments and results, it can substitute a short reference while the first copy is still visible to the model. A changed result or the loss of the first copy restores the full reply. The original record stays intact.
 
 `record show LOCATOR` reads a locator. `record find TEXT` searches committed records in that Session and its descendants, including archived children. Their native tools are `RecordShow` and `RecordFind`.
 
@@ -21,7 +27,7 @@ The Host uses the Session's current read permissions for file-backed sources. Se
 
 ## Rebuild current state
 
-L2 has thirteen slots. They are `session`, `requests`, `rules`, `plan`, `decisions`, `children`, `approvals`, `waiting`, `questions_to_user`, `artifacts`, `issues`, `recent_events`, and `metrics`. Entries carry source locators. Active human requests retain their original text in the copy when they fit. Mixed input retains its alias and provenance. Processed items keep a count and an L3 index locator.
+L2 has fourteen slots. They are `session`, `requests`, `rules`, `plan`, `decisions`, `children`, `approvals`, `waiting`, `questions_to_user`, `artifacts`, `issues`, `done_while_idle`, `recent_events`, and `metrics`. Entries carry source locators. Active human requests retain their original text in the copy when they fit. Mixed input retains its alias and provenance. Processed items keep a count and an L3 index locator.
 
 S6 lists unfinished children and ended children whose review is pending. An explicit accept, reject, or cancellation settles a child. For an older child with no review, the projection settles it after the parent's request includes its terminal report and produces a recorded response. Delivery can come from a terminal peer notice, a child tool receipt, or a recorded show or wait result. A terminal operation checkpoint alone leaves the review pending. Children that ended during the current active human request keep their pending review even after the parent has seen the report. Settled children are counted by template, model, and ending. Explicit review statistics use the recorded reviews.
 
@@ -54,7 +60,7 @@ These keys are under `Context` in `runtime.json`.
 | `L2TargetTokens` | `5000` | Token budget for the state copy within the rebuild target. Source-backed entries that exceed the budget remain available in L3. |
 | `RecentEventCount` | `0` | Use events since the previous boundary. At the first boundary, use events since the start of the active human request. A positive value selects the latest N for the copy. The full event history remains available. |
 | `ToolOutputExcerptChars` | `0` | Use the existing tool display allowance. A positive value sets the combined head and tail size in Unicode characters for each text part. |
-| `CacheRewarmMinutes` | `0` | Optional interval recorded for the PR7 cache comparison. Runtime requests remain driven by normal Session activity. |
+| `CacheRewarmMinutes` | `0` | Disabled at zero. After this many idle minutes, the next regular request may rebuild early if the window has grown by at least the rebuild target and rebuilding reduces input. No extra API calls. Excludes conversations managed inside a CLI. |
 
 Use `Context.Roles` to override these keys for a child role on every provider, and `Context.Routes` to override them plus `InputBudget`, `FallbackWindow`, `ResponseReserve`, or `ProtocolReserve` for specific provider IDs.
 
@@ -133,6 +139,8 @@ Both state review commands and `subagent review HANDLE accept|reject [--reason T
 
 ## Measuring
 
+In the JSON and Markdown exports, `nonread` includes cache writes and uncached input. `nonread_per_request` uses observations with known input, cache reads and request counts. Missing observations are tracked separately. Compare similar tasks by quality, elapsed time, request count and total input and output. These measures do not predict subscription usage directly.
+
 Open `/analyze` → **Context** to compare request input with W and cache reads before and after rebuilds. **Export** contains detailed measurements in JSON and Markdown for the full Session tree, including archived descendants. Rows group by context strategy (`three-layer` or `historical summary`) and provider, model, effort, and Fast mode. A recorded counter or setting is `measured`, a calculation or estimate is `derived`, and unavailable data is `unknown`. JSON uses a `null` value with source `unknown` for unavailable measurements. A known total can also show how many observations were missing.
 
 The Context view shows the latest applied policy by route and role. Each effective change opens a new policy period for the affected Session. Compare the settings, rebuild counts, average input size just after rebuilding, cache read share on the first request, and L3 show and find calls. Window measurements belong to the policy that built the window, including L3 calls that begin before the next rebuild and complete afterward. Rebuilds from before policy recording appear with an unknown policy.
@@ -146,7 +154,7 @@ The Context view shows the latest applied policy by route and role. Each effecti
 | L3 | Per-window `record show` and `record find` calls and evidence bytes. Show counts page bytes and find counts excerpt bytes. The previous-tail re-read rate uses calls with a recorded membership check. A call counts once when any returned locator refers to the previous raw L1 projection. Byte and line selections refer to the same underlying evidence. |
 | L2 | Recorded state decisions, plans, rules, acceptances, rejections, and question notes. Machine events are counted by kind using canonical replay. Boundary rows show unanswered user and child questions and pending approvals from the copied state or the state at compaction. |
 | Child reviews | Grouped by the strategy at delegation and the child's model, with the child's strategy shown where known. The rejection-rate denominator is normally ended children with an explicit final accept or reject. Normally ended children without a review have their own count. |
-| User questions | Visible assistant messages starting with `【要確認】` per work hour by strategy. Work time is the union of known regular-turn and tool intervals within each Session. Tree totals sum Session hours, including concurrent child work. |
+| User questions | Compare the number of visible assistant messages, the count beginning with `【要確認】`, the marked percentage and the marked count per work hour in the JSON and Markdown files from `/analyze` → **Export**. The denominator excludes empty messages, tool-only turns and internal reasoning. Unmarked questions are not detected. Compare sample sizes for each model, setting and context strategy. Work time is the union of known regular-turn and tool intervals within each Session. Tree totals sum Session hours, including concurrent child work. |
 
 Subscription utilisation shows provider-reported allowance windows, percentages, and reset times when available. Treat these as point-in-time account readings. The list-price table reports USD equivalents. [Codex rate-limit headers](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/rate_limits.rs) · [Claude Code rate-limit events](https://code.claude.com/docs/en/agent-sdk/typescript#sdkratelimitevent)
 

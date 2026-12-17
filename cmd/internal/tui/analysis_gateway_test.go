@@ -219,8 +219,8 @@ func TestAnalyzeTreeGatewayPreservesViewsAndExport(t *testing.T) {
 		t.Fatal("export did not return just the complete public report", exported.Tree, exported.Dashboard)
 	}
 	for _, golden := range []struct{ format, digest string }{
-		{"json", "7500baa713ccfcda54f41eadcab34a565d24b021df28850029d01e37cb42b674"},
-		{"markdown", "1cab06ebcb1b41cdce2659a31ac3643cfa1ab25a7d703a731d72f37f9960c1ee"},
+		{"json", "6f5e74ba023608d42ddaac42fb6eebf57cb9d25ca7063ce6b4bd43c84936b08c"},
+		{"markdown", "8402fcb1564f13751245658d76e4db2bf26adcf0e3584dcf0b6d4f4f92a16dfe"},
 	} {
 		got, err := analysis.Encode(exported, golden.format)
 		if err != nil {

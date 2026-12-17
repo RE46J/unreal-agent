@@ -35,6 +35,8 @@ type Config struct {
 	Catalog jsontext.Value
 	// Model is the model assistant.usage names; empty uses the catalog's first.
 	Model string
+	// QuotaSnapshots is the allowance the final assistant.usage reports.
+	QuotaSnapshots jsontext.Value
 	// Steps are tool calls the CLI runs before the final text.
 	Steps []Step
 	// Final is the assistant's closing text.

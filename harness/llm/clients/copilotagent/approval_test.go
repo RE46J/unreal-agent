@@ -447,8 +447,8 @@ func TestRejectedCallCarriesTheReason(t *testing.T) {
 	if answer.Kind != permissionReject || answer.Feedback != "Unreal Agent is in Read Only mode, so this tool call was denied." {
 		t.Fatalf("answer = %+v", answer)
 	}
-	if f.Client.approver.cli != "" || f.Client.approver.contextCLI != "" {
-		t.Fatalf("a Session without children has Host commands: %q %q", f.Client.approver.cli, f.Client.approver.contextCLI)
+	if a := f.newApprover(); a.cli != "" || a.contextCLI != "" {
+		t.Fatalf("a Session without children has Host commands: %q %q", a.cli, a.contextCLI)
 	}
 }
 
@@ -1181,4 +1181,31 @@ func TestGateAnswersWorkspaceReadsWithoutRunningThem(t *testing.T) {
 			t.Fatalf("Host command %q: gate = %+v, want no decision", command, answer)
 		}
 	}
+}
+
+// A fresh CLI process can reuse a toolCallId from the previous turn. The
+// second call still needs its own decision, even for the same command.
+func TestShellApprovalEndsWithTheCopilotTurn(t *testing.T) {
+	t.Parallel()
+	const cmd = "printf test > example.txt"
+	steps := func(id string) []map[string]any {
+		return []map[string]any{shellAsked(id, "call-1", cmd), await(methodPermissionAnswer), step(idle, idling)}
+	}
+	f := newFakeTurn(t, steps("before"))
+	ctx, controller, key := modeContext(t, permission.FullAccess)
+	ask := func(id, want string) {
+		t.Helper()
+		if _, err := f.respondWith(t, ctx, llm.Request{Model: selected, Input: []llm.Item{user(id)}}, identity()); err != nil {
+			t.Fatal(err)
+		}
+		if got := permitReply(t, f.files.calls(t), id); got.Kind != want {
+			t.Fatalf("%s answer = %+v, want %s", id, got, want)
+		}
+	}
+	ask("before", permissionApproveOnce)
+	if err := controller.SetMode(key, controller.Snapshot().Revision, permission.ReadOnly); err != nil {
+		t.Fatal(err)
+	}
+	f.setSteps(t, steps("after"))
+	ask("after", permissionReject)
 }

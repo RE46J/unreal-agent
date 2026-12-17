@@ -72,7 +72,7 @@ func TestTreeReaderRestoresExportUsageFromCanonicalOffset(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The unchanged all-history reader at f13bc0c encoded 40,332 bytes.
-	checkAnalysisExportDigest(t, exported.Report, "json", "ffa46dc89e6d54b19ca26a1f3260d7f13339a78a870c719a344a54ceecc8f0f6")
+	checkAnalysisExportDigest(t, exported.Report, "json", "e8faa8995247922957aa85419964917ef3f6d18feee491ad915576cfd6a636ff")
 	if r := readScreen().Report; string(r.Activities[0].Usage.Raw) != "{}" || len(r.Compactions) != 1 || r.Compactions[0].Usage.Raw != nil {
 		t.Fatal("export leaked restored payload into the reader projection")
 	}

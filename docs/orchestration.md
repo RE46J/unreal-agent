@@ -1,5 +1,7 @@
 # Orchestration settings
 
+English | [日本語](ja/orchestration.md)
+
 Open `/model` → オーケストレーション設定. Choose この Session for the current session or 今後の既定 for new sessions. Existing sessions retain their settings after an upgrade.
 
 ## Rank models for each purpose
@@ -7,7 +9,7 @@ Open `/model` → オーケストレーション設定. Choose この Session fo
 Each row in モデル構成 is a purpose. Its candidates appear in priority order from left to right. Adding candidates does not start more agents.
 
 1. Use ↑↓ to select a purpose and ←→ to select a candidate. Press Enter to edit the cell or choose the final **+ 追加** cell to add a candidate.
-2. In the model list, search with `/`, choose effort with ←→ and toggle Fast with F where supported. Fast may consume more quota. Press Enter to set the cell. Space appends or removes a candidate. See [providers](providers.md) to set up connections.
+2. In the model list, search with `/`, choose effort with ←→ and toggle Fast with F where supported. Fast may consume more quota. Press Enter to set the cell. Space appends or removes a candidate. See [connections](connections.md) to set up connections.
 3. In the table, press 1–9 to move a candidate to that rank or Del to remove it. In the model list, use `#` to enter any rank, including 10 and above.
 4. Press S to review changes and scope. 保存のみ saves without switching the main model. With a main candidate in the current session, choose 保存して次のターンから適用 to apply it at the next eligible turn. Queued work keeps the settings selected when the request was accepted.
 
@@ -37,6 +39,12 @@ Press **P** to add an editable preset to the draft. Existing model choices and r
 
 ## Delegate by purpose
 
-From the existing delegation CLI, use `unreal-agent subagent purposes` then pass `--purpose-id review` and optionally `--work-id review-42` to `subagent start`. For native SubagentStart use `{"action":"purposes","template":"*"}` to discover available purposes. Start with `{"template":"*","purpose_id":"review","work_id":"review-42","task":"Review this change and its tests"}`. The same API works for an authorized lead. Keep the work ID for reassignment under the same parent. Use a fresh ID for unrelated work. Independent reviews can run concurrently. Waiting leads still occupy admission slots. Filling all slots with leads waiting for queued children can stall progress.
+From a Session with delegation access, list the available purposes. Replace `review` with an enabled ID from the result.
+
+```sh
+unreal-agent subagent purposes
+printf '%s\n' 'Review the changes and tests and report any gaps.' | unreal-agent subagent start --purpose-id review --work-id review-42
+```
+ For native SubagentStart use `{"action":"purposes","template":"*"}` to discover available purposes. Start with `{"template":"*","purpose_id":"review","work_id":"review-42","task":"Review this change and its tests"}`. The same API works for an authorized lead. Keep the work ID for reassignment under the same parent. Use a fresh ID for unrelated work. Independent reviews can run concurrently. Waiting leads still occupy admission slots. Filling all slots with leads waiting for queued children can stall progress.
 
 See [usage](usage.md) for analysis and local comparison exports.

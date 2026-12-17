@@ -379,6 +379,64 @@ class TrajectoryTests(unittest.TestCase):
             bash_result(data), f"{stdout}\nStderr:\n{stderr}\nExit code: 7"
         )
 
+    def test_bash_preview_keeps_separate_record_part_for_each_session(self):
+        lines = []
+        for child in ("", "worker/1"):
+            call = {
+                "Type": "tool_call",
+                "Data": {"CallID": "call-1", "Name": "Bash", "Arguments": "{}"},
+            }
+            lines.append(
+                record(
+                    len(lines) + 1,
+                    "model_response",
+                    response("t", [call]),
+                    ChildID=child,
+                )
+            )
+            data = status(
+                stdout="α…tail", OutTruncated=True, OutPath="/out", ErrPath="/err"
+            )
+            data["Status"]["WaitingFor"] = ["op ?"]
+            data["Operations"][0]["ID"] = "op ?"
+            lines.append(
+                record(len(lines) + 1, "tool_call_status", data, ChildID=child)
+            )
+        result = convert(lines, Agent(name="unreal-agent", version="test"), "parent")
+        for step, sid in zip(result.steps, ("parent", "worker%2F1"), strict=True):
+            parts = step.observation.results[0].content
+            base = f"rec:{sid}/output/op%20%3F"
+            self.assertEqual(
+                [(part.type, part.text) for part in parts],
+                [
+                    ("text", "α…tail"),
+                    (
+                        "text",
+                        "[Full tool output via record show: "
+                        f"{base}/stdout, {base}/stderr]",
+                    ),
+                ],
+            )
+
+    def test_bash_preview_only_references_existing_terminal_streams(self):
+        for data, expected in (
+            (status(stdout="...truncated...", OutPath="/out"), "...truncated..."),
+            (status(stdout="legacy", OutTruncated=True), "legacy"),
+            (status(state="awaiting", OutTruncated=True, OutPath="/out"), RUNNING),
+        ):
+            self.assertEqual(bash_result(data, session_id="s"), expected)
+        for fields, stream in (
+            (dict(ErrTruncated=True, ErrPath="/err"), "stderr"),
+            (dict(ErrorTruncated=True, TerminalError="failure"), "error"),
+        ):
+            data = status(state="failed", **fields)
+            parts = bash_result(data, session_id="s")
+            self.assertEqual(parts[0].text, bash_result(data))
+            self.assertEqual(
+                parts[1].text,
+                f"[Full tool output via record show: rec:s/output/op-1/{stream}]",
+            )
+
     def test_labels_stderr_and_nonzero_exit_codes(self):
         for stdout, stderr, exit_code, expected in (
             ("", "warning\n", 0, "Stderr:\nwarning\n"),

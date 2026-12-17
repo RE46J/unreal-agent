@@ -2,36 +2,30 @@
 
 **Language:** English | [日本語](docs/ja/README.md)
 
-Unreal Agent is a terminal coding agent for day-to-day development with **Claude only**, **ChatGPT (Codex) only**, or **both** in a single interface.
+Unreal Agent is a terminal coding agent. Use Claude Code, ChatGPT (Codex), GitHub Copilot, OpenCode Go or an API connection in one installation. Each role can use its own model.
 
-This repository is a personal-use fork of [unreallabsai/unreal-agent](https://github.com/unreallabsai/unreal-agent). It preserves Unreal's background Host/Session architecture and canonical Operation model while adding:
-- Subscription-based provider switching (`/model`) between Claude Code and Codex
-- Interactive permission modes (`Read Only`, `Ask for Approval`, `Full Access`)
-- Unreal child Sessions (`lead`, `worker-*`, `collector`) with role-specific connections and models, including Claude
+This personal-use fork of [unreallabsai/unreal-agent](https://github.com/unreallabsai/unreal-agent) keeps Unreal’s background Host, Sessions and canonical Operations.
 
 ## Key Characteristics
 
-- **Subscription-only authentication:** Claude runs through the signed-in `claude` CLI (Claude Code). Codex uses your ChatGPT subscription via `codex login` (or Docker Sandbox OAuth). One login is enough to work; with neither login, Unreal starts and shows sign-in instructions on your first input. Sign in later, run `/model refresh`, and select the provider in `/model`; reinstalling is unnecessary.
-- **No silent fallbacks:** Unreal never switches providers automatically or falls back to paid API keys.
+- **Choose a connection.** `/login` starts an official CLI sign-in or lets you configure a key. `/model` selects a connection, a model and any supported effort or Fast setting.
+- **Control delegation.** Rank candidates by purpose, choose parents and set concurrency limits. Automatic switching is off by default. Only candidates you explicitly approve can receive work as alternatives. They can use another account’s quota or incur separate API charges.
 - **Persistent background sessions:** A background Host process owns the conversation history. Detaching from the terminal (`Ctrl+D`) leaves your Session running so you can reattach at any time.
 
 ## Quick Start
 
-1. **Sign in to a provider (one is enough):**
-   - **Claude:** Run `claude` in Bash, then run `/login` inside Claude Code.
-   - **Codex:** Run `codex login` in Bash.
-2. **Install the Linux amd64 kit:** Follow the [Installation Guide](docs/install.md).
-3. **Start or attach to a session:** In your project directory, run:
+1. **Install the common kit** following the [installation guide](docs/install.md). You can set up a connection later.
+2. **Start a Session** from the project directory.
    ```bash
    unreal development
    ```
    Enter `y` if prompted to create a new Session.
-4. **Choose model and permissions:**
-   - Run `/model` to select a provider, model, and reasoning effort.
+3. **Select a connection and permissions.**
+   - Use `/login` for setup and `/model` to choose a model. See [sign-in and compatible services](docs/connections.md).
    - Run `/permissions` to select `Read Only`, `Ask for Approval`, or `Full Access`.
-5. **Send a task:** Type your prompt and press `Enter`. Press `Ctrl+D` to detach; run `unreal development` again to reconnect.
+4. **Send a task.** Type a prompt and press `Enter`. Press `Ctrl+D` to detach. Run `unreal development` again to reconnect.
 
-New installations start with Claude when both providers are available, or the available provider when only one is ready. A GPT parent uses GPT children; if Codex becomes unavailable, Unreal shows login guidance without switching to Claude children. See [Providers](docs/providers.md) for availability and explicitly disabled providers.
+Open `/usage` to inspect reported allowances and charges. Use `/analyze` to compare model activity, context rebuilds and cache use. See [usage](docs/usage.md) for Session lookup from other folders and the `ucd` shell helper.
 
 > **Note:** On terminals 120 columns or wider, Unreal opens in **Split** view (Chat on the left, live agent/tool cards on the right). Narrower terminals open in **Chat** view.
 >
@@ -45,7 +39,9 @@ New installations start with Claude when both providers are available, or the av
 | --- | --- |
 | [Installation](docs/install.md) | System requirements, login setup, kit installation, Docker Sandbox transfer, and updates |
 | [Usage](docs/usage.md) | Session lookup, TUI views, keyboard shortcuts, copy/export, stopping/resuming, and sub-agents |
-| [Providers](docs/providers.md) | Claude Code, Codex subscription, Docker Sandbox OAuth, model catalogs, and delegated GPT roles |
+| [Connections](docs/connections.md) · [Providers](docs/providers.md) | Official CLI logins, API keys, compatible endpoints and catalog refresh |
+| [Orchestration](docs/orchestration.md) | Model priorities, alternative approvals, parallel work and review groups |
+| [External storage](docs/cold-archive.md) | Export and restore encrypted records of finished children |
 | [Permissions](docs/permissions.md) | Permission modes, approval prompts, persistence across restarts, and filesystem boundaries |
 | [Troubleshooting](docs/troubleshooting.md) | Fixing login expiration, startup issues, missing models, reconnecting, logs, and `/analyze` |
 
@@ -55,7 +51,8 @@ New installations start with Claude when both providers are available, or the av
 | --- | --- |
 | [Contributing](CONTRIBUTING.md) | Build prerequisites, test workflow, `make prepush`, and architectural invariants |
 | [Architecture](docs/architecture.md) | Host/Session ownership, Operation execution pipeline, provider routing, and native launcher flags |
-| [Context & Instructions](docs/context.md) | Three-layer context, evidence locators, and `AGENTS.md` |
+| [Context and instructions](docs/context.md) · [Three layers](docs/context-3layer.md) | Request windows, state, evidence and cache measurements |
+| [Session recovery](docs/session-restore.md) · [Local archive](docs/settled-child-archive.md) | Checkpoints and local child records |
 | [Tools & File Mutation](docs/tools.md) | Native file tools, Tree-sitter AST search/edit, and atomic file mutation guarantees |
 | [Distribution](docs/distribution.md) | Building snapshots and common kits, GoReleaser setup, CI/Release workflows, and release verification |
 | [TUI Design Specification](docs/design/UNREAL_AGENT_TUI_DESIGN.md) | Complete visual, layout, responsive, and state specification for the terminal UI |

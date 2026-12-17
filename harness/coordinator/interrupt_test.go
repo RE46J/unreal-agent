@@ -14,6 +14,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"github.com/unreallabsai/unreal-agent/harness/subagent/identity"
 	"github.com/unreallabsai/unreal-agent/harness/tool"
 )
 
@@ -210,4 +211,77 @@ func requestDump(t *testing.T, request any) string {
 		t.Fatal(err)
 	}
 	return string(data)
+}
+
+// A child can commit its parent's hard stop before the process is reaped.
+// Its next assignment comes from the parent, never from a human input.
+func TestStoppedChildContinuation(t *testing.T) {
+	child := identity.ChildID("parent", "job")
+	peer := func(id inbox.ID, target session.ID, handle, kind string, rework uint64, text string) inbox.Input {
+		t.Helper()
+		raw, err := json.Marshal(inbox.PeerMessage{
+			Version: 1, Sender: "parent", Target: string(target), Handle: handle,
+			Kind: kind, Rework: rework, Text: text,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return inbox.Input{ID: id, Kind: inbox.InputPeer, Payload: raw}
+	}
+	next := peer("continue:next", child, "job", "message", 1, "revise this")
+	for _, tc := range []struct {
+		name                      string
+		input                     inbox.Input
+		stale, replay, stop, wake bool
+	}{
+		{name: "initial", input: next, wake: true},
+		{name: "replayed", input: next, replay: true, wake: true},
+		{name: "ordinary", input: peer("send", child, "job", "message", 0, "note")},
+		{name: "ended", input: peer("notice", child, "job", "ended", 1, "ended")},
+		{name: "wrong handle", input: peer("continue:next", child, "other", "message", 1, "revise")},
+		{name: "wrong session", input: peer("continue:next", "other", "job", "message", 1, "revise")},
+		{name: "stale attempt", input: next, stale: true},
+		{name: "new stop", input: next, stop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				run := newStopTestRun(t, 0)
+				run.current.dependencies.SessionID = child
+				original := peer("task:job", child, "job", "message", 0, "original task")
+				if tc.stale {
+					original = peer("continue:first", child, "job", "message", 1, "previous assignment")
+				}
+				run.store.items = []sessionstore.Item{
+					storedItem(1, sessionstore.ItemInput, original),
+					storedItem(2, sessionstore.ItemTurn, session.Turn{ID: "original", Type: session.TurnRegular}),
+					storedItem(3, sessionstore.ItemInput, stopInput(t, "stop:job", inbox.StopHard)),
+				}
+				if tc.replay {
+					run.store.items = append(run.store.items, storedItem(4, sessionstore.ItemInput, tc.input))
+				} else {
+					run.current.dependencies.InitialInputs = []inbox.Input{tc.input}
+				}
+				if tc.stop {
+					submitTestInput(t, run.inputs, stopInput(t, "stop:again", inbox.StopHard))
+					synctest.Wait()
+				}
+				run.start(t)
+				if tc.wake {
+					if len(run.calls) != 1 || !strings.Contains(requestDump(t, run.calls[0].request), "revise this") {
+						t.Fatal("child did not start the requested continuation")
+					}
+					run.respond(t, 0, textResponse("Done."))
+					if len(run.calls) != 1 {
+						t.Fatal("child repeated the continuation")
+					}
+				} else if len(run.calls) != 0 || !run.current.held() {
+					t.Fatal("input bypassed the stop")
+				}
+				if !tc.stop {
+					run.input(t, stopInput(t, "close", inbox.StopHard))
+				}
+				run.assertStopped(t)
+			})
+		})
+	}
 }
