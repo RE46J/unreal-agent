@@ -14,7 +14,7 @@ import (
 func selectedMenuRow(lines []string) string {
 	for _, row := range lines {
 		row = strings.TrimSpace(row)
-		if strings.HasPrefix(row, "› /") || strings.HasPrefix(row, "* /") {
+		if strings.HasPrefix(row, "▶ /") || strings.HasPrefix(row, "* /") {
 			return row
 		}
 	}
@@ -48,7 +48,7 @@ func TestCommandMenuArrowsReachEveryCandidateAndScrollBothWays(t *testing.T) {
 				if f.ConversationHeight < 3 || e.Text() != "/" || e.cursor != 1 {
 					t.Fatal("menu navigation altered input or consumed the conversation")
 				}
-				if size[1] >= 16 && (!strings.Contains(f.Lines[size[1]-4], "^C stop") || !strings.Contains(f.Lines[size[1]-4], "^D detach")) {
+				if size[1] >= 16 && (!strings.Contains(frameText(f), "^C 停止") || !strings.Contains(frameText(f), "^D 切離")) {
 					t.Fatal("command navigation hints hid stop/detach")
 				}
 				u.MenuOffset = f.MenuOffset
@@ -204,16 +204,13 @@ func TestComposerAtBottomWithMultilineAndResponsiveFooter(t *testing.T) {
 				t.Fatalf("composer/caret not at bottom for %v: %+v", size, f)
 			}
 			l := makeLayout(size[0], size[1])
-			if size[1] < 16 {
-				l.text -= len("^C stop") + 2
-			}
 			input, _, _, _, _ := composer(s, u, l)
 			ruleRow := size[1] - len(input) - 2
 			if !strings.HasPrefix(f.Lines[ruleRow], "─") {
 				t.Fatal("separator did not precede composer")
 			}
-			if size[1] >= 16 && !strings.Contains(f.Lines[ruleRow-1], "^D detach") {
-				t.Fatal("contextual keybar did not precede separator")
+			if strings.Contains(frameText(f), "^D detach") || strings.Contains(frameText(f), "^C stop") {
+				t.Fatal("persistent keyboard help was not removed")
 			}
 		}
 	}
@@ -284,6 +281,10 @@ func TestRunCommandMenuEnterExecutesCompleteCandidate(t *testing.T) {
 				r.selectCommand(t, name)
 			}
 			r.keys <- Key{Name: "enter"}
+			if name == "/resume" || name == "/detach" {
+				waitFor(t, func() bool { return strings.Contains(r.out.text(), "操作をやめる") })
+				r.keys <- Key{Name: "enter"}
+			}
 			switch name {
 			case "/detach":
 				waitFor(t, func() bool {
@@ -360,7 +361,10 @@ func TestRunCommandMenuFilteredNavigationResetAndSelectedTab(t *testing.T) {
 	r := startCommandUXRun(t, [2]int{44, 14}, nil)
 	r.keys <- Key{Text: "/"}
 	waitFor(t, func() bool { return strings.Contains(selectedMenuRow(strings.Split(r.out.text(), "\n")), "/stop") })
-	for range 9 {
+	for _, candidate := range menuCatalog() {
+		if candidate.Name == "/export" {
+			break
+		}
 		r.keys <- Key{Name: "down"}
 	}
 	waitFor(t, func() bool {
@@ -414,8 +418,7 @@ func TestRunCommandMenuArrowsPreserveNormalAndPastedInput(t *testing.T) {
 			offset := 2
 			waitFor(t, func() bool { return r.out.cursorX() == offset+len(value) })
 			rows := strings.Split(r.out.text(), "\n")
-			// The prompt also starts with › now; inspect the region above
-			// the composer/statistics rows for an actual selected menu item.
+			// Only the menu above the composer can contain a selected command.
 			if selectedMenuRow(rows[:22]) != "" {
 				t.Fatal("non-command input opened a menu")
 			}

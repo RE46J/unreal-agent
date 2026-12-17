@@ -58,12 +58,13 @@ The terminal tab is titled `[N]<Session>` (for example `[12]jh`), where N counts
 
 ### Footer Gauges
 
-The bottom bar displays three live metrics (`—` when unknown):
-- **Context (`文脈`):** Current input token usage and percentage of the model's context window.
-- **Speed (`速度`):** Output generation speed in `tok/s`. A `~` prefix indicates client-clock timing (used for Claude). Tool execution and approval wait times are excluded.
-- **Cache (`キャッシュ`):** Prompt cache hit rate for the latest turn.
+The bottom bar holds the last completed reply while the next answer streams or runs tools. It updates the three metrics together. Unknown readings show `—`. On narrow screens the numbers take priority over charts and labels.
 
-The footer also shows the remaining ChatGPT and Claude subscription allowance from the Session tree, including archived children (for example `週 残り13%`; ASCII: `7d left 13%`). Common windows use short labels such as `5h` and `週` (weekly). The footer shows only the remaining percentage. As space runs out, it drops optional fields. Open **Subscription usage** in `/analyze` for reset times, observation times and windows whose reset has passed. When a provider reports charges, the footer also shows today’s charged amount and the current rate. This fits after the subscription gauges and is the first item to disappear on narrow terminals.
+- **Cache hit (`キャッシュヒット`)** divides the cached input by all input for that reply, including tool rounds. Incomplete cache counters leave the rate unknown.
+- **Speed (`速度`)** divides measured output tokens by measured generation time in seconds. A `~` prefix indicates client-clock timing. Tool execution and approval waits are excluded. The bars show up to eight completed replies.
+- **Context (`コンテキスト`)** shows input tokens for the final model request and the model window if known, for example `394k/1m`.
+
+Use **`/usage`** for remaining subscription allowances observed across the Session tree, including archived children, and today's charges and hourly spending rate where reported. Use `PgUp` and `PgDn` to page through the panel and `Esc` to close. Open **Subscription usage** in `/analyze` for reset and observation times. Keyboard shortcuts are available through `/help` while composing.
 
 ---
 
@@ -72,6 +73,28 @@ The footer also shows the remaining ChatGPT and Claude subscription allowance fr
 From a Session shell, run `unreal-agent usage`. Add `--since 30m` for a custom recent window or `--json` for a supervisor script. The ledger includes the caller and all descendants, including archived children. It reports total, 10-minute and 60-minute calls and token counters, provider/model and role breakdowns, top children, charges and allowance forecasts when observed. A partial total includes only available records. Unreported charges remain unknown.
 
 To inspect an offline copy, pass `--session-directory PATH --session ID` together. Point to its `sessions/` directory with `sessions-archive/` beside it. This reads the logs without opening a Host or writing to the copy.
+
+### Inspecting main switches and team usage
+
+Open **Layers** in `/analyze` for team, main and descendant token totals. Use `[` and `]` to browse applied intervals and `0` to follow the current main. A selected historical interval stays pinned when the main changes. Press `G` to combine identical provider, model, effort and Fast settings, or `W` to inspect delegated jobs and attempts. Press the same key again to return.
+
+A → B → A produces three intervals. Saving preferences, queuing a change or resuming the same configuration leaves the current interval intact. If A orders a job and B later accepts it, the order belongs to A and the acceptance belongs to B. Usage belongs to each executor once. The display distinguishes no observations, unknown intervals and missing counters. Team totals exclude inherited fork history.
+
+### Exporting data for comparisons
+
+Choose **Research JSON** or **CSV** under **Export** in `/analyze`. The original **JSON** and **Markdown** reports remain separate. In CSV, `record` identifies the row type and `metadata_json` carries that row's details.
+
+| CSV record | Interpretation |
+| --- | --- |
+| `report`, `actor` | Schema, analyzer build, observation time and coverage, executor, parent, purpose, settings revision and totals |
+| `interval` | Interval ID, application sequence, provider, model, effort, Fast, start and end |
+| `execution`, `inherited` | Reconciled usage and source for each executor. Sum token columns on `execution` rows only. Fork history is marked `inherited` |
+| `input`, `attempt`, `judgment`, `decision` | Join inputs, attempts, assessments and decision evidence by ID. Completion and acceptance are separate events |
+| `delay` | Observed waits and retries. Parallel waits may overlap, so their sum can exceed elapsed time |
+
+Input includes cache reads and writes. Output includes reasoning. A CLI total may cover multiple calls. Blank token cells mean unavailable counters, and `Partial` signals incomplete coverage. Consult `/usage` for reported charges and subscription allowances.
+
+The two comparison formats omit message bodies, commands, endpoint URLs and credentials. They use consistent pseudonyms for Session names and custom connections. Pseudonyms, model names, timestamps and usage can still link records across exports. Review the data before sharing.
 
 ## Native File Tools
 

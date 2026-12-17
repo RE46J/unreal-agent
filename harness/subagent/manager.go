@@ -44,6 +44,7 @@ type Config struct {
 	SendParent        Sender
 	ValidateTemplate  func(Template, Template) error
 	ResolveRuntime    RuntimeResolver
+	Purposes          PurposeSource
 }
 type job struct {
 	continuation *inbox.Input
@@ -262,6 +263,8 @@ func (m *Manager) run(j *job, p Plan) {
 			} else {
 				status, err = m.spawn(ctx, j, p, &state)
 			}
+		case "purposes":
+			state.TerminalResult, err = m.config.Purposes.DescribePurposes(ctx, p.ParentID, m.config.Templates)
 		case "list", "show", "wait":
 			state.TerminalResult, err = m.inspectChildren(ctx, p)
 		case "send":
@@ -588,6 +591,7 @@ func (m *Manager) spawn(ctx context.Context, j *job, p Plan, state *operation.Re
 		return operation.StatusFailed, err
 	}
 	child := ChildConfig{MutationStateDirectory: allowed.MutationStateDirectory, ProjectInstructions: &snapshot, Version: 1, ParentID: p.ParentID, Template: p.Template, Layer: allowed.Layer, ChildID: p.ChildID, OperationID: id, SessionDirectory: m.config.Directory, Workspace: allowed.Workspace, Runtime: allowed.Runtime, Policy: allowed.Policy, Baseline: allowed.Baseline, Subagents: allowed.Subagents, ReadyID: inbox.ID("ready:" + string(id)), Task: p.Text}
+	child.PurposeID, child.PurposeRevision = allowed.PurposeID, allowed.PurposeRevision
 	if child.Layer == "" {
 		parentLayer := "main"
 		if parent := m.config.Child; parent != nil {

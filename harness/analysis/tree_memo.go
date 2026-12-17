@@ -11,6 +11,7 @@ import (
 // Every change to the prefix clears it. Reports share these values: callers
 // copy elements before changing them. The Host memory estimate omits them.
 type nodeMemo struct {
+	actor         *Executor
 	tools         []ToolSample
 	usage         []UsageSample
 	context       ContextSignal

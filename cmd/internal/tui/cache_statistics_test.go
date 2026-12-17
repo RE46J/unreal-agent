@@ -34,13 +34,13 @@ func TestCacheStatisticsLatestTotalSplitInspectAndExport(t *testing.T) {
 		t.Fatal("incorrect latest/cumulative ratios")
 	}
 	bar := statisticsBar(s, UIState{}, makeLayout(200, 40)).plain()
-	if !strings.Contains(bar, "キャッシュ ▕████████░░▏81.30%") {
-		t.Fatal("Split statistics missing the cumulative ratio", bar)
+	if !strings.Contains(bar, "キャッシュヒット ▕░░░░░░░░░░▏3.00%") {
+		t.Fatal("Split must show the latest completed reply, not cumulative usage", bar)
 	}
 	report := m.Analysis(time.Now(), nil)
 	overview := analysisText(report, "Overview", 100, false)
 	if _, cache, ok := strings.Cut(overview, "Cache read Session"); !ok || !strings.Contains(strings.SplitN(cache, "\n", 2)[0], "81.3%") {
-		t.Fatal("analysis overview and footer disagree", overview)
+		t.Fatal("analysis overview lost the session total", overview)
 	}
 	inspect := strings.Join(analysis.Lines(report, "Usage", true), "\n")
 	exported, err := analysis.Encode(report, "markdown")

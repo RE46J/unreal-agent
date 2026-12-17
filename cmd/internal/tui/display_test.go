@@ -435,13 +435,16 @@ func TestDisplayCommandTypedInTUI(t *testing.T) {
 	if d := loadDisplay(path); d.config.ModelNames["muse-ember-1.1-free"] != "ember" {
 		t.Fatal("rejected name was applied:", d.config.ModelNames)
 	}
-	// /display shows the file path and the mapping. The sheet stays open
-	// and the next Enter closes it, so clear it before the next command.
+	// The details entry still exposes the exact file path and mappings.
+	// Escape returns first to the display menu, then to the conversation.
 	keys <- Key{Text: "/display"}
+	keys <- Key{Name: "enter"}
+	keys <- Key{Name: "end"}
 	keys <- Key{Name: "enter"}
 	waitFor(t, func() bool {
 		return strings.Contains(out.text(), path) && strings.Contains(out.text(), "muse-ember-1.1-free = ember")
 	})
+	keys <- Key{Name: "escape"}
 	keys <- Key{Name: "escape"}
 	// /display route sets a card mark (Version 2), lists it, and clears it.
 	keys <- Key{Text: "/display route github-copilot [GC]"}
@@ -452,7 +455,10 @@ func TestDisplayCommandTypedInTUI(t *testing.T) {
 	})
 	keys <- Key{Text: "/display"}
 	keys <- Key{Name: "enter"}
+	keys <- Key{Name: "end"}
+	keys <- Key{Name: "enter"}
 	waitFor(t, func() bool { return strings.Contains(out.text(), "route github-copilot = [GC]") })
+	keys <- Key{Name: "escape"}
 	keys <- Key{Name: "escape"}
 	// 33 characters is rejected by the command and writes nothing.
 	keys <- Key{Text: "/display route github-copilot " + strings.Repeat("y", 33)}
@@ -831,6 +837,8 @@ func TestDisplayChatGapWorkCommandTypedInTUI(t *testing.T) {
 	// chat default, unset chat takes the default layout's 92, so the auto
 	// work shows 159-5-92-30 = 32.
 	command("/display")
+	keys <- Key{Name: "end"}
+	keys <- Key{Name: "enter"}
 	waitFor(t, func() bool {
 		text := out.text()
 		return strings.Contains(text, "gap = 30") && strings.Contains(text, "auto = work") && strings.Contains(text, "work=32")
@@ -860,6 +868,8 @@ func TestDisplayMemoryOnlyNameSurvivesReload(t *testing.T) {
 	waitFor(t, func() bool { return strings.Contains(out.text(), "保存先が無いので保存しません") })
 	// A second /display must not reload (empty path) and wipe the memory-only name.
 	command("/display")
+	keys <- Key{Name: "end"}
+	keys <- Key{Name: "enter"}
 	waitFor(t, func() bool { return strings.Contains(out.text(), "width = default") })
 	text := out.text()
 	if !strings.Contains(text, "muse-ember-1.1-free = ember") {

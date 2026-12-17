@@ -60,6 +60,7 @@ func modelKey(s *sessionstore.RuntimeSelection) ModelKey {
 }
 
 type RequestMetric struct {
+	Position UsagePosition `json:"-"`
 	ModelKey
 	SelectionSource string
 	Fast            string `json:",omitzero"`
@@ -88,6 +89,8 @@ type reviewEvidence struct {
 }
 type operationTiming struct{ start, end time.Time }
 type sessionMetrics struct {
+	work            workLog
+	roles           roleHistory
 	id              session.ID
 	created         time.Time
 	parent          session.ID
@@ -129,6 +132,9 @@ func (m *sessionMetrics) observeContinuation(op operation.Operation) {
 }
 
 func (m *sessionMetrics) apply(item host.HistoryItem, active *sessionstore.RuntimeSelection) {
+	m.work.observe(m.id, sessionstore.Item(item))
+	m.roles.observe(m.id, item, active)
+	at := len(m.requests)
 	switch v := item.Data.(type) {
 	case inbox.Input:
 		if peer, err := v.DecodePeerMessage(); err == nil && peer.Kind == "message" && peer.Rework != 0 {
@@ -228,7 +234,7 @@ func (m *sessionMetrics) apply(item host.HistoryItem, active *sessionstore.Runti
 			}
 		}
 	case sessionstore.ModelResponse:
-		key, source := m.responseModel(v.Response, active)
+		key, source := m.responseModel(v.Response, m.roles.selection(v.TurnID, active))
 		m.addRequest(v.Response.Usage, v.Response.Generation, key, item.RecordedAt, "response")
 		req := &m.requests[len(m.requests)-1]
 		req.SelectionSource, req.turn = source, v.TurnID
@@ -256,6 +262,10 @@ func (m *sessionMetrics) apply(item host.HistoryItem, active *sessionstore.Runti
 		m.selection = nil
 		m.responseRuntime = responseIdentity{}
 		m.ended = time.Time{}
+	}
+	for i := at; i < len(m.requests); i++ {
+		req := &m.requests[i]
+		req.Position = m.roles.requestPosition(*req, item.Sequence)
 	}
 }
 

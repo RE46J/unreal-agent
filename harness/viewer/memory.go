@@ -43,6 +43,7 @@ func measureProjection(p *projection) MemorySnapshot {
 	bytes += slots[timing](len(p.times)) + slots[operation.ID](len(p.times))
 	bytes += slots[string](len(p.callTargets)*2+cap(p.callOrder)+len(p.targets)) + slots[operation.ID](len(p.targets))
 	bytes += slots[operation.ID](len(p.opSequences)) + slots[sessionstore.Sequence](len(p.opSequences))
+	bytes += slots[operation.ID](len(p.attempts)) + slots[childAttempt](len(p.attempts))
 	bytes += slots[responseKey](len(p.responses)) + slots[bool](len(p.responses))
 	operationCount := len(p.operations)
 	if d := p.compact; d != nil {

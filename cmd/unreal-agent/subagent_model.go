@@ -11,11 +11,13 @@ import (
 	"strings"
 
 	"github.com/unreallabsai/unreal-agent/cmd/internal/agentrunner"
+	"github.com/unreallabsai/unreal-agent/cmd/internal/orchestration"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/opencodego"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
+	"github.com/unreallabsai/unreal-agent/harness/provider"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 )
@@ -30,12 +32,7 @@ type subagentModel struct {
 	Roles    *subagentRoleModels `json:",omitzero"`
 }
 
-type subagentModelChoice struct {
-	Provider string
-	Model    string              `json:",omitzero"`
-	Effort   llm.ReasoningEffort `json:",omitzero"`
-	Fast     bool                `json:",omitzero"`
-}
+type subagentModelChoice = orchestration.Choice
 
 type subagentRoleModels struct {
 	Lead      *subagentModelChoice `json:"lead,omitzero"`
@@ -182,6 +179,10 @@ func writeSubagentModel(path string, m subagentModel) error {
 }
 
 func prepareSubagentModel(path string, m subagentModel) (string, error) {
+	return prepareSettingsFile(path, m)
+}
+
+func prepareSettingsFile(path string, m any) (string, error) {
 	data, err := json.Marshal(m)
 	if err != nil {
 		return "", err
@@ -338,7 +339,7 @@ func subagentRoles(runtime agentrunner.RuntimeConfig, scope subagentModelScope, 
 					role.Model = leadModel
 				}
 			}
-			if role.Effort == "" && c.Provider != claudeagent.ProviderID {
+			if role.Effort == "" && c.Provider != claudeagent.ProviderID && !provider.IsCompatible(c.Provider) {
 				if c.Provider == opencodego.ProviderID || group == "worker" {
 					role.Effort = "template default"
 				} else if group == "lead" {

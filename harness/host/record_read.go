@@ -44,6 +44,9 @@ func (s *Session) RecordShow(ctx context.Context, locator record.Locator, pageBy
 		}
 		defer content.close()
 		page, err = content.page(ctx, address, pageBytes)
+		if err == nil && log.ID != s.ID {
+			s.store.NoteArchiveRead(log.ID)
+		}
 		return true, err
 	})
 	if err == nil && !found {
@@ -80,7 +83,7 @@ type recordLog struct {
 // Traverse canonical start operations, including starts whose executors
 // ended and whose logs moved. An unrelated Session ID is not a capability.
 // A target limits the callback to that log and prefers its direct lineage.
-func (s *Session) walkRecordLogs(ctx context.Context, target session.ID, query record.Query, visit func(recordLog) (bool, error)) (bool, error) {
+func (s *Session) walkRecordLogs(ctx context.Context, target session.ID, query record.Query, visit func(recordLog) (bool, error), offline ...func(session.ID)) (bool, error) {
 	// Archive entries and child configurations are routing hints only. Each hop must still appear
 	// in the parent index, in its latest canonical operation state.
 	route := make(map[session.ID]session.ID)
@@ -101,6 +104,12 @@ func (s *Session) walkRecordLogs(ctx context.Context, target session.ID, query r
 	prepare := func(id session.ID, handle operation.ID) ([]child, bool, error) {
 		raw, starts, err := s.store.SelectRecordQuery(ctx, id, target == "" || target == id, query, handle)
 		if err != nil {
+			if id != s.ID && errors.Is(err, localfile.ErrCold) && id != target && route[id] == "" {
+				if len(offline) > 0 {
+					offline[0](id)
+				}
+				return nil, false, nil
+			}
 			if id != s.ID && errors.Is(err, fs.ErrNotExist) {
 				return nil, false, nil // a start may never have created an executor
 			}
@@ -354,6 +363,8 @@ func originalUnavailable(err error) error {
 func (s *Session) RecordFind(ctx context.Context, query record.Query) ([]record.Match, error) {
 	ctx = s.WithExecutionPolicy(ctx)
 	var matches []record.Match
+	var cold int
+	var firstCold session.ID
 	_, err := s.walkRecordLogs(ctx, "", query, func(log recordLog) (bool, error) {
 		appendMatch := func(a record.Address, handle string, at time.Time, excerpt []byte, load func() (recordContent, error)) error {
 			if err := context.Cause(ctx); err != nil {
@@ -432,7 +443,16 @@ func (s *Session) RecordFind(ctx context.Context, query record.Query) ([]record.
 			return false, err
 		}
 		return false, nil
+	}, func(id session.ID) {
+		if cold == 0 {
+			firstCold = id
+		}
+		cold++
 	})
+	if cold > 0 && err == nil {
+		// One coverage notice, not one result per archived child.
+		matches = append(matches, record.Match{Kind: "archive_notice", Excerpt: []byte(fmt.Sprintf("%d external session branches not searched. Use archive list and archive recall (first child %s).", cold, firstCold))})
+	}
 	return matches, err
 }
 

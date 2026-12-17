@@ -28,6 +28,9 @@ func TestScrollRealPTYWheelKeyboardResizeAndDetach(t *testing.T) {
 		text.WriteString("LAST_SCROLL_LINE")
 		f := conversationFixture(text.String())
 		response := f.view.History.Items[len(f.view.History.Items)-1].Data.(sessionstore.ModelResponse)
+		// Complete this exchange. The generic scroll fixture ends with a
+		// pending tool call, which intentionally does not update the footer.
+		response.Response.Output = response.Response.Output[:2]
 		response.Response.Generation = &llm.GenerationStatistics{Model: "pty-model", Source: "provider_api", DurationMicros: 2_000_000, Tokens: llm.TokenCounts{Input: 100, Output: 20, InputKnown: true, OutputKnown: true}}
 		f.view.History.Items[len(f.view.History.Items)-1].Data = response
 		f.view.History.Items = append([]host.HistoryItem{{Kind: sessionstore.ItemHostRecord, Data: sessionstore.HostRecord{Kind: sessionstore.HostRuntimeApplied, Selection: &sessionstore.RuntimeSelection{Provider: "claude-code", Model: "pty-model", Effort: "high", Revision: 1}}}}, f.view.History.Items...)
@@ -134,7 +137,9 @@ func TestScrollRealPTYWheelKeyboardResizeAndDetach(t *testing.T) {
 		send("\x1b[6~")
 	}
 	readUntil(func(s string) bool {
-		return strings.Contains(s, "scroll-line-05") || strings.Contains(s, "scroll-line-06")
+		// Four full 19-row pages from the top. Do not match an
+		// intermediate (third-page) frame while writes are still draining.
+		return strings.Contains(s, "scroll-line-073") && strings.Contains(s, "scroll-line-091")
 	})
 	resize(44, 14)
 	readUntil(func(s string) bool { return out.cursorX() < 44 && strings.Contains(s, "scrollback:") })

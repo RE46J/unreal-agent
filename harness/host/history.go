@@ -18,6 +18,7 @@ import (
 // A terminal can attach at the tail without replaying old message bodies.
 // The Host derives it once while restoring/appending canonical items.
 type HistoryState struct {
+	Replies                                      ReplyMeter `json:",omitzero"`
 	Attention                                    []string
 	Configuration                                jsontext.Value                 `json:",omitzero"`
 	Selection, PendingSelection                  *sessionstore.RuntimeSelection `json:",omitzero"`
@@ -88,10 +89,12 @@ func (s *Session) indexHistoryItem(item sessionstore.Item) {
 		}
 	}
 	if item.Kind == sessionstore.ItemFork {
+		h.Replies, h.Generations = ReplyMeter{}, nil
 		h.Configuration = nil
 		h.Selection = nil
 		h.PendingSelection = nil
 	}
+	stats, completed := h.Replies.Observe(item.Data)
 	switch d := item.Data.(type) {
 	case session.Turn:
 		h.TurnID, s.turnContinuation = d.ID, d.ToolContinuation
@@ -112,6 +115,9 @@ func (s *Session) indexHistoryItem(item sessionstore.Item) {
 		case sessionstore.HostRuntimeSelection:
 			h.PendingSelection = d.Selection
 		case sessionstore.HostRuntimeApplied:
+			if DifferentRuntime(h.Selection, d.Selection) {
+				h.Replies, h.Generations = ReplyMeter{}, nil
+			}
 			h.Selection = d.Selection
 			if h.PendingSelection != nil && d.Selection != nil && h.PendingSelection.Revision <= d.Selection.Revision {
 				h.PendingSelection = nil
@@ -145,18 +151,12 @@ func (s *Session) indexHistoryItem(item sessionstore.Item) {
 		d.ObserveSubscriptionSuccess(&h.SubscriptionUsage, h.Selection, item.RecordedAt)
 		addUsage(d.Response.Usage)
 		h.WaitingForModel = false
-		var stats *llm.GenerationStatistics
-		if d.Response.Generation != nil && d.Response.Generation.Valid() {
-			stats = d.Response.Generation
-		} else if d.Response.Failure == nil {
-			stats = &llm.GenerationStatistics{Model: d.Response.Model, Tokens: llm.ReportedTokens(d.Response.Usage)}
-		}
-		if stats != nil {
+		if completed {
 			if len(h.Generations) < 8 {
-				h.Generations = append(h.Generations, *stats)
+				h.Generations = append(h.Generations, stats)
 			} else {
 				copy(h.Generations, h.Generations[1:])
-				h.Generations[len(h.Generations)-1] = *stats
+				h.Generations[len(h.Generations)-1] = stats
 			}
 		}
 	case sessionstore.ToolCallStatus:

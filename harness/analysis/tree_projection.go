@@ -62,6 +62,7 @@ func (n *TreeNode) Operation(op operation.Operation) {
 		}
 		n.acc.treeReceipts.before[op.ID] = n.acc.operationStatus(op.ID)
 	}
+	n.acc.metrics.work.checkpoint(n.acc.id, op, n.after, time.Time{})
 	n.acc.operations[op.ID] = summarizeOperation(op)
 }
 

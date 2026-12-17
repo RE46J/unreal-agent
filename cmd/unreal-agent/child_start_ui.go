@@ -8,6 +8,8 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
+	"github.com/unreallabsai/unreal-agent/internal/secretguard"
+	"github.com/unreallabsai/unreal-agent/internal/usertext"
 	"strings"
 	"uuid"
 )
@@ -17,7 +19,7 @@ func childStartCommand(client *gateway.Client, id session.ID, next func(context.
 	return func(ctx context.Context, line string) (string, bool) {
 		if line == "/children retry-start" {
 			if retry == nil {
-				return "No uncertain child start to retry.", true
+				return "応答待ちの起動依頼はありません。", true
 			}
 		} else if strings.HasPrefix(line, "/children start ") {
 			head, task, ok := strings.Cut(strings.TrimPrefix(line, "/children start "), " -- ")
@@ -39,17 +41,70 @@ func childStartCommand(client *gateway.Client, id session.ID, next func(context.
 		}
 		v, e := client.Version(ctx, id)
 		if e != nil {
-			return "child start unavailable; /children retry-start reuses its input ID", true
+			return "接続を確認できません。/children retry-start で再試行できます。", true
 		}
 		retry.Generation = v.Generation
 		out, e := modelExchange(ctx, client.Extension, *retry)
 		if e != nil {
-			return "child start failed: " + viewer.SafeText(e.Error()) + "; /children retry-start reuses its input ID", true
+			if out.Error == "" || out.Error == "child_start_failed" {
+				// An interrupted exchange may already have committed the request.
+				// Keep exactly this request for the idempotent retry command.
+				return uncertainChildStart, true
+			}
+			text := childStartProblem(*retry, out)
+			retry = nil
+			return text, true
 		}
 		if out.Receipt == nil {
-			return "child start reply incomplete; /children retry-start", true
+			return uncertainChildStart, true
 		}
 		retry = nil
-		return "Child start accepted; /children shows its canonical operation and runtime.", true
+		return "起動依頼を受け付けました。状態は /children で確認できます。", true
+	}
+}
+
+const uncertainChildStart = "起動結果を確認できません。/children retry-start で同じ依頼を再確認できます。"
+
+// The CLI and diagnostics keep machine-readable error codes. The interactive
+// command only presents the affected role, selection and corrective action.
+func childStartProblem(q modelRequest, reply modelReply) string {
+	const prefix = "子を起動できません。"
+	safe := func(s string) string {
+		if secretguard.Sensitive(s) {
+			return "（非表示）"
+		}
+		return viewer.SafeText(s)
+	}
+	role := safe(q.Template)
+	switch reply.Error {
+	case "invalid_model":
+		if q.ChildRuntime != nil && q.ChildRuntime.Model != "" && !strings.Contains(reply.Hint, "配下の") && !strings.Contains(reply.Hint, "/model versions") {
+			model := q.ChildRuntime.Model
+			if q.ChildRuntime.Provider != "" {
+				model = q.ChildRuntime.Provider + "/" + model
+			}
+			return prefix + role + " の " + safe(model) + " が見つかりません。/model refresh で一覧を更新してください。"
+		}
+		if reply.Hint != "" {
+			return prefix + safe(reply.Hint)
+		}
+		return prefix + role + " のモデルを確認してください。"
+	case "provider_unavailable", "unsupported_effort", "provider_required", "ambiguous_model":
+		if reply.Hint != "" {
+			return prefix + safe(reply.Hint)
+		}
+		return prefix + usertext.Failure(reply.Error, "", "")
+	case "invalid_selection":
+		return prefix + role + " のモデルと推論強度を確認してください。"
+	case "subagent_model_unreadable":
+		return prefix + "役割ごとのモデル設定を読み取れません。設定ファイルと権限を確認してください。"
+	case "invalid_template":
+		return prefix + role + " の役割設定が見つかりません。"
+	case "permission_denied":
+		return prefix + "起動に必要な権限がありません。/permissions を確認してください。"
+	case "selection_unavailable", "incompatible_runtime":
+		return prefix + "接続先とモデルの設定を確認してください。"
+	default:
+		return prefix + "役割とモデルの設定を確認してください。"
 	}
 }

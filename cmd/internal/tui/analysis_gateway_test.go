@@ -116,7 +116,7 @@ func TestAnalyzeTreeGatewayPreservesViewsAndExport(t *testing.T) {
 	m.setCapabilities(map[string]modelcatalog.Capabilities{"claude-code": {ToolBridge: "blocked_by_policy"}})
 	m.state.ContextPackage = &contextengine.Diagnostics{CanonicalUnits: 10, Excluded: 2}
 	ui := UIState{View: ViewChat, Now: now, Theme: Theme{Plain: true}}
-	footer := func() string { return statisticsBar(m.Snapshot(), ui, makeLayout(160, 40)).plain() }
+	footer := func() string { return usagePanelText(m.Snapshot(), ui, makeLayout(160, 40)).plain() }
 	if strings.Contains(footer(), "週 残り33%") {
 		t.Fatal("fixture preloaded the archived child's allowance")
 	}
@@ -206,7 +206,7 @@ func TestAnalyzeTreeGatewayPreservesViewsAndExport(t *testing.T) {
 		}
 	}
 	if !strings.Contains(footer(), "週 残り33%") {
-		t.Fatal("archived child's observation did not reach the lower lane", footer())
+		t.Fatal("archived child's observation did not reach /usage", footer())
 	}
 	beforeExport := screenCalls
 	m.setCapabilities(nil) // changes after export selection cannot enter the file
@@ -219,8 +219,8 @@ func TestAnalyzeTreeGatewayPreservesViewsAndExport(t *testing.T) {
 		t.Fatal("export did not return just the complete public report", exported.Tree, exported.Dashboard)
 	}
 	for _, golden := range []struct{ format, digest string }{
-		{"json", "ca38e8b85ee598e00a2e616469f3b02eaf3b723ece56a342ee9d53d007a35ed5"},
-		{"markdown", "5801e1c43ead07e9045b62678bbe2cf846539d4b82babdaf9d6ef91172b3163b"},
+		{"json", "7500baa713ccfcda54f41eadcab34a565d24b021df28850029d01e37cb42b674"},
+		{"markdown", "1cab06ebcb1b41cdce2659a31ac3643cfa1ab25a7d703a731d72f37f9960c1ee"},
 	} {
 		got, err := analysis.Encode(exported, golden.format)
 		if err != nil {
@@ -269,6 +269,10 @@ func analysisGatewayRowsDigest(rows []line) string {
 }
 
 var analysisGatewayGoldenRows = map[analysisTarget]string{
+	{view: "Layers", width: 160, ja: true}:                       "cced324f6ace4470d18c194862ce396933764f4c78ab77138fe98b1ba74fbbc8",
+	{view: "Layers", width: 160}:                                 "eed491298bb12d1cb8a4b3bb28b088181bd5a2625bb9699e87df5b904ea489be",
+	{view: "Layers", width: 80, ja: true}:                        "cced324f6ace4470d18c194862ce396933764f4c78ab77138fe98b1ba74fbbc8",
+	{view: "Layers", width: 80}:                                  "eed491298bb12d1cb8a4b3bb28b088181bd5a2625bb9699e87df5b904ea489be",
 	{view: "Overview", width: 80}:                                "99e7d82d8c90d310d5c1f729588814a55a11a09b09ec8c2b4dc0cad419d003e1",
 	{view: "Overview", width: 80, ja: true}:                      "6cc2f7657a958678888ada94718d129a20978858eee1cfa79d4b54803e894bcc",
 	{view: "Overview", width: 160}:                               "fb9a0520bd077d1768adbcd143eacabc0bd7fe8e3ad2a43059cd49ca98fa324c",

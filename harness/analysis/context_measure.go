@@ -398,13 +398,25 @@ func measureCache(c contextCounts, bucket string, request *contextRequest, u llm
 		uncachedSource = "derived"
 	}
 	c.tokens(bucket+"_uncached", u.Uncached, uncachedSource)
-	if bucket == "within" {
-		if validTokens(u.Input) && validTokens(u.Read) && *u.Input >= *u.Read {
-			c.tokens("_within_paired_input", u.Input, "measured")
-			c.tokens("_within_paired_read", u.Read, "measured")
+	// Pair within one response before summing. Non-read input includes cache
+	// writes and remains known even when a provider omits the write split.
+	c.tokens(bucket+"_output", u.Output, "measured")
+	if validTokens(u.Input) && validTokens(u.Read) && *u.Input >= *u.Read {
+		delta := *u.Input - *u.Read
+		c.tokens("_"+bucket+"_paired_input", u.Input, "measured")
+		c.tokens("_"+bucket+"_paired_read", u.Read, "measured")
+		c.tokens(bucket+"_nonread", &delta, "derived")
+		c.tokens("nonread", &delta, "derived")
+		if request.countKnown {
+			c.tokens("_known_nonread", &delta, "derived")
+			c.add("_known_requests", 1, "measured")
 		} else {
-			c.unknown("_within_paired_input")
-			c.unknown("_within_paired_read")
+			c.unknown("_known_nonread")
+			c.unknown("_known_requests")
+		}
+	} else {
+		for _, key := range []string{"_" + bucket + "_paired_input", "_" + bucket + "_paired_read", bucket + "_nonread", "nonread", "_known_nonread", "_known_requests"} {
+			c.unknown(key)
 		}
 	}
 

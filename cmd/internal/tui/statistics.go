@@ -8,17 +8,20 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 )
 
+// Show only a completed reply. Progress can contain many tentative estimates
+// per second; switching to it would also blank the last sample between tools.
 func statisticsBar(s Snapshot, u UIState, l layout) line {
 	unknown := u.Theme.symbol("—", "-")
-	stats := currentStatistics(s)
-	contextNumber, rate := unknown, unknown
-	contextBar, speedBars, cache := line(nil), line(nil), textLine("キャッシュ "+unknown, meta)
-	if stats != nil {
+	contextNumber, rate, cache := unknown, unknown, unknown
+	var contextBar, speedBars, cacheBar line
+	compact := func(n int64) string {
+		return strings.ReplaceAll(strings.ReplaceAll(number(n), ".0k", "k"), ".0m", "m")
+	}
+	if stats := currentStatistics(s); stats != nil {
 		if input, known := stats.ContextInput(); known {
-			contextNumber = strings.ReplaceAll(strings.ReplaceAll(number(input), ".0k", "k"), ".0m", "m")
+			contextNumber = compact(input)
 			if s.Selection != nil && s.Selection.ContextWindow > 0 {
 				ratio := float64(input) / float64(s.Selection.ContextWindow)
-				contextNumber += fmt.Sprintf(" (%.0f%%)", ratio*100)
 				role := stateMain
 				if ratio >= .9 {
 					role = stateBad
@@ -35,42 +38,41 @@ func statisticsBar(s Snapshot, u UIState, l layout) line {
 			}
 			rate = fmt.Sprintf("%s%.1f tok/s", prefix, value)
 		}
-	}
-	speedBars = generationBars(s, u.Theme)
-	if ratio, known := s.CacheTotal.CacheRatio(); known {
-		cache = joined(textLine("キャッシュ ", meta), gaugeBar(ratio, 10, stateDone, u.Theme), textLine(fmt.Sprintf("%.2f%%", 100*ratio), meta))
-	}
-	build := func() line {
-		out := textLine("コンテキスト ", meta)
-		out = joined(out, contextBar, textLine(contextNumber, meta), textLine(u.Theme.symbol(" · ", " / ")+"速度 ", meta), speedBars, textLine(rate, meta))
-		if cache != nil {
-			out = joined(out, textLine(u.Theme.symbol(" · ", " / "), meta), cache)
+		speedBars = generationBars(s, u.Theme)
+		if s.Replies.Input > 0 {
+			ratio := float64(s.Replies.Read) / float64(s.Replies.Input)
+			cache = fmt.Sprintf("%.2f%%", 100*ratio)
+			cacheBar = gaugeBar(ratio, 10, stateDone, u.Theme)
 		}
+	}
+	if s.Selection != nil && s.Selection.ContextWindow > 0 {
+		contextNumber += "/" + compact(s.Selection.ContextWindow)
+	}
+	sep := u.Theme.symbol(" · ", " / ")
+	cacheLabel, speedLabel, contextLabel := "キャッシュヒット ", "速度 ", "コンテキスト "
+	build := func() line {
+		return joined(textLine(cacheLabel, meta), cacheBar, textLine(cache+sep+speedLabel, meta), speedBars, textLine(rate+sep+contextLabel, meta), contextBar, textLine(contextNumber, meta))
+	}
+	// Preserve all three numbers before removing any, including in Split.
+	for _, optional := range []*line{&speedBars, &cacheBar, &contextBar} {
+		if out := build(); out.width() <= l.width {
+			return out
+		}
+		*optional = nil
+	}
+	if out := build(); out.width() <= l.width {
 		return out
 	}
-	windows := subscriptionWindows(s, u)
-	compact := subscriptionBar(windows, u.Theme, math.MaxInt)
-	for _, optional := range []*line{&cache, &speedBars, &contextBar} {
-		if build().width()+compact.width() > l.width {
-			*optional = nil
-		}
+	cacheLabel, speedLabel, contextLabel = "", "", ""
+	if out := build(); out.width() <= l.width {
+		return out
 	}
-	out := build()
-	room := l.width - out.width()
-	if room != compact.width() {
-		compact = subscriptionBar(windows, u.Theme, room)
-	}
-	spend := spendBar(u.Spend, u.Theme, room-compact.width())
-	return joined(out, compact, spend).clip(l.width)
+	sep, rate = " ", strings.TrimSuffix(rate, " tok/s")
+	return build().clip(l.width)
 }
 
 func currentStatistics(s Snapshot) *llm.GenerationStatistics {
 	stats := s.LastGeneration
-	if s.Progress != nil && s.Progress.Statistics != nil {
-		stats = s.Progress.Statistics
-	} else if s.Progress != nil && !s.Progress.Done {
-		return nil
-	}
 	if stats != nil && stats.Model != "" && s.Selection != nil && stats.Model != s.Selection.Model {
 		return nil
 	}
@@ -84,7 +86,7 @@ func gaugeBar(ratio float64, cells int, role colorRole, t Theme) line {
 
 func generationBars(s Snapshot, t Theme) line {
 	history := append([]llm.GenerationStatistics(nil), s.SpeedHistory...)
-	if stats := currentStatistics(s); stats != nil && (len(history) == 0 || s.Progress != nil && s.Progress.Statistics != nil) {
+	if stats := currentStatistics(s); stats != nil && len(history) == 0 {
 		history = append(history, *stats)
 	}
 	if len(history) > 8 {

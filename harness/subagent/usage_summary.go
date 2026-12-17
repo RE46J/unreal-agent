@@ -17,7 +17,7 @@ import (
 // that the projection or the summary uses changes. TestSpendSummaryVersion
 // records a fingerprint of those types and a digest of a fixed tree's
 // summaries for each version, and fails until both are updated together.
-const spendSummaryVersion = 3
+const spendSummaryVersion = 4
 
 // spendNode is the spend input of an archived child, decoded from the summary
 // beside its record instead of replayed from that record.
@@ -47,6 +47,9 @@ type spendSummary struct {
 }
 
 type spendStart struct {
+	Purpose                string       `json:",omitzero"`
+	MaxActive              int          `json:",omitzero"`
+	MaxPerParent           int          `json:",omitzero"`
 	Attempt                operation.ID `json:",omitzero"`
 	ID                     session.ID
 	Handle                 operation.ID
@@ -86,7 +89,9 @@ func (n *usageNode) spendSummary(id session.ID, end localfile.ArchivedAnalysisEn
 		s.Starts = make([]spendStart, 0, len(n.children.starts))
 	}
 	for _, c := range n.children.Ordered() {
-		s.Starts = append(s.Starts, spendStart{Attempt: c.attempt, ID: c.ID, Handle: c.Handle, Status: c.Status, Template: c.Template, Layer: c.Layer,
+		s.Starts = append(s.Starts, spendStart{
+			Purpose: c.limits.purpose, MaxActive: c.limits.total, MaxPerParent: c.limits.perParent,
+			Attempt: c.attempt, ID: c.ID, Handle: c.Handle, Status: c.Status, Template: c.Template, Layer: c.Layer,
 			Title: c.usageTitle, BudgetSteps: c.budgetSteps, UsageReceipt: c.usageReceipt})
 	}
 	return s
@@ -100,7 +105,9 @@ func (s spendSummary) node(cursor localfile.UsageCursor) usageNode {
 		n.children.starts = make(map[operation.ID]usageStart, len(s.Starts))
 	}
 	for _, c := range s.Starts {
-		n.children.starts[c.Handle] = usageStart{attempt: c.Attempt, ID: c.ID, Handle: c.Handle, Status: c.Status, Template: c.Template, Layer: c.Layer,
+		n.children.starts[c.Handle] = usageStart{
+			limits:  admissionLimits{purpose: c.Purpose, total: c.MaxActive, perParent: c.MaxPerParent},
+			attempt: c.Attempt, ID: c.ID, Handle: c.Handle, Status: c.Status, Template: c.Template, Layer: c.Layer,
 			usageTitle: c.Title, budgetSteps: c.BudgetSteps, usageReceipt: c.UsageReceipt}
 	}
 	return n

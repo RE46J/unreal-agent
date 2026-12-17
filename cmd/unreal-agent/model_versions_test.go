@@ -65,18 +65,16 @@ func TestCatalogEntrancesApplyModelVersions(t *testing.T) {
 	for name, read := range map[string]func() (modelcatalog.Catalog, error){
 		"modelUI": func() (modelcatalog.Catalog, error) { return ui.catalog(context.Background(), "openai-codex", false) },
 		"runtime": func() (modelcatalog.Catalog, error) { return runtime.Catalog(context.Background(), "openai-codex") },
-		"last (ui)": func() (modelcatalog.Catalog, error) {
-			c, ok := filter.LastCatalog("openai-codex")
-			if !ok {
-				return c, errString("no last")
-			}
-			return c, nil
-		},
 	} {
 		c, err := read()
 		if err != nil || !hasModel(c, "gpt-6.3-astra") || hasModel(c, "gpt-6.2-astra") {
 			t.Fatalf("%s latest: %+v err=%v", name, c.Models, err)
 		}
+	}
+	// LastCatalog depends on an earlier successful read. Map iteration does
+	// not guarantee that the readers above run before a third "last" entry.
+	if last, ok := filter.LastCatalog("openai-codex"); !ok || !hasModel(last, "gpt-6.3-astra") || hasModel(last, "gpt-6.2-astra") {
+		t.Fatalf("last (ui) latest: %+v available=%v", last.Models, ok)
 	}
 	// Rewriting the file takes effect on the next call, no rebuild.
 	if err := os.WriteFile(path, []byte(`{"Version":1,"Models":"all"}`), 0600); err != nil {

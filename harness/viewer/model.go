@@ -37,6 +37,7 @@ type decodedChild struct {
 type childAttempt struct {
 	id     operation.ID
 	rework uint64
+	launch LaunchState
 }
 
 // The edge keeps the original handle, even if the snapshot arrives in ID
@@ -48,7 +49,7 @@ func (p *projection) rememberAttempt(child Child, id operation.ID) {
 	if p.attempts == nil {
 		p.attempts = make(map[operation.ID]childAttempt)
 	}
-	p.attempts[child.handle] = childAttempt{id, child.rework}
+	p.attempts[child.handle] = childAttempt{id, child.rework, child.Launch}
 }
 
 func (p *projection) childStatus(handle operation.ID, status operation.Status) operation.Status {
@@ -85,6 +86,7 @@ type projection struct {
 	lastUsage            Usage
 	outputTPS            float64
 	outputTPSKnown       bool
+	observedRework       uint64
 	finish               *Finish
 	end                  *sessionstore.EndRecord
 	activity             string
@@ -422,6 +424,9 @@ func (m *Model) observeItem(p *projection, item host.HistoryItem, keepRecent boo
 				return fmt.Errorf("multiple canonical Finish records")
 			}
 			p.finish = f
+			if rec, ok := item.Data.(sessionstore.HostRecord); ok && rec.Finish != nil {
+				p.observedRework = rec.Finish.Rework
+			}
 			p.finish.RecordedAt = item.RecordedAt
 		}
 	}
@@ -486,12 +491,15 @@ func (m *Model) observeItem(p *projection, item host.HistoryItem, keepRecent boo
 		clear(p.unfinished)
 		clear(p.children)
 		clear(p.attempts)
+		p.finish, p.end, p.observedRework = nil, nil, 0
 		p.operationRawCapacity = 0
 		p.managedPolicyMode = ""
 		p.selection = nil
 		p.observedModel = ""
 		clear(p.oldModelHandles)
 	case sessionstore.ModelResponse:
+		// A committed response supersedes a historical usage-limit wait.
+		p.usageWaitUntil = time.Time{}
 		if data.Response.Model != "" {
 			p.observedModel = SafeText(data.Response.Model)
 		}
@@ -532,7 +540,9 @@ func (m *Model) observeItem(p *projection, item host.HistoryItem, keepRecent boo
 		}
 	case inbox.Input:
 		if peer, e := data.DecodePeerMessage(); e == nil && peer.Kind == "message" && peer.Rework != 0 {
-			p.finish, p.end = nil, nil
+			p.finish, p.end, p.observedRework = nil, nil, peer.Rework
+			p.activity, p.activityIsModel = "", false
+			p.usageWaitUntil = time.Time{}
 		}
 		switch data.Kind {
 		case inbox.InputExternal:
@@ -671,6 +681,7 @@ func (m *Model) base(id session.ID, p *projection, now time.Time) Row {
 	r.NeedsResync = p.resync
 	r.Problem = p.problem
 	r.Finish = p.finish
+	r.ObservedRework = p.observedRework
 	if p.end != nil {
 		end := *p.end
 		r.End = &end
@@ -748,6 +759,27 @@ func (m *Model) rows(now time.Time) []Row {
 				r.ParentOperationID = op.ID
 				r.ParentOperationStatus = p.childStatus(op.ID, op.Status)
 				r.Label = child.Label
+				r.Launch = child.Launch
+				// The parent's attempt can advance while the child still has its
+				// previous Finish in the display cache (including a retired display).
+				// Expose a fresh launch using only parent evidence until the matching
+				// peer input is committed. Do not mutate the saved child projection.
+				if attempt, ok := p.attempts[op.ID]; ok {
+					r.ParentAttemptID, r.Launch = attempt.id, attempt.launch
+					if r.ObservedRework < attempt.rework {
+						if !terminal(r.ParentOperationStatus) && r.Launch == "" {
+							r.Launch = Launching
+						}
+						r.Finish, r.End, r.Runtime = nil, nil, RuntimeUnknown
+						r.Activity, r.ActivityIsModel, r.ModelPhase = "", false, ""
+						r.Elapsed, r.Operations, r.RecentActivity = Duration{}, nil, nil
+						r.UsageWaitUntil, r.LastActivityAt = time.Time{}, time.Time{}
+						r.OutputTPSKnown, r.OutputTPS, r.LastUsage = false, 0, Usage{}
+					}
+				}
+				if terminal(r.ParentOperationStatus) || r.ParentOperationStatus == operation.StatusCanceling || r.Finish != nil || r.End != nil || r.Launch == Launching && (!r.LastActivityAt.IsZero() || r.ModelPhase != "" || !r.UsageWaitUntil.IsZero()) {
+					r.Launch = ""
+				}
 				if terminal(r.ParentOperationStatus) || p.runtime == RuntimeStopped {
 					r.ModelPhase = ""
 				}
@@ -783,6 +815,12 @@ func (m *Model) rows(now time.Time) []Row {
 		visited[id] = true
 		r := byID[id]
 		r.Depth = depth
+		// The parent may settle before its next child snapshot is fetched.
+		// A retained descendant from the stopped attempt is no longer live.
+		if parent, ok := byID[r.ParentID]; ok && !parent.NeedsResync && (terminal(parent.ParentOperationStatus) || parent.ParentRuntime == RuntimeStopped || parent.End != nil || parent.Launch != "") {
+			r.ParentRuntime = RuntimeStopped
+			byID[id] = r
+		}
 		rows = append(rows, r)
 		for _, child := range children[id] {
 			walk(child, depth+1)

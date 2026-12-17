@@ -10,7 +10,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
 
-var Views = []string{"Overview", "Usage", SubscriptionUsageView, "Context", "Agents", "Tools", "Time", "Errors", "Turns", "Export"}
+var Views = []string{"Overview", "Usage", SubscriptionUsageView, "Context", "Agents", "Tools", "Time", "Errors", "Turns", "Layers", "Export"}
 
 var exportViews = []string{"Overview", "Usage", "Turns", "Tools", "Agents", "Context", "Timeline", "Errors", "Layers", "Context metrics", SubscriptionUsageView}
 

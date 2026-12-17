@@ -221,6 +221,8 @@ func compareContextDimensions(a, b ContextDimensions) int {
 func (g contextGroups) report(questionsOnly bool) []ContextGroup {
 	var rows []ContextGroup
 	for key, c := range g {
+		c.ratio("first_hit_percent", "_first_paired_read", "_first_paired_input", 100)
+		c.ratio("nonread_per_request", "_known_nonread", "_known_requests", 1)
 		c.ratio("within_hit_percent", "_within_paired_read", "_within_paired_input", 100)
 		c.ratio("record_previous_tail_percent", "record_previous_tail_calls", "_record_tail_checks", 100)
 		c.ratio("questions_per_hour", "user_questions", "work_seconds", 3600)

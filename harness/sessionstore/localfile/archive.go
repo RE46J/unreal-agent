@@ -89,7 +89,16 @@ func (s *Store) OpenRecord(id session.ID) (RecordFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openArchivedRecord(s.archivedRecordPath(e))
+	base := s.archivedRecordPath(e)
+	r, err := openArchivedRecord(base)
+	if err != nil {
+		if ref, lookup := readCold(base, id); lookup == nil && !ref.Verified.IsZero() {
+			if _, _, missing := statArchive(base); errors.Is(missing, fs.ErrNotExist) {
+				return nil, fmt.Errorf("%w: %s, use archive recall --child %s with %s.zip", ErrCold, id, id, ref.SHA256)
+			}
+		}
+	}
+	return r, err
 }
 
 func (s *Store) readRecord(id session.ID) ([]byte, error) {

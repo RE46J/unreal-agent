@@ -1,8 +1,10 @@
 # プロバイダ設定 (Providers)
 
+[用途別のモデル候補と優先順位](orchestration.md)
+
 **言語:** [English](../providers.md) | 日本語
 
-Unreal Agent は共通の `/model` で、Claude・ChatGPT のサブスク、任意の OpenAI・Anthropic API 接続、OpenCode Go に対応します。**API キーを使う接続は明示的に選んだときだけ使います。** OpenAI・Anthropic API は別課金、OpenCode Go は Go のサブスク用キーです。接続先の自動切替や、サブスク認証切れ時の API キーへのフォールバックは行いません。[OpenCode Go](#opencode-go-api-key) も参照してください。
+Unreal Agent は共通の `/model` で、Claude・ChatGPT のサブスク、任意の OpenAI・Anthropic API 接続、OpenCode Go に対応します。**API キーを使う接続は、利用者が明示的に選択するか、切替先として許可した場合に限り使います。** OpenAI・Anthropic API は別課金、OpenCode Go は Go のサブスク用キーです。用途を指定した子の起動時やメイン候補の明示適用時には、[オーケストレーション設定](orchestration.md) で B を押して許可した候補だけが自動切替の対象です。[OpenCode Go](#opencode-go-api-key) も参照してください。
 
 ---
 
@@ -94,7 +96,7 @@ bash development.sh --openai-api-key-file /absolute/openai.key --anthropic-api-k
 各フラグは任意です。OpenAI API（`openai`）は既存の Responses アダプタを使い、Codex のサブスクログインは不要です。Claude API（`claude-api`）は公式 Claude Code CLI が必要で、会話・ツール・権限の扱いはサブスクの Claude と共通です。
 
 - **参照先の明示:** 設定に保存するのはファイルパスか、`--openai-api-key-env NAME` / `--anthropic-api-key-env NAME` で明示した環境変数名だけです。`OPENAI_API_KEY` や `ANTHROPIC_API_KEY` が存在するだけでは API を登録・選択しません。キーの値は設定・ログ・履歴・画面・エラーへ書きません。ファイルは使用時に読み直し、0600 でないものは拒否します。
-- **選択:** 登録後、`/model` で API の行を選びます。選択した接続は Session の resume 後も維持され、サブスクと API の間では自動で切り替えません。`/model` とステータス表示の API ラベルで別課金を示します。
+- 登録後、`/model` で API の行を選びます。選択した接続は Session の resume 後も維持されます。`/model` とステータス表示の API ラベルで別課金を示します。
 - **モデル一覧:** OpenAI API の接続を開くと、その API の [`GET /v1/models`](https://developers.openai.com/api/reference/resources/models/methods/list) を参照します。この応答には effort 情報がないため、省略します。Claude API は選択した Claude Code の初期化応答から取得します。
 - **Claude の認証:** `claudeagent` が API 経路を選択したときだけ `ANTHROPIC_API_KEY` を渡します。サブスク経路では、従来どおり API キーと auth-token の環境変数を除去します。Claude Code **2.1.322** で偽 API キーと偽サブスク OAuth を同居させた試験では、`init.apiKeySource=ANTHROPIC_API_KEY`、ローカル偽サーバーへの認証は `x-api-key` でした。実推論は行っていません。追加の settings フラグは不要です。空の `--setting-sources` では OAuth を隔離できず、`--bare` は指示書の読み込みも変えるため、この経路では付けません。
 - **使用量:** 応答の `Usage.AuthMethod` と `claude_usage` の接続情報でサブスクと API キーを区別し、トークン数を残します。API 費用の計算は含みません。
@@ -157,7 +159,7 @@ OpenCode Go は、管理ストアに API キーを保存すると追加できる
 - **プロバイダ ID:** `opencode-go`
 - **登録:** config への登録は不要です。管理ストアにキーがある間だけ登録され、キーがなければ何も変わらず、`/model` に現れず、OpenCode へ何も送りません。
 - **選択:** キーの保存は接続先の登録だけで、自動選択しません。`/model` か `unreal-agent subagent model` で選ぶか、初回に `UNREAL_HARNESS_LLM_PROVIDER=opencode-go` を明示します。自動の初期選択には含めません。
-- **接続先:** 上記の Go サブスクリプションのエンドポイントだけに送ります。Zen や別プロバイダ、API キーへ自動で切り替えることはなく、選択したモデルが利用できない場合は要求が失敗します。
+- OpenCode Go 接続は上記の Go サブスクリプションのエンドポイントだけに送ります。別の接続への自動切替には、用途別の候補ごとに明示的な許可が必要です。
 
 詳細は [OpenCode Go](../opencode-go.md) を参照してください。
 
@@ -168,9 +170,9 @@ OpenCode Go は、管理ストアに API キーを保存すると追加できる
 
 Codex が設定済みか自動検出が有効、または OpenAI API が明示的に登録済みで、Permission Modes の `Maximum` が設定されており、明示的な `Subagents` 設定がなければ、以下の GPT テンプレートを準備します。テンプレートのモデルは親 Session の選択モデルとは独立しています。
 
-`unreal-agent subagent model` の保存済み選択がない場合、**OpenAI API** を統括に選んだ Session では、組み込みの GPT の子とその作業者も `openai` を使います。それ以外の統括では、従来どおりサブスクの `openai-codex` を使います。可用性を理由に接続を切り替えません。API の子はテンプレートのモデルと設定された effort を保ちます。サブスクでは下表の effort を維持します。利用者が設定したテンプレートや既存の子は記録された接続を保ちます。
+用途別の候補も `unreal-agent subagent model` の保存済み選択もない場合、**OpenAI API** を統括に選んだ Session では、組み込みの GPT の子とその作業者も `openai` を使います。それ以外の統括では、従来どおりサブスクの `openai-codex` を使います。可用性を理由に接続を切り替えません。API の子はテンプレートのモデルと設定された effort を保ちます。サブスクでは下表の effort を維持します。利用者が設定したテンプレートや既存の子は記録された接続を保ちます。
 
-Claude の統括は Unreal を通して委譲します。Unreal が起動する Claude Code は、親・子ともに組み込みの `Agent` と旧名の `Task` を無効にします。役割の接続が使えない場合は、その接続を維持して復旧手順を案内します。
+Claude の統括は Unreal を通して委譲します。Unreal が起動する Claude Code は、親・子ともに組み込みの `Agent` と旧名の `Task` を無効にします。役割の接続が使えず、許可済みの代替候補も使えない場合は復旧手順を案内します。
 
 | テンプレート / 役割 | モデル・Effort | 主な用途 |
 | --- | --- | --- |
@@ -189,7 +191,7 @@ Claude の統括は Unreal を通して委譲します。Unreal が起動する 
 
 ### サブエージェントのモデルを選ぶ
 
-利用者の指示を受けたメインエージェントが、自身の Session のシェルから CLI を使います。子モデル用の TUI メニューはありません。
+用途別の候補は TUI の `/model` →「[オーケストレーション設定](orchestration.md)」で選べます。従来の実行種類ごとの設定は、利用者の指示を受けたメインエージェントが自身の Session のシェルから CLI で確認・変更します。
 
 ```sh
 unreal-agent subagent model show
@@ -202,7 +204,7 @@ unreal-agent subagent model show --role worker
 登録済みで利用可能な provider、そのカタログの model、モデルが対応する effort だけを受け付けます。
 `--effort` の省略時はテンプレートから決めます。明示した worker の effort は全 worker に適用します。
 collector は別設定で、変更しなければ `gpt-6-luna` / medium です。役割と provider の組み合わせは固定しません。
-API キー接続は利用者が明示した場合だけ使い、利用不能な provider から自動で切り替えません。
+この CLI の設定だけでは、別の接続への自動切替は許可されません。
 
 対応する ChatGPT サブスクモデルなら、どの役割でも `--fast on` を選べます。モデルを設定するときに `--fast off` を指定するか、`--fast` を省略すると標準速度になります。モデルの保存後は `model set --role worker --fast off` で、provider・model・effort を保持したまま速度を変更できます。`model show` に保存済みのモードが表示されます。
 

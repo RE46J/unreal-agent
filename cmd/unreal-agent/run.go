@@ -183,6 +183,11 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if err != nil {
 			return err
 		}
+		connections := connectionDirectory(*credentials)
+		if connections == "" && normalMode {
+			connections = connectionDirectory(*defaultCredentials)
+		}
+		registry = registry.WithCompatibleModels(connections.additionalModels)
 		codexRead := codexCatalogReader(codexPath, isDockerSandboxCodex(config.Runtime.Provider.Auth) || isDockerSandboxCodex(config.Providers["openai-codex"].Provider.Auth), os.Getenv)
 		health := map[string]func(context.Context) error{}
 		var claudeAgent *claudeCatalog
@@ -220,7 +225,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		apiRuntimes := cloneBackends(config.Providers)
 		apiRuntimes[config.Runtime.Provider.Provider] = agentrunner.ProviderRuntime{Provider: config.Runtime.Provider, ReasoningEffort: config.Runtime.ReasoningEffort, Claude: config.Runtime.Claude, Copilot: config.Runtime.Copilot}
 		for id, p := range apiRuntimes {
-			if b := apiBackend(p, config.apiKeySources()[id]); b.Catalog != nil {
+			if b := apiBackendWithModels(p, config.apiKeySources()[id], registry.CompatibleModels()); b.Catalog != nil {
 				apiReads[id], health[id] = b.Catalog, b.Check
 				catalogs[id] = func(ctx context.Context) (modelcatalog.Catalog, error) { return b.Catalog(ctx, false) }
 			}
@@ -238,6 +243,9 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		if runtimeConfig.ClaudeSubagents, err = claudeSubagents(templates, *socket, subagentModelPath); err != nil {
 			return err
+		}
+		if runtimeConfig.ChildPurposes != nil {
+			runtimeConfig.ClaudeSubagents.PurposeCommand = runtimeConfig.ClaudeSubagents.Binary
 		}
 		roleModels := subagentModelScope{defaultFile: subagentModelPath, sessionDirectory: *directory}
 		if subagentModelPath != "" {
@@ -277,6 +285,10 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if err != nil {
 			return err
 		}
+		if err = json.Unmarshal(identity, &runtimeConfig.Identity); err != nil {
+			return err
+		}
+		catalogUI := modelUI{apiReads: apiReads, rediscover: rediscover, supported: config.providerStatuses, runtime: runtimeConfig, templates: templates, policy: policy, codexRead: codexRead, claudeAgent: claudeAgent, copilotAgent: copilotAgent, openCodeGo: openCodeGoModels, subagentModel: roleModels}
 		if subagentModelPath != "" {
 			build := factory
 			factory = func(ctx context.Context, id session.ID) (host.Runtime, error) {
@@ -284,6 +296,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 				if err == nil {
 					// Seed new and pre-upgrade Sessions on open. Role commands
 					// report a read error without preventing the main Session.
+					_ = roleModels.seedPurposes(id)
 					_, _ = roleModels.read(ctx, id)
 				}
 				return runtime, err
@@ -294,13 +307,10 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			factory = func(ctx context.Context, id session.ID) (host.Runtime, error) {
 				runtime, err := build(ctx, id)
 				if err == nil {
-					runtime.LLM = availabilityAdapter{Adapter: runtime.LLM, runtime: runtimeConfig, id: config.Runtime.Provider.Provider}
+					runtime.LLM = availabilityAdapter{Adapter: runtime.LLM, runtime: runtimeConfig, id: config.Runtime.Provider.Provider, quota: &catalogUI}
 				}
 				return runtime, err
 			}
-		}
-		if err = json.Unmarshal(identity, &runtimeConfig.Identity); err != nil {
-			return err
 		}
 		if !builtinSubagents {
 			identity, err = withSubagentIdentity(identity, templates)
@@ -332,7 +342,8 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		gatewayConfig := withViewer(gateway.Config{Host: owner, Policy: policy, Configuration: identity, Auth: auth, Workspace: workspace, ReplyPath: config.ReplyPath}, *directory)
 		binding := launcherHostBinding{Configuration: absolutePath(*path), Sessions: absolutePath(*directory), Credentials: absolutePath(*credentials), CodexFile: absolutePath(*codexFile), Normal: *normal, OpenCodeGoDisabled: !buildfeatures.OpenCodeGoEnabled}
-		models := modelUI{apiReads: apiReads, rediscover: rediscover, supported: config.providerStatuses, binding: &binding, owner: owner, runtime: runtimeConfig, templates: templates, policy: policy, codexRead: codexRead, claudeAgent: claudeAgent, copilotAgent: copilotAgent, openCodeGo: openCodeGoModels, subagentModel: roleModels, next: gatewayConfig.Extension}
+		models := catalogUI
+		models.binding, models.owner, models.next = &binding, owner, gatewayConfig.Extension
 		gatewayConfig.Extension = models
 		if args[0] == "exec" {
 			return executeHeadless(ctx, *socket, gatewayConfig, session.ID(*sessionID), *promptFile, permission.Mode(*mode))

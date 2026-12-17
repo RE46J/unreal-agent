@@ -14,12 +14,14 @@ import (
 )
 
 type analysisTarget struct {
+	layers  layerSelection
 	view    string
 	width   int
 	ja, raw bool
 }
 
 type analysisScreen struct {
+	layers  layerSelection
 	ctx     context.Context
 	cancel  context.CancelFunc
 	picker  *Picker
@@ -68,7 +70,7 @@ func (p *analysisScreen) request(readReport func(context.Context, time.Time, vie
 	if p.picker != nil || p.view == "" {
 		return
 	}
-	target := analysisTarget{view: p.view, width: width, ja: p.ja, raw: p.raw}
+	target := analysisTarget{layers: p.layers, view: p.view, width: width, ja: p.ja, raw: p.raw}
 	if p.rendered != target {
 		p.rendered, p.rows = analysisTarget{}, nil
 	}
@@ -226,6 +228,9 @@ func renderAnalysisScreen(u UIState, l layout, view ViewMode) Frame {
 		rows = append(rows, textLine(analysisQuestion(p.view, p.ja), strong))
 		title := labels.tr("Analysis", "分析") + u.Theme.symbol(" · ", " / ") + analysisViewName(p.view, p.ja)
 		footer = title + "   " + labels.tr("Esc/Enter views", "Esc/Enter 一覧")
+		if p.view == "Layers" {
+			footer = labels.tr("[ ] interval   0 live   G group   W work   Esc views", "[ ] 区間   0 現在   G 構成別   W 仕事   Esc 一覧")
+		}
 		if p.view == "Time" {
 			if p.raw {
 				footer += labels.tr("   E time", "   E 時間")
@@ -283,9 +288,10 @@ func (p *analysisScreen) key(key Key, frame Frame) (export string, close bool) {
 				return option, false
 			}
 			if option == "Export" {
-				p.picker = &Picker{Kind: "export", Title: "Export · metadata/statistics only", Options: []string{"JSON", "Markdown"}}
+				p.picker = &Picker{Kind: "export", Title: "Export · metadata/statistics only", Options: []string{"JSON", "Markdown", "Research JSON", "CSV"}}
 			} else {
 				p.clearSheet()
+				p.layers = layerSelection{}
 				p.view, p.picker, p.offset, p.raw = option, nil, 0, false
 			}
 		}
@@ -294,6 +300,9 @@ func (p *analysisScreen) key(key Key, frame Frame) (export string, close bool) {
 	if key.Name == "escape" || key.Name == "enter" {
 		p.clearSheet()
 		p.picker, p.view = analyzePicker(p.view), ""
+		return "", false
+	}
+	if p.view == "Layers" && p.layerKey(key) {
 		return "", false
 	}
 	if p.view == "Time" && (key.Text == "e" || key.Text == "E") {

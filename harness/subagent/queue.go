@@ -82,6 +82,7 @@ func (m *Manager) publishStart(j *job, handle Handle, state *operation.RemoteJob
 
 type queuePosition struct {
 	active, ahead int
+	blocked       bool
 	order, last   uint64
 }
 
@@ -90,7 +91,8 @@ type queuePosition struct {
 // Losing the process drops the lock, leaving those decisions available to restore.
 func (m *Manager) admitChild(ctx context.Context, j *job, p Plan, started llm.ActivityRecord, handle *Handle, state *operation.RemoteJobState) error {
 	queued, _ := m.usage.isQueued(ctx, p.ParentID, j.operation.ID, usageQueue)
-	if m.maxActiveChildren() == 0 && !queued && m.config.ContextFile == nil {
+	limits := purposeLimits(p.Configuration)
+	if limits.total == 0 && limits.perParent == 0 && m.maxActiveChildren() == 0 && !queued && m.config.ContextFile == nil {
 		if err := m.config.Owner.RecordActivity(ctx, started); err != nil {
 			slog.Warn("record child startup", "error", err)
 		}
@@ -116,11 +118,11 @@ func (m *Manager) admitChild(ctx context.Context, j *job, p Plan, started llm.Ac
 			err = func() error {
 				defer unix.Flock(fd, unix.LOCK_UN)
 				maximum := m.maxActiveChildren()
-				pos, err := m.queuePosition(ctx, root, p.ParentID, j.operation.ID)
+				pos, err := m.queuePosition(ctx, root, p.ParentID, j.operation.ID, limits)
 				if err != nil {
 					return err
 				}
-				if (maximum == 0 || pos.active < maximum) && pos.ahead == 0 {
+				if (maximum == 0 || pos.active < maximum) && !pos.blocked && pos.ahead == 0 {
 					started.StartedAt = time.Now().UTC()
 					return m.config.Owner.RecordActivity(ctx, started)
 				}
@@ -150,7 +152,7 @@ func (m *Manager) admitChild(ctx context.Context, j *job, p Plan, started llm.Ac
 	}
 }
 
-func (m *Manager) queuePosition(ctx context.Context, root, parent session.ID, id operation.ID) (queuePosition, error) {
+func (m *Manager) queuePosition(ctx context.Context, root, parent session.ID, id operation.ID, limits admissionLimits) (queuePosition, error) {
 	r := m.usage
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -158,29 +160,73 @@ func (m *Manager) queuePosition(ctx context.Context, root, parent session.ID, id
 	if err != nil {
 		return queuePosition{}, err
 	}
-	var pos queuePosition
-	if n := r.nodes[parent]; n != nil {
-		pos.order = n.queued[id]
+	return admissionPosition(entries, parent, id, limits), nil
+}
+
+// Limits belong to a named purpose across the root tree and to each individual
+// parent Session. Reopening a job reuses its admission policy and original ID.
+type admissionLimits struct {
+	purpose          string
+	total, perParent int
+}
+
+func purposeLimits(t *Template) admissionLimits {
+	if t == nil || t.PurposeID == "" {
+		return admissionLimits{}
 	}
+	return admissionLimits{t.PurposeID, t.PurposeMaxActive, t.PurposeMaxPerParent}
+}
+
+type localGroup struct {
+	parent  session.ID
+	purpose string
+}
+
+// Keep FIFO among jobs eligible for admission. A lead blocked on its own cap
+// must not prevent the workers of already admitted leads from making progress.
+// The caller holds the existing tree lock through the child_start record.
+func admissionPosition(entries []usageEntry, parent session.ID, id operation.ID, limits admissionLimits) queuePosition {
+	var pos queuePosition
+	total := map[string]int{}
+	local := map[localGroup]int{}
+	for _, entry := range entries {
+		if entry.node == nil {
+			continue
+		}
+		if entry.ID == parent {
+			pos.order = entry.node.queued[id]
+		}
+		for _, child := range entry.node.children.starts {
+			if terminalStatus(child.Status) || !entry.node.started[child.attemptID()] {
+				continue
+			}
+			pos.active++
+			if role := child.limits.purpose; role != "" {
+				total[role]++
+				local[localGroup{entry.ID, role}]++
+			}
+		}
+	}
+	full := func(parent session.ID, l admissionLimits) bool {
+		return (l.total > 0 && total[l.purpose] >= l.total) ||
+			(l.perParent > 0 && local[localGroup{parent, l.purpose}] >= l.perParent)
+	}
+	pos.blocked = full(parent, limits)
 	for _, entry := range entries {
 		if entry.node == nil {
 			continue
 		}
 		for _, child := range entry.node.children.starts {
 			handle := child.attemptID()
-			if terminalStatus(child.Status) {
+			if terminalStatus(child.Status) || entry.node.started[handle] || child.Status == operation.StatusCanceling {
 				continue
 			}
-			if entry.node.started[handle] {
-				pos.active++
-			} else if child.Status != operation.StatusCanceling {
-				ticket := entry.node.queued[handle]
-				pos.last = max(pos.last, ticket)
-				if ticket != 0 && (pos.order == 0 || ticket < pos.order) {
-					pos.ahead++
-				}
+			ticket := entry.node.queued[handle]
+			pos.last = max(pos.last, ticket)
+			if ticket != 0 && (pos.order == 0 || ticket < pos.order) && !full(entry.ID, child.limits) {
+				pos.ahead++
 			}
 		}
 	}
-	return pos, nil
+	return pos
 }

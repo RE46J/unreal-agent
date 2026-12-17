@@ -107,7 +107,7 @@ func TestCopyPickerKeysWriteSelectedMessagesThroughOSC52(t *testing.T) {
 			waitFor(t, func() bool { return strings.Contains(out.text(), "latest agent") })
 			keys <- Key{Text: "/copy"}
 			keys <- Key{Name: "enter"}
-			waitFor(t, func() bool { return strings.Contains(out.text(), "Space select") })
+			waitFor(t, func() bool { return strings.Contains(out.text(), "Space 選択") })
 			switch mode {
 			case "single":
 				keys <- Key{Name: "down"}
@@ -244,7 +244,7 @@ func TestCopyPickerPageDownLoadsOlderMessagesThroughOSC52(t *testing.T) {
 	waitFor(t, func() bool { return strings.Contains(out.text(), "entry-0299") })
 	keys <- Key{Text: "/copy"}
 	keys <- Key{Name: "enter"}
-	waitFor(t, func() bool { return strings.Contains(out.text(), "Space select") })
+	waitFor(t, func() bool { return strings.Contains(out.text(), "Space 選択") })
 	// 22 page steps of six options cross the initial 128-item window.
 	for range 22 {
 		keys <- Key{Name: "pagedown"}

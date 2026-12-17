@@ -104,7 +104,19 @@ func TestRealTerminalAttachResizeLoginGuidanceAndDetach(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestRealTerminalAttachResizeLoginGuidanceAndDetach$")
-	cmd.Env = append(os.Environ(), "UA_TUI_PTY_HELPER="+socket)
+	// Only a local stub may take the test terminal. Prove its input is
+	// not consumed by the paused TUI decoder.
+	loginStub := `#!/bin/sh
+[ "$1" = login ] && [ -t 0 ] && [ -t 1 ] || exit 2
+echo LOGIN-CLI-READY
+read -r answer
+[ "$answer" = demo ] || exit 3
+echo LOGIN-CLI-DONE
+`
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte(loginStub), 0700); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Env = append(os.Environ(), "UA_TUI_PTY_HELPER="+socket, "PATH="+dir, "HOME="+dir)
 	cmd.Stdin = slave
 	cmd.Stdout = slave
 	cmd.Stderr = slave
@@ -145,12 +157,24 @@ func TestRealTerminalAttachResizeLoginGuidanceAndDetach(t *testing.T) {
 	send("こんにちは\r")
 	readUntil("terminal-response")
 	send("/login\r")
-	readUntil("codex login")
-	readUntil("claude を起動")
+	readUntil("ChatGPT　·　公式ログイン")
+	readUntil("Claude　·　公式ログイン")
 	if strings.Contains(output.String(), "API key") {
 		t.Fatal("terminal requested an API key")
 	}
 
+	send("\r")
+	readUntil("LOGIN-CLI-READY")
+	output.Reset()
+	// The CLI consumes one line. Its unread paste must not become the
+	// beginning of a chat message after control returns to the TUI.
+	send("demo\rleftover-paste")
+	readUntil("LOGIN-CLI-DONE")
+	readUntil("terminal-response")
+	output.Reset()
+	send("/login\r")
+	readUntil("ChatGPT　·　公式ログイン")
+	send("\x1b")
 	if err = unix.IoctlSetWinsize(fd, unix.TIOCSWINSZ, &unix.Winsize{Row: 8, Col: 16}); err != nil {
 		t.Fatal(err)
 	}

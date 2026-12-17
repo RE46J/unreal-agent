@@ -11,7 +11,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 )
 
-func TestStatisticsFakeStreamUpdatesWithoutMovingComposerOrSubmitting(t *testing.T) {
+func TestStatisticsFakeStreamHoldsUntilCompletionWithoutMovingComposerOrSubmitting(t *testing.T) {
 	f := newFake()
 	f.view.History.Items = []host.HistoryItem{{Sequence: 1, Kind: sessionstore.ItemHostRecord, Data: sessionstore.HostRecord{Kind: sessionstore.HostRuntimeApplied, Selection: &sessionstore.RuntimeSelection{Provider: "openai-codex", Model: "fixture-model", Effort: "high", Revision: 1}}}}
 	f.view.History.NextAfter = 1
@@ -34,8 +34,13 @@ func TestStatisticsFakeStreamUpdatesWithoutMovingComposerOrSubmitting(t *testing
 	for i, output := range []int64{3, 8} {
 		stats := &llm.GenerationStatistics{Model: "fixture-model", Source: "client_clock", DurationMicros: 1_000_000, Tokens: llm.TokenCounts{Input: 12, Output: output, InputKnown: true, OutputKnown: true}}
 		f.events <- host.Event{Generation: "g", Revision: uint64(i + 1), Kind: "progress", Progress: &host.Progress{TurnID: "turn", Epoch: 1, Attempt: 1, Mode: "streaming", Statistics: stats}}
-		want := "~" + strconvQuoteRate(output) + " tok/s"
-		waitFor(t, func() bool { return strings.Contains(out.text(), want) })
+		// A distinct editor update makes observation independent of whether
+		// the event loop coalesces progress events.
+		keys <- Key{Text: "!"}
+		waitFor(t, func() bool { return strings.Contains(out.text(), "unsent composer"+strings.Repeat("!", i+1)) })
+		if strings.Contains(out.rawText(), "~"+strconvQuoteRate(output)+" tok/s") || !strings.Contains(out.text(), "速度 —") {
+			t.Fatal("provisional sample flickered into the footer", out.text())
+		}
 		if !strings.Contains(out.text(), "unsent composer") || out.cursorY() != 22 {
 			t.Fatal("stream statistics moved/cleared composer", out.text())
 		}
@@ -82,8 +87,8 @@ func TestStatisticsFooterSourcesUnknownAndResponsiveComposer(t *testing.T) {
 	s := statsFixture("openai-codex")
 	u := UIState{Theme: Theme{Plain: true}}
 	s.Progress = &host.Progress{TurnID: "turn", Epoch: 1, Mode: "streaming"}
-	if bar := statisticsBar(s, u, makeLayout(120, 24)).plain(); !strings.Contains(bar, "速度 —") || strings.Contains(bar, "10.0") {
-		t.Fatal("new generation displayed stale previous rate", bar)
+	if bar := statisticsBar(s, u, makeLayout(120, 24)).plain(); !strings.Contains(bar, "10.0 tok/s") || strings.Contains(bar, "速度 —") {
+		t.Fatal("stream did not hold previous completed rate", bar)
 	}
 	s.Progress = nil
 	s.LastGeneration.Source = "client_clock"
@@ -110,7 +115,7 @@ func TestStatisticsStreamingCompletionReconnectAndCopyIsolation(t *testing.T) {
 	m.state = statsFixture("claude-code")
 	m.state.Progress = &host.Progress{TurnID: "turn", Epoch: 1, Mode: "streaming", Statistics: &llm.GenerationStatistics{Model: "fixture-model", Source: "client_clock", DurationMicros: 1_000_000, Tokens: llm.TokenCounts{Input: 12, Output: 3, InputKnown: true, OutputKnown: true}}}
 	u := UIState{Theme: Theme{Plain: true}}
-	if bar := statisticsBar(m.Snapshot(), u, makeLayout(120, 24)).plain(); !strings.Contains(bar, "~3.0 tok/s") || !strings.Contains(bar, "コンテキスト 12") {
+	if bar := statisticsBar(m.Snapshot(), u, makeLayout(120, 24)).plain(); !strings.Contains(bar, "10.0 tok/s") || !strings.Contains(bar, "コンテキスト 120") || strings.Contains(bar, "~3.0 tok/s") {
 		t.Fatal(bar)
 	}
 	response := llm.Response{Model: "fixture-model", Generation: &llm.GenerationStatistics{Model: "fixture-model", Source: "provider_api", DurationMicros: 2_000_000, Tokens: llm.TokenCounts{Input: 20, Output: 10, InputKnown: true, OutputKnown: true}}}

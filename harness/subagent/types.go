@@ -31,6 +31,16 @@ const PlanVersion operation.RemoteJobPlanVersion = 1
 // Template is resolved by the Host, not supplied by model arguments. Runtime is
 // non-secret versioned provider/profile selection and configuration references.
 type Template struct {
+	// Frozen selection metadata, separate from the execution role and layer.
+	PurposeID           string            `json:",omitzero"`
+	PurposeRevision     uint64            `json:",omitzero"`
+	PurposeChoice       *PurposeCandidate `json:",omitzero"`
+	PurposeMaxActive    int               `json:",omitzero"`
+	PurposeMaxPerParent int               `json:",omitzero"`
+	// Consulted only during fresh runtime resolution. Retrying a queued or
+	// resumed job must not select another candidate.
+	PurposeFallbacks []PurposeCandidate `json:"-"`
+	nextChoice       *PurposeCandidate
 	// Layer is the role resolved at start, independent of the template name.
 	Layer                  string `json:",omitzero"`
 	Workspace              string
@@ -48,6 +58,7 @@ type Template struct {
 	Subagents map[string]Template `json:",omitzero"`
 }
 type Plan struct {
+	WorkID        string `json:",omitzero"`
 	Version       uint32
 	Action        string
 	Rework        uint64 `json:",omitzero"`
@@ -57,7 +68,8 @@ type Plan struct {
 	Configuration *Template  `json:",omitzero"`
 	// VersionNotes are the model-version lines the start's resolver recorded
 	// on the parent Session (Job 4, sections 4-a/5): a rewritten superseded
-	// model, or a superseded model kept under "all". They travel with the
+	// model, a superseded model kept under "all", or a missing configured
+	// worker model. They travel with the
 	// canonical start Operation so the CLI start output and a later replay
 	// show the same line without reading history again. Older plans simply
 	// have none.
@@ -85,6 +97,8 @@ type Plan struct {
 	WaitSeconds  int  `json:",omitzero"`
 }
 type ChildConfig struct {
+	PurposeID              string `json:",omitzero"`
+	PurposeRevision        uint64 `json:",omitzero"`
 	Version                uint32
 	ParentID               session.ID
 	Template               string `json:",omitzero"`
@@ -135,7 +149,7 @@ type Handle struct {
 // prints verbatim; the structured fields are the same facts the parent
 // Session's model_version_rewrite / model_version_old activity records carry.
 type ModelVersionNote struct {
-	Kind        string // llm.ActivityModelVersionRewrite or ActivityModelVersionOld
+	Kind        string // model version or unavailable role notice
 	Text        string // rendered one-line notice
 	Source      string `json:",omitzero"` // "role worker", "template worker-high", "inherited", "role worker (lead)"
 	Provider    string `json:",omitzero"`
@@ -279,6 +293,11 @@ func (p Plan) Validate() error {
 		if p.Template == "" || p.Configuration == nil || !filepath.IsAbs(p.Configuration.Workspace) || !p.Configuration.Runtime.IsValid() {
 			return fmt.Errorf("invalid child configuration")
 		}
+		cfg := p.Configuration
+		if cfg.PurposeMaxActive < 0 || cfg.PurposeMaxPerParent < 0 ||
+			cfg.PurposeID == "" && (cfg.PurposeMaxActive != 0 || cfg.PurposeMaxPerParent != 0) {
+			return fmt.Errorf("invalid child purpose limits")
+		}
 	case "continue":
 		if p.Handle == "" || p.Rework == 0 || strings.TrimSpace(p.Text) == "" || p.Configuration != nil || p.Template != "" || p.RuntimeOverride != nil {
 			return fmt.Errorf("continue requires an ended child and instructions, not a new configuration")
@@ -287,7 +306,7 @@ func (p Plan) Validate() error {
 		if p.Handle == "" {
 			return fmt.Errorf("child operation handle is required")
 		}
-	case "list":
+	case "list", "purposes":
 	case "wait":
 		if p.WaitSeconds < 0 {
 			return fmt.Errorf("timeout_seconds must be nonnegative")

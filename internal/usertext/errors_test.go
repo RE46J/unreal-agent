@@ -29,3 +29,18 @@ func TestFailuresHaveActionAndHideInternalDetails(t *testing.T) {
 		t.Fatal(text)
 	}
 }
+
+func TestStartupAndProviderSpecificFailures(t *testing.T) {
+	for _, tc := range []struct{ code, provider, want string }{
+		{"status=502", "openai-codex", "一時的な障害"},
+		{"status=401", "github-copilot", "copilot"},
+		{"invalid_model", "openai-codex", "/model refresh"},
+		{"unsupported_effort", "openai-codex", "推論強度"},
+		{"status=401", "compat-abc", "API キー"},
+	} {
+		got := TurnFailure(tc.code+" stage=http_status socket=/private/test", tc.provider)
+		if !strings.Contains(got, tc.want) || strings.Contains(got, "/private/") || strings.Contains(got, "stage=") || strings.Contains(got, tc.code) || strings.Contains(got, "codex login") {
+			t.Fatalf("%s: %s", tc.code, got)
+		}
+	}
+}

@@ -4,6 +4,10 @@ Provider 非依存の Host API で生記録を読む L3 と、現在の状態を
 
 ## 正本を読む
 
+終了済みの子は [外部保管と復元](cold-archive.md) を利用できます。通常のアーカイブは従来どおり直接検索できます。
+
+同じ文脈で同じ引数の RecordShow・RecordFind が同じ本文を再度返した場合、初回の本文をモデルが参照できる間だけ、重複分を短い参照に置き換えます。検索自体は毎回実行します。結果が変わった場合や、文脈再構築で初回分が外れた場合は本文を渡します。操作の原記録は変わりません。文脈が予算を超えた場合は、現在の依頼、実行中の子、未読報告、規則、決定を先に入れ、残りの枠に過去の子の要約を入れます。
+
 `record show LOCATOR` は locator が指す記録を読みます。`record find TEXT` は Session と配下の子の確定記録を検索します。アーカイブ済みの子も対象です。ネイティブツール名は `RecordShow` と `RecordFind` です。
 
 - `rec:<session>/<sequence>` は改行を含む JSONL の Item をそのまま返します。接尾辞でユーザー・Peer・統括の原文、ツール呼び出し、子の Finish、保存した成果物を指定できます。子の Finish には handle が付き、`summary`、`tests`、`changed-files`、`blockers`、記録されている `next` を指定できます。
@@ -54,7 +58,7 @@ S10 には S6 に載る子が報告したパスと、最後の意味上の区切
 | `L2TargetTokens` | `5000` | 再構築時の L2 のトークン予算。収まらない出典付きの項目は L3 で取得できます。 |
 | `RecentEventCount` | `0` | 前の区切り以降、初回は現在の本人の依頼が始まってからの出来事を写します。正の値で直近 N 件を選べます。出来事の全履歴も取得できます。 |
 | `ToolOutputExcerptChars` | `0` | ツール既存の表示量を使います。正の値でテキスト部分ごとの先頭・末尾の合計文字数を指定します。 |
-| `CacheRewarmMinutes` | `0` | PR7 で比較する任意の温め直し間隔を記録します。実行時の要求は既存の Session の動作に従います。 |
+| `CacheRewarmMinutes` | `0` | 0 は無効です。正の値は最後の応答からの経過分です。大きな文脈が再構築目標以上に増えた場合、次の通常リクエストで入力を減らせるときだけ再構築を早めます。追加の API 呼び出しはありません。会話を CLI 内で管理する接続は対象外です。 |
 
 `Context.Roles` に役割を指定すると、どのプロバイダでもその役割の設定を上書きできます。`Context.Routes` にプロバイダ ID を指定すると、表の設定と `InputBudget`、`FallbackWindow`、`ResponseReserve`、`ProtocolReserve` を上書きできます。
 
@@ -133,6 +137,8 @@ Responses 系はネイティブツールを使います。Claude Code の統括�
 
 <a id="measuring"></a>
 ## 計測
+
+書き出した JSON と Markdown で、再構築直後と継続中の入力からキャッシュ読み取りを除いた量、出力、ヒット率を確認できます。nonread はキャッシュ書き込みも含みます。nonread_per_request は入力と読み取りの両方が判明し、リクエスト数も明らかなものについての平均です。値の欠落は missing に数えます。同じ条件の作業で品質、時間、応答回数、入力総量と出力を合わせて比較してください。利用枠の減少率への換算は行いません。
 
 `/analyze` の **文脈（Context）** で入力と W、境界直後と定常時のキャッシュ読取率を比較できます。**書き出し（Export）** の JSON と Markdown に、アーカイブ済みの子を含む全体の計測値が入ります。方式（`three-layer`・`historical summary`）、プロバイダ、モデル、effort、Fast ごとの内訳があります。記録された値は `measured`、計算や推定で得た値は `derived`、欠損は `unknown` です。JSON では `unknown` の値を `null` で表し、既知の集計値にも欠けた観測の件数を付けます。
 

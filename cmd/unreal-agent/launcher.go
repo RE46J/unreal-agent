@@ -137,6 +137,23 @@ func (l launcher) run(ctx context.Context, args []string, output io.Writer) (err
 	if err != nil {
 		return err
 	}
+	// An explicit runtime can opt into the same discovery as a normal
+	// launch. Never offer to write a key to an unrelated default store.
+	managed := o.normal
+	if !managed {
+		if cfg, e := readServeConfiguration(o.config); e == nil && cfg.Launcher != nil {
+			managed = cfg.Launcher.DiscoverProviders == nil || *cfg.Launcher.DiscoverProviders
+		}
+	}
+	if managed {
+		dir := o.credentials
+		if dir == "" {
+			dir = o.defaultCredentials
+		}
+		if dir != "" {
+			ctx = context.WithValue(ctx, launcherConnectionKey{}, connectionDirectory(dir))
+		}
+	}
 	return l.attach(ctx, client, view.Session.Session.ID, o.displayFile)
 }
 

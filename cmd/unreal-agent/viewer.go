@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/unreallabsai/unreal-agent/cmd/internal/orchestration"
 	"github.com/unreallabsai/unreal-agent/cmd/internal/tui"
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
@@ -39,7 +40,8 @@ func attachViewer(ctx context.Context, client *gateway.Client, id session.ID, di
 	readCtx, cancelRead := context.WithTimeout(ctx, 2*time.Second)
 	initial := tui.ViewMode(remote.SavedView(readCtx))
 	cancelRead()
-	return tui.Terminal(ctx, tui.Config{Client: client, ID: id, Viewer: panel.Snapshot, Command: childStartCommand(client, id, panel.Command), Updates: panel.Updates(),
+	connections, _ := ctx.Value(launcherConnectionKey{}).(tui.ConnectionStore)
+	return tui.Terminal(ctx, tui.Config{Connections: connections, Client: client, ID: id, Viewer: panel.Snapshot, Command: childStartCommand(client, id, panel.Command), Updates: panel.Updates(),
 		InitialView: initial, DisplayFile: displayFile, AnalysisRead: remoteAnalysisScreen(remote), AnalysisExportRead: remoteAnalysisExport(remote), AnalysisUsage: remote.AnalysisUsage, Spend: remote.Spend,
 		ViewerMemorySnapshot: panel.MemorySnapshot,
 		RegisterMemorySnapshot: func(collect func() tui.MemorySnapshot) {
@@ -69,6 +71,20 @@ func attachViewer(ctx context.Context, client *gateway.Client, id session.ID, di
 		RuntimeCapabilities: func(ctx context.Context) (map[string]modelcatalog.Capabilities, error) {
 			out, err := modelExchange(ctx, client.Extension, modelRequest{Action: "runtime.health", ID: id})
 			return out.Capabilities, err
+		},
+		PurposeSettings: func(ctx context.Context, generation string, defaults bool, cfg *orchestration.Config) (orchestration.Settings, error) {
+			out, e := modelExchange(ctx, client.Extension, modelRequest{Action: "model.purposes", ID: id, Generation: generation, PurposeDefaults: defaults, PurposeSettings: cfg})
+			if e != nil {
+				return orchestration.Settings{}, e
+			}
+			if out.PurposeSettings == nil {
+				return orchestration.Settings{}, errors.New("この Host は用途設定に対応していません")
+			}
+			settings := orchestration.Settings{Config: *out.PurposeSettings, Inherited: map[string]orchestration.Choice{}}
+			for role, sel := range out.SubagentRoles {
+				settings.Inherited[role] = orchestration.Choice{Provider: sel.Provider, Model: sel.Model, Effort: sel.Effort, Fast: sel.Fast}
+			}
+			return settings, nil
 		},
 		ProviderCatalogs: func(ctx context.Context) ([]modelcatalog.Provider, error) {
 			out, e := modelExchange(ctx, client.Extension, modelRequest{Action: "model.providers", ID: id})
@@ -100,7 +116,10 @@ func attachViewer(ctx context.Context, client *gateway.Client, id session.ID, di
 			return out.ModelVersions, out.ModelVersionsPath, out.ModelVersionsProblem, err
 		},
 		SelectModel: func(ctx context.Context, generation string, expected uint64, choice sessionstore.RuntimeSelection) error {
-			_, err := modelExchange(ctx, client.Extension, modelRequest{Action: "model.select", ID: id, Generation: generation, Expected: expected, Selection: choice})
+			reply, err := modelExchange(ctx, client.Extension, modelRequest{Action: "model.select", ID: id, Generation: generation, Expected: expected, Selection: choice, FallbackRevision: tui.FallbackRevision(ctx)})
+			if err != nil && ctx.Err() == nil && reply.MayTryCandidate {
+				return &tui.UnavailableChoice{Err: err}
+			}
 			return err
 		},
 		ExportAnalysis: func(ctx context.Context, report analysis.Report, format string) (string, error) {

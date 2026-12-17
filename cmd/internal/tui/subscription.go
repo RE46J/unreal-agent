@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -21,7 +22,7 @@ func subscriptionWindows(s Snapshot, u UIState) []analysis.SubscriptionWindow {
 	return footerWindows(analysis.SubscriptionWindows(usage, u.Now))
 }
 
-// footerWindows keeps the windows the footer shows. The Copilot CLI route
+// footerWindows keeps the windows the usage panel shows. The Copilot CLI route
 // records its premium requests as the month and nothing else, so a chat or
 // completion allowance an older record carried is left out here (U21, U32).
 func footerWindows(windows []analysis.SubscriptionWindow) []analysis.SubscriptionWindow {
@@ -131,4 +132,40 @@ func nextSubscriptionReset(s Snapshot, u UIState) time.Time {
 // remainingPercent shows what is left of a window, clamped to 0–100.
 func remainingPercent(used float64) float64 {
 	return min(100, max(0, 100-used))
+}
+
+// usageSheet is rebuilt from the latest tree observations and spend snapshots
+// while open. Opening the panel never sends a message or calls a provider.
+func usageSheet(s Snapshot, u UIState, width, offset int) *Sheet {
+	sheet := &Sheet{Title: "/usage", Offset: offset, usage: true}
+	add := func(row line) {
+		text := strings.TrimPrefix(row.plain(), u.Theme.symbol(" · ", " / "))
+		if text == "" {
+			return
+		}
+		room := width - 2
+		if len(sheet.Lines) == 0 {
+			room -= len(sheet.Title) + 1
+		}
+		for _, l := range wrapLine(textLine(text, normal), room, false, 0) {
+			sheet.Lines = append(sheet.Lines, l.plain())
+		}
+	}
+	windows := subscriptionWindows(s, u)
+	for len(windows) > 0 {
+		n := 1
+		for n < len(windows) && windows[n].Provider == windows[0].Provider {
+			n++
+		}
+		add(subscriptionBar(windows[:n], u.Theme, math.MaxInt))
+		windows = windows[n:]
+	}
+	for i := range u.Spend {
+		add(spendBar(u.Spend[i:i+1], u.Theme, math.MaxInt))
+	}
+	if len(sheet.Lines) == 0 {
+		add(textLine(u.Theme.symbol("利用枠・課金額の報告はまだありません", "No allowance or charge reported yet"), meta))
+	}
+	add(textLine(u.Theme.symbol("詳細・更新時刻は /analyze   Esc 閉じる", "Details and reset times: /analyze   Esc close"), meta))
+	return sheet
 }

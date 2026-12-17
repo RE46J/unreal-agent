@@ -16,10 +16,12 @@ type receiptInfo struct {
 	streams          []record.Address
 	directError      bool
 	preview, bounded bool
+	completed        bool
 }
 
 func toolReceiptInfo(status sessionstore.ToolCallStatus) receiptInfo {
 	var info receiptInfo
+	info.completed = status.Status.Error == "" && status.Status.Denial == nil && len(status.Operations) == 1 && status.Operations[0].Denial == nil && status.Operations[0].Status == operation.StatusCompleted
 	info.directError = status.Status.Error != "" && (!status.Status.ErrorTruncated || len(status.Status.OriginalError) > 0)
 	info.preview = status.Status.ErrorTruncated
 	for _, op := range status.Operations {

@@ -221,7 +221,7 @@ func TestLiveRunPendingCancelWaitingAndPersistentRetry(t *testing.T) {
 	waitFor(t, func() bool { return strings.Contains(out.text(), "request pending; ^C cancels waiting") })
 	keys <- Key{Name: "cancel"}
 	waitFor(t, func() bool {
-		return strings.Contains(out.text(), "stopped waiting") && strings.Contains(out.text(), "^C stop session")
+		return strings.Contains(out.text(), "stopped waiting") && !strings.Contains(out.text(), "^C stop session") && !strings.Contains(out.text(), "^C cancel waiting")
 	})
 	f.mu.Lock()
 	if len(f.inputs) != 1 || f.inputs[0].Kind != inbox.InputExternal {

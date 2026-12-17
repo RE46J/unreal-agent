@@ -77,6 +77,8 @@ type WorkerSummary struct {
 }
 
 type TreeReport struct {
+	Work                *WorkLinks           `json:"-"`
+	Orchestration       *OrchestrationReport `json:"-"`
 	Version             int
 	ObservedAt          time.Time
 	Partial             bool
@@ -201,6 +203,8 @@ func (t *Tree) Snapshot(root *Accumulator) *TreeReport {
 	r.aggregate()
 	r.Routing = routing.sorted()
 	r.ContextMeasurements = t.contextReport(root, r.Sessions)
+	r.Work = projectWork(t, r)
+	r.Orchestration = t.accounting(r, root)
 	return r
 }
 

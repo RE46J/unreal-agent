@@ -23,6 +23,8 @@ const (
 	stateCanceled
 	stateEnded
 	stateUsageWait
+	stateStarting
+	stateQueued
 )
 
 func operationVisualState(status operation.Status) visualState {
@@ -76,6 +78,14 @@ func childVisualState(r viewer.Row, s Snapshot) visualState {
 		}
 	}
 	state := operationVisualState(r.ParentOperationStatus)
+	if state == stateWorking {
+		switch r.Launch {
+		case viewer.Launching:
+			return stateStarting
+		case viewer.Queued:
+			return stateQueued
+		}
+	}
 	if state == stateUnknown && r.ModelPhase != "" {
 		return stateWorking
 	}
@@ -137,6 +147,10 @@ func (s visualState) presentation(t Theme) (mark, word string, color style) {
 		mark, word, role = t.symbol("⊘", "-"), "取消", dimColor
 	case stateEnded:
 		mark, word, role = t.symbol("▪", "#"), "終了", dimColor
+	case stateStarting:
+		mark, word = t.symbol("◌", "."), "起動中"
+	case stateQueued:
+		mark, word = t.symbol("◌", "."), "順番待ち"
 	case stateUsageWait:
 		mark, word = t.symbol("◌", "."), "利用上限待ち"
 	default:

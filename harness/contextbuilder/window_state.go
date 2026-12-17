@@ -103,6 +103,67 @@ type windowStateSection struct {
 // Sections with live work are filled before history. Within each map, newer
 // records take precedence, with stable ordering for equal record positions.
 func windowStateSections(s *contextstate.State) []windowStateSection {
+	// Closed children must not displace user rules, decisions or unread notices.
+	// Fill remaining space with the newest historical summaries.
+	historical := make(map[string]contextstate.Child)
+	s.Children.Current = maps.Clone(s.Children.Current)
+	orderChild := func(v contextstate.Child) stateOrder {
+		order := stateEvidence(v.LastEvent, v.Sources)
+		order.live = v.State == contextstate.ChildRunning || v.State == contextstate.ChildWaitingApproval ||
+			v.State == contextstate.ChildAsked || len(v.UnansweredQuestions) > 0
+		return order
+	}
+	for id, child := range s.Children.Current {
+		_, unread := s.DoneWhileIdle.Current[id]
+		// RenderWindow folds historical summaries back into the map. Full
+		// pending reports retain their source evidence; folded summaries do
+		// not. Keep actionable reports adjacent to live work, before history.
+		pending := child.Accept == contextstate.AcceptPending && child.Report != "" && len(child.Sources) > 0
+		if o := orderChild(child); o.indexed && !o.live && !unread && !pending {
+			delete(s.Children.Current, id)
+			historical[id] = child
+		}
+	}
+	liveIDs := s.Children.Current
+	liveChildren := windowStateMap(&s.Children.Current, orderChild)
+	history := windowStateMap(&historical, orderChild)
+	var live map[string]contextstate.Child
+	captured := false
+	olderChildren := windowStateSection{count: history.count, selectPrefix: func(n int) {
+		if !captured {
+			live = s.Children.Current
+			captured = true
+		}
+		history.selectPrefix(n)
+		s.Children.Current = maps.Clone(live)
+		if len(historical) > 0 && s.Children.Current == nil {
+			s.Children.Current = make(map[string]contextstate.Child)
+		}
+		maps.Copy(s.Children.Current, historical)
+	}}
+	// Decisions referenced by active work survive a tight rebuild before
+	// unrelated newer decisions. Keep all original locators for L3.
+	linked := make(map[string]bool)
+	for _, step := range s.Plan.Steps {
+		for _, id := range step.Decisions {
+			linked[id] = true
+		}
+	}
+	decisions := windowStateMap(&s.Decisions, func(v contextstate.Decision) stateOrder {
+		order := stateEvidence(v.Locator, v.Sources)
+		order.live = linked[v.ID]
+		for _, id := range v.Requests {
+			if req, ok := s.Requests.Current[id]; ok && req.Status == contextstate.RequestActive {
+				order.live = true
+			}
+		}
+		for _, id := range v.Children {
+			if _, ok := liveIDs[id]; ok {
+				order.live = true
+			}
+		}
+		return order
+	})
 	return []windowStateSection{
 		windowStateMap(&s.Requests.Current, func(v contextstate.Request) stateOrder {
 			order := stateEvidence(v.Locator, v.Sources)
@@ -112,21 +173,17 @@ func windowStateSections(s *contextstate.State) []windowStateSection {
 		windowStateMap(&s.Approvals.Current, func(v contextstate.Approval) stateOrder { return stateEvidence(v.Locator, v.Sources) }),
 		windowStateMap(&s.QuestionsToUser.Current, func(v contextstate.Question) stateOrder { return stateEvidence(v.Locator, v.Sources) }),
 		windowStateMap(&s.Waiting.Current, func(v contextstate.Wait) stateOrder { return stateEvidence(v.Question, v.Sources) }),
-		windowStateMap(&s.Children.Current, func(v contextstate.Child) stateOrder {
-			order := stateEvidence(v.LastEvent, v.Sources)
-			order.live = v.State == contextstate.ChildRunning || v.State == contextstate.ChildWaitingApproval ||
-				v.State == contextstate.ChildAsked || len(v.UnansweredQuestions) > 0
-			return order
-		}),
+		liveChildren,
 		windowStateSlice(&s.Plan.Steps, false, func(v contextstate.PlanStep) bool { return stateEvidence("", v.Sources).indexed }),
 		windowStateMap(&s.Issues.Current, func(v contextstate.Issue) stateOrder { return stateEvidence(v.Locator, v.Sources) }),
 		// Rows the parent has not read yet come before recorded history.
 		windowStateMap(&s.DoneWhileIdle.Current, func(v contextstate.IdleDone) stateOrder { return stateEvidence(v.Report, v.Sources) }),
 		windowStateMap(&s.Rules, func(v contextstate.Rule) stateOrder { return stateEvidence(v.Locator, v.Sources) }),
-		windowStateMap(&s.Decisions, func(v contextstate.Decision) stateOrder { return stateEvidence(v.Locator, v.Sources) }),
+		decisions,
 		windowStateMap(&s.Artifacts.Current, func(v contextstate.Artifact) stateOrder { return stateEvidence(v.Locator, v.Sources) }),
 		windowStateSlice(&s.RecentEvents, true, func(v contextstate.RecentEvent) bool { return stateEvidence(v.Locator, v.Sources).indexed }),
 		windowStateSlice(&s.Children.ByEnding, false, func(contextstate.ChildCount) bool { return true }),
+		olderChildren,
 	}
 }
 

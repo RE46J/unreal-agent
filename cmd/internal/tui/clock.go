@@ -24,7 +24,9 @@ func nextRender(s Snapshot, u UIState, view ViewMode) time.Time {
 		}
 		return deadline
 	}
-	consider(nextSubscriptionReset(s, u))
+	if u.Sheet != nil && u.Sheet.usage {
+		consider(nextSubscriptionReset(s, u))
+	}
 	if u.cache != nil {
 		u.index = u.cache.index
 	}

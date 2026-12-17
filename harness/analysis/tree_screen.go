@@ -78,6 +78,23 @@ func (d TreeData) Screen(view viewer.AnalysisView) TreeData {
 		}
 	case "Errors":
 		screenFailures(&projection, dash, r.At, false)
+	case "Layers":
+		r.Tree = r.orchestrationTree()
+		if r.Tree != nil && screen.Tree == nil {
+			screen.Tree = &TreeReport{Partial: r.Tree.Partial}
+		}
+		if r.Tree != nil && r.Tree.Orchestration != nil {
+			a := *r.Tree.Orchestration
+			a.Actors = slices.Clone(a.Actors)
+			for i := range a.Actors {
+				a.Actors[i].Records = nil
+				if i != 0 {
+					a.Actors[i].Periods = nil
+				}
+			}
+			screen.Tree.Orchestration = &a
+			screen.Tree.Work = r.Tree.Work
+		}
 	case "Turns":
 		for _, t := range r.Turns {
 			model := t.ObservedModel

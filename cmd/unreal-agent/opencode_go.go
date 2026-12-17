@@ -47,7 +47,7 @@ func openCodeGoStore(explicit, fallback string) string {
 // store, which is never created here; other references go to base.
 func withDefaultOpenCodeGoStore(base credential.Resolver, fallback string) credential.Resolver {
 	return credential.ResolverFunc(func(ctx context.Context, ref credential.Reference) (credential.Material, error) {
-		if ref.Provider != opencodego.ProviderID {
+		if ref.Provider != opencodego.ProviderID && !provider.IsCompatible(ref.Provider) {
 			if base == nil {
 				return credential.Material{}, &credential.Error{Code: "store_required"}
 			}

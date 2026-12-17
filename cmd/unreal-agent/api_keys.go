@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"path/filepath"
 	"sync"
@@ -138,8 +139,22 @@ func (c *openaiCatalog) read(ctx context.Context, refresh bool) (modelcatalog.Ca
 }
 
 func apiBackend(p agentrunner.ProviderRuntime, source credential.Source) agentrunner.DiscoveredBackend {
+	return apiBackendWithModels(p, source, nil)
+}
+
+func apiBackendWithModels(p agentrunner.ProviderRuntime, source credential.Source, models provider.CompatibleModels) agentrunner.DiscoveredBackend {
 	b := agentrunner.DiscoveredBackend{Runtime: p}
-	if p.Provider.Provider == "openai" {
+	if provider.IsCompatible(p.Provider.Provider) {
+		// New approved IDs must become usable without rediscovery or a
+		// restart. Keep the immutable runtime/credential binding untouched.
+		b.Catalog = func(context.Context, bool) (modelcatalog.Catalog, error) {
+			profile, ok := models.Profile(p.Provider)
+			if !ok {
+				return modelcatalog.Catalog{}, errors.New("互換サービスの接続設定を確認してください")
+			}
+			return compatibleCatalog(profile), nil
+		}
+	} else if p.Provider.Provider == "openai" {
 		c := &openaiCatalog{selection: p.Provider, source: source}
 		b.Check, b.Catalog = c.check, c.read
 	} else if p.Provider.Provider == claudeagent.APIProviderID && p.Claude != nil {

@@ -59,7 +59,16 @@ type VersionReader interface {
 }
 
 // DecodeChild validates a supported canonical plan, never guesses from tool names.
+// LaunchState is derived from a committed start or continuation checkpoint.
+type LaunchState string
+
+const (
+	Launching LaunchState = "starting"
+	Queued    LaunchState = "queued"
+)
+
 type Child struct {
+	Launch    LaunchState `json:",omitzero"`
 	handle    operation.ID
 	rework    uint64
 	ID        session.ID
@@ -128,21 +137,26 @@ type Row struct {
 	ParentRuntime         Liveness
 	ParentOperationID     operation.ID
 	ParentOperationStatus operation.Status
-	Label                 string
-	Depth                 int
-	Runtime               Liveness
-	Generation            string
-	Finish                *Finish
-	End                   *sessionstore.EndRecord `json:",omitzero"`
-	Failure               string
-	Activity              string
-	ActivityIsModel       bool            `json:",omitzero"`
-	ModelPhase            host.ModelPhase `json:",omitzero"`
-	UsageWaitUntil        time.Time       `json:",omitzero"`
-	CreatedAt             time.Time
-	RecentActivity        []time.Time // canonical item timestamps within the last ten minutes
-	LastActivityAt        time.Time   // latest canonical activity, independent of the transcript cache
-	Usage                 Usage
+	// ParentOperationID is the stable handle. Only the current attempt owns
+	// elapsed time and launch state after an explicit continuation.
+	ParentAttemptID operation.ID `json:",omitzero"`
+	ObservedRework  uint64       `json:",omitzero"`
+	Launch          LaunchState  `json:",omitzero"`
+	Label           string
+	Depth           int
+	Runtime         Liveness
+	Generation      string
+	Finish          *Finish
+	End             *sessionstore.EndRecord `json:",omitzero"`
+	Failure         string
+	Activity        string
+	ActivityIsModel bool            `json:",omitzero"`
+	ModelPhase      host.ModelPhase `json:",omitzero"`
+	UsageWaitUntil  time.Time       `json:",omitzero"`
+	CreatedAt       time.Time
+	RecentActivity  []time.Time // canonical item timestamps within the last ten minutes
+	LastActivityAt  time.Time   // latest canonical activity, independent of the transcript cache
+	Usage           Usage
 	// Elapsed is wall time since canonical creation, not CPU or active time.
 	Elapsed     Duration
 	Operations  []OperationRow

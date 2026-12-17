@@ -23,17 +23,17 @@ type commandCandidate struct {
 }
 
 var commandCatalog = []commandCandidate{
-	{"/stop", "/stop", "stop sub-agents, the main agent, both, or the session", noArguments},
+	{"/stop", "/stop", "停止する対象を選ぶ", noArguments},
 	{"/stop sub", "/stop sub", "cancel every sub-agent; the main agent goes on", noArguments},
 	{"/stop main", "/stop main", "interrupt the main agent's current work; sub-agents go on", noArguments},
 	{"/stop main+sub", "/stop main+sub", "interrupt the main agent and cancel every sub-agent", noArguments},
 	{"/stop session", "/stop session", "stop this session now (/resume restarts it)", noArguments},
 	{"/stop now", "/stop now", "hard stop this session", noArguments},
 	{"/stop idle", "/stop idle", "stop when the agent is idle", noArguments},
-	{"/resume", "/resume", "resume this session or retry a usage-limit wait", noArguments},
+	{"/resume", "/resume", "会話を再開", noArguments},
 	{"/retry", "/retry", "resend the last uncertain input safely", noArguments},
-	{"/detach", "/detach", "leave; the session keeps running", noArguments},
-	{"/login", "/login", "show login instructions for Codex, Claude and OpenCode Go", noArguments},
+	{"/detach", "/detach", "実行を続けたまま画面を閉じる", noArguments},
+	{"/login", "/login", "ログイン・API キー変更・接続先追加", noArguments},
 	{"/children", "/children", "how to select a child", noArguments},
 	{"/child", "/child ID", "focus a child agent", requiredArguments},
 	{"/child-history", "/child-history [after] [limit]", "load a page of its history", optionalArguments},
@@ -43,30 +43,31 @@ var commandCatalog = []commandCandidate{
 	{"/child-retry", "/child-retry", "retry the last uncertain child request", noArguments},
 	{"/children start", "/children start TEMPLATE", "start child: [PROVIDER MODEL EFFORT] -- TASK", requiredArguments},
 	{"/children retry-start", "/children retry-start", "retry an uncertain child start with the same input ID", noArguments},
-	{"/model", "/model [refresh]", "choose provider, model and effort; refresh detects logins and reloads models", noArguments},
+	{"/model", "/model", "モデルとエージェントの構成", noArguments},
 	{"/model versions", "/model versions [latest | all]", "show or set whether older model versions are listed (model-versions.json)", optionalArguments},
 	{"/model versions latest", "/model versions latest", "list only the newest version of each model", noArguments},
 	{"/model versions all", "/model versions all", "list every model version, older ones included", noArguments},
-	{"/permissions", "/permissions", "choose human-approved Session permissions; review pending operations", noArguments},
-	{"/analyze", "/analyze", "read-only session analysis", noArguments},
-	{"/view", "/view", "choose Chat / Orchestration / Split (120+ columns)", noArguments},
+	{"/permissions", "/permissions", "権限と承認待ちの操作", noArguments},
+	{"/usage", "/usage", "残りの利用枠と料金", noArguments},
+	{"/analyze", "/analyze", "会話と実行結果の分析", noArguments},
+	{"/view", "/view", "会話・エージェント・分割表示", noArguments},
 	{"/view chat", "/view chat", "show Live Dock conversation", noArguments},
 	{"/view orchestration", "/view orchestration", "show agents and Unreal-owned operations", noArguments},
 	{"/view split", "/view split", "show Chat and Orchestration (120+ columns)", noArguments},
-	{"/display", "/display", "show short model display names (display.json)", noArguments},
+	{"/display", "/display", "モデルの表示名・接続先の印・分割幅", noArguments},
 	{"/display name", "/display name MODEL [NAME]", "set or clear a model's short display name", requiredArguments},
 	{"/display width", "/display width N | + | - | default", "set the Split work-pane width in columns", requiredArguments},
 	{"/display chat", "/display chat N | + | - | auto | default", "set the Split conversation width in columns", requiredArguments},
 	{"/display gap", "/display gap N | + | - | auto", "set the Split gap width in columns", requiredArguments},
 	{"/display work", "/display work N | + | - | auto | default", "set the Split work-pane width in columns", requiredArguments},
-	{"/export", "/export", "export the conversation or a response as Markdown", noArguments},
+	{"/export", "/export", "会話や応答を書き出す", noArguments},
 	{"/export last", "/export last", "export the latest public agent response as Markdown", noArguments},
 	{"/export all", "/export all", "export the full public conversation as Markdown", noArguments},
 	{"/export pick", "/export pick", "choose a public agent response to export as Markdown", noArguments},
-	{"/copy", "/copy", "choose conversation messages to copy to the clipboard", noArguments},
+	{"/copy", "/copy", "会話や応答をコピー", noArguments},
 	{"/copy all", "/copy all", "copy the full public conversation as Markdown to the clipboard", noArguments},
 	{"/copy last", "/copy last", "copy the latest public agent response to the clipboard", noArguments},
-	{"/help", "/help", "show commands and keys", noArguments},
+	{"/help", "/help", "操作方法", noArguments},
 }
 
 // submittedCommand runs only after an explicit submit. Paste/navigation state
@@ -223,15 +224,15 @@ func commandSheetWithin(s Snapshot, u UIState, l layout, budget int) ([]line, in
 	for i := start; i < end; i++ {
 		c := options[i]
 		value := c.Usage
-		if l.text >= 55 {
-			value = fmt.Sprintf("%-30s  %s", value, c.Description)
+		if l.text >= 26 {
+			value = fmt.Sprintf("%-12s  %s", value, c.Description)
 		}
 		mark, st := "", normal
 		if i == selected {
-			mark = u.Theme.symbol("›", "*")
+			mark = u.Theme.symbol("▶", "*")
 			st = selectionStyle
 		}
-		out = append(out, l.gutter("", mark, textLine(middle(value, l.text, u.Theme), st)))
+		out = append(out, l.gutter("", mark, textLine(tail(value, l.text, u.Theme), st)))
 	}
 	if end < len(options) && len(out) < limit {
 		out = append(out, l.gutter("", "", textLine(u.Theme.symbol("↓", "v")+" more", meta)))
@@ -346,7 +347,7 @@ func helpSheet(t Theme, short bool) *Sheet {
 	lines = append(lines, "export   /export: latest response, full conversation, or choose a response")
 	lines = append(lines, "copy     /copy: choose messages; Space selects several; /copy all or /copy last also work")
 	lines = append(lines, "view     /view: Chat, Orchestration or Split (120+ columns)")
-	lines = append(lines, "display  /display: short model names; /display name MODEL [NAME] sets or clears one; /display route PROVIDER [MARK] sets or clears a card route mark; /display chat|gap|work N|+|-|auto|default sets the Split column widths (/display width is work)")
-	lines = append(lines, "login    Codex: codex login; Claude: run claude, then /login. Afterwards: /model refresh. OpenCode Go: see /login")
+	lines = append(lines, "表示設定  /display でモデルの表示名・接続先の印・分割幅を変更")
+	lines = append(lines, "login    /login から公式 CLI でログイン、API キーの変更、互換サービスの追加ができます。")
 	return &Sheet{Title: "help", Lines: lines}
 }

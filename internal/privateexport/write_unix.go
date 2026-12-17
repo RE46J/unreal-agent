@@ -25,7 +25,9 @@ func Write(ctx context.Context, dir, prefix, ext string, data []byte) (string, e
 // completed inode without replacing an existing name. Filenames contain no
 // session/user text. A failed write leaves no completed export.
 func WriteStream(ctx context.Context, dir, prefix, ext string, write func(io.Writer) error) (string, error) {
-	if prefix != "analysis" && prefix != "response" && prefix != "session" || ext != "json" && ext != "md" {
+	validPrefix := prefix == "analysis" || prefix == "response" || prefix == "session"
+	validType := ext == "json" || ext == "md" || prefix == "analysis" && ext == "csv"
+	if !validPrefix || !validType {
 		return "", errors.New("unsupported private export type")
 	}
 	return writeStream(ctx, dir, prefix+"-"+uuid.New().String()+"."+ext, write)

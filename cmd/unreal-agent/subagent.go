@@ -48,7 +48,11 @@ type childTemplate struct {
 func runtimeProviders(identity agentrunner.RuntimeIdentity) (*provider.Registry, error) {
 	selected := identity.Provider
 	models := []provider.Model{selected.Model}
-	return provider.New(provider.Defaults(map[string][]provider.Model{selected.Provider: models})...)
+	registry, err := provider.New(provider.Defaults(map[string][]provider.Model{selected.Provider: models})...)
+	if err != nil {
+		return nil, err
+	}
+	return registry.WithCompatibleProfiles(), nil
 }
 
 // withParentSubagents gives the Host's Sessions the templates. Children read
@@ -195,7 +199,10 @@ func withParentSubagents(c agentrunner.RuntimeConfig, configured map[string]chil
 			return template, err
 		}
 	}
-	execution := subagent.Config{Directory: directory, MaxActiveChildren: c.MaxActiveChildren, Binary: binary, Arguments: arguments, ContextFile: c.ContextFile, Environment: childEnvironment(c), Templates: templates, ResolveRuntime: resolve, ValidateTemplate: childTemplateValidator(c)}
+	if c.BuiltinSubagents {
+		c.ChildPurposes = models.childPurposes
+	}
+	execution := subagent.Config{Purposes: c.ChildPurposes, Directory: directory, MaxActiveChildren: c.MaxActiveChildren, Binary: binary, Arguments: arguments, ContextFile: c.ContextFile, Environment: childEnvironment(c), Templates: templates, ResolveRuntime: resolve, ValidateTemplate: childTemplateValidator(c)}
 	c.ControlTools = true
 	c.ResolveChildRuntime = resolve
 	c.NewTools = withSubagentTools(c.NewTools, execution, c.Identity.DisallowedTools)
@@ -218,6 +225,7 @@ func childTemplateFor(c agentrunner.RuntimeConfig, name string, source childTemp
 	if err != nil {
 		return template, err
 	}
+	registry = registry.WithCompatibleModels(c.Providers.CompatibleModels())
 	_, identity, err := agentrunner.NewRuntimeFactory(agentrunner.RuntimeConfig{Identity: source.Runtime, SessionDirectory: c.SessionDirectory, Providers: registry, Credentials: c.Credentials})
 	if err != nil {
 		return template, fmt.Errorf("subagent template %q: %w", name, err)
@@ -332,7 +340,7 @@ func runChild(ctx context.Context, args []string, diagnostics io.Writer) error {
 		}
 	}
 	base := agentrunner.RuntimeConfig{ModelVersions: childModelVersionFilter(*modelVersionsFile), Context: contextConfig, Credentials: credential.WithSources(resolver, sources, os.Getenv)}
-	return subagent.Serve(ctx, os.Stdin, os.Stdout, childFactory(base, *codexFile, *builtin, *modelFile, backends, sources))
+	return subagent.Serve(ctx, os.Stdin, os.Stdout, childFactory(base, *codexFile, *builtin, *modelFile, backends, sources, connectionDirectory(openCodeGoStore(*directory, *defaultDirectory))))
 }
 
 // childCredentials resolves a child's keys from the sources its Host passed.
@@ -365,7 +373,7 @@ func childCredentials(directory, defaultDirectory, codexFile string) (credential
 // (U17); a parent that stops ends it instead.
 const childApprovalTimeout = agentrunner.ChildApprovalTimeout
 
-func childFactory(base agentrunner.RuntimeConfig, codexFile string, builtin bool, modelFile string, backends map[string]agentrunner.ProviderRuntime, sources map[string]credential.Source) subagent.ChildFactory {
+func childFactory(base agentrunner.RuntimeConfig, codexFile string, builtin bool, modelFile string, backends map[string]agentrunner.ProviderRuntime, sources map[string]credential.Source, models connectionDirectory) subagent.ChildFactory {
 	if builtin {
 		base.ResolveChildRuntime = boundWorkerRuntime
 	}
@@ -380,6 +388,7 @@ func childFactory(base agentrunner.RuntimeConfig, codexFile string, builtin bool
 				return err
 			}
 		}
+		runtime.Providers = runtime.Providers.WithCompatibleModels(models.additionalModels)
 		runtime.Catalogs = map[string]func(context.Context) (modelcatalog.Catalog, error){}
 		if codexFile != "" {
 			read := codexCatalogReader(codexFile, isDockerSandboxCodex(runtime.Identity.Provider.Auth) || isDockerSandboxCodex(runtime.Backends["openai-codex"].Provider.Auth), os.Getenv)

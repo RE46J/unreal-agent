@@ -74,6 +74,7 @@ type Errors struct {
 	Recent                             []Event
 }
 type Report struct {
+	embedded            *TreeReport
 	Ledger              *subagent.UsageReport    `json:"-"`
 	Dashboard           *Dashboard               `json:"-"`
 	Tree                *TreeReport              `json:",omitzero"`
@@ -143,6 +144,7 @@ type call struct {
 	statusKnown, failed, childWait bool
 }
 type Accumulator struct {
+	usagePositions      map[int]UsagePosition
 	metrics             *sessionMetrics
 	context             contextReplay
 	activities          []llm.ActivityRecord
@@ -208,7 +210,16 @@ func (a *Accumulator) Apply(item host.HistoryItem) {
 		switch v.Kind {
 		case sessionstore.HostActivity:
 			if v.Activity != nil {
+				index := len(a.activities)
 				a.recordActivity(*v.Activity)
+				if act := v.Activity; len(a.activities) > index && act.Usage != nil && (act.Kind == "claude_usage" || act.Kind == "provider_usage") {
+					if a.usagePositions == nil {
+						a.usagePositions = map[int]UsagePosition{}
+					}
+					pos := a.metrics.roles.activityPosition(*act)
+					pos.Sequence = item.Sequence
+					a.usagePositions[index] = pos
+				}
 				a.subscriptionUsage.Observe(*v.Activity, item.RecordedAt)
 				e.Kind, e.Name = v.Activity.Kind, viewer.SafeText(v.Activity.ID)
 				switch v.Activity.Kind {
@@ -681,4 +692,19 @@ func (a *Accumulator) snapshot(now time.Time, resync bool, rows []viewer.Row, op
 // series and phase intervals.
 func (a *Accumulator) DashboardReport(r *Report, rows []viewer.Row) {
 	r.Dashboard = a.dashboard(r, nil, rows)
+	// Embedded terminals have no subtree reader. Label this projection partial
+	// when there are children, instead of inventing their runtime histories.
+	if r.Tree == nil {
+		tree := &Tree{nodes: []*TreeNode{{acc: a, observed: !r.Partial}}}
+		t := &TreeReport{Partial: r.Partial || len(rows) > 1, Sessions: []SessionMetric{{ID: a.id, Layer: a.sessionRole(), Observed: !r.Partial}}}
+		t.Work = projectWork(tree, t)
+		t.Orchestration = tree.accounting(t, nil)
+		r.embedded = t
+	}
+}
+func (r Report) orchestrationTree() *TreeReport {
+	if r.Tree != nil {
+		return r.Tree
+	}
+	return r.embedded
 }

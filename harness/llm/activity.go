@@ -13,6 +13,8 @@ const (
 	// ActivityModelVersionOld records a child start that kept a superseded
 	// model version because the setting is "all" (Job 4, DESIGN section 5).
 	ActivityModelVersionOld = "model_version_old"
+	// A configured role cannot currently be used by a newly started lead.
+	ActivityChildModelUnavailable = "child_model_unavailable"
 )
 
 // ActivityRecord contains timing and runtime metadata, never commands, file

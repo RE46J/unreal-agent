@@ -29,8 +29,9 @@ type Dashboard struct {
 }
 
 type UsageSample struct {
-	Session session.ID
-	Role    string
+	Position UsagePosition `json:"-"`
+	Session  session.ID
+	Role     string
 	ModelKey
 	At    time.Time
 	Usage viewer.Usage
@@ -116,6 +117,17 @@ func (a *Accumulator) dashboard(r *Report, tree *Tree, rows []viewer.Row) *Dashb
 		return d
 	}
 	r.RoleUsage = tree.roleUsage(r.Tree.Sessions)
+	// The reconciled stream is already known. A single allocation avoids
+	// copying every previous session's samples at each capacity increase.
+	if o := r.Tree.Orchestration; o != nil {
+		count := 0
+		for _, actor := range o.Actors {
+			count += len(actor.Records)
+		}
+		if count > 0 {
+			d.Usage = make([]UsageSample, 0, count)
+		}
+	}
 
 	live := make(map[session.ID]viewer.Row, len(rows))
 	for _, row := range rows {
@@ -214,22 +226,28 @@ func (d *Dashboard) add(failures []Event, providerOK []time.Time, usage []UsageS
 
 func (a *Accumulator) usageSamples(role string) []UsageSample {
 	var rows []UsageSample
+	if count := len(a.metrics.requests); count != 0 {
+		rows = make([]UsageSample, 0, count)
+	}
 	execution := func(id session.TurnID) session.TurnID {
 		if origin := a.continuations[id]; origin != "" {
 			return origin
 		}
 		return id
 	}
-	type usageGroup struct{ totals, split []llm.ActivityRecord }
+	type usageGroup struct {
+		totals, split              []llm.ActivityRecord
+		totalIndices, splitIndices []int
+	}
 	groups := make(map[session.TurnID]*usageGroup)
 	var order []session.TurnID
-	for _, activity := range a.activities {
+	for index, activity := range a.activities {
 		if activity.Usage == nil || activity.Kind != "provider_usage" && activity.Kind != "claude_usage" {
 			continue
 		}
 		if activity.ID == "" {
 			if activity.Kind == "claude_usage" {
-				rows = append(rows, a.usageSample(role, activity))
+				rows = append(rows, a.usageSample(role, activity, index))
 			}
 			continue
 		}
@@ -242,22 +260,24 @@ func (a *Accumulator) usageSamples(role string) []UsageSample {
 		}
 		if activity.Kind == "claude_usage" {
 			group.totals = append(group.totals, activity)
+			group.totalIndices = append(group.totalIndices, index)
 		} else {
 			group.split = append(group.split, activity)
+			group.splitIndices = append(group.splitIndices, index)
 		}
 	}
 	covered := make(map[session.TurnID]bool)
 	for _, id := range order {
 		group := groups[id]
-		selected := group.totals
+		selected, indices := group.totals, group.totalIndices
 		// The CLI's execution total supersedes interim responses, including
 		// tool continuations. A breakdown can replace it only as a whole:
 		// dropping just a bad legacy row would retain its inflated siblings.
 		if reconciledUsage(group.split, group.totals) {
-			selected = group.split
+			selected, indices = group.split, group.splitIndices
 		}
-		for _, activity := range selected {
-			rows = append(rows, a.usageSample(role, activity))
+		for i, activity := range selected {
+			rows = append(rows, a.usageSample(role, activity, indices[i]))
 		}
 		covered[id] = len(selected) != 0
 	}
@@ -280,15 +300,15 @@ func (a *Accumulator) usageSamples(role string) []UsageSample {
 				covered[id] = true
 			}
 		}
-		rows = append(rows, UsageSample{Session: a.id, Role: role, ModelKey: req.ModelKey, At: req.At, Usage: req.Usage})
+		rows = append(rows, UsageSample{Position: req.Position, Session: a.id, Role: role, ModelKey: req.ModelKey, At: req.At, Usage: req.Usage})
 	}
 	return rows
 }
 
-func (a *Accumulator) usageSample(role string, activity llm.ActivityRecord) UsageSample {
+func (a *Accumulator) usageSample(role string, activity llm.ActivityRecord, index int) UsageSample {
 	var usage viewer.Usage
 	viewer.AddUsage(&usage, *activity.Usage)
-	return UsageSample{Session: a.id, Role: role, ModelKey: activityModel(activity), At: activity.EndedAt, Usage: usage}
+	return UsageSample{Position: a.usagePositions[index], Session: a.id, Role: role, ModelKey: activityModel(activity), At: activity.EndedAt, Usage: usage}
 }
 
 func reconciledUsage(split, totals []llm.ActivityRecord) bool {

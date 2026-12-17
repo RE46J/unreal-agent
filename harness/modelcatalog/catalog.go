@@ -109,6 +109,9 @@ func (r AvailabilityReason) ProviderHint(id string) string {
 			return "GitHub Copilot CLI の起動・ログイン状態を確認してください"
 		}
 	}
+	if strings.HasPrefix(id, "compat-") && r != "" {
+		return "/login でこの接続の API キーを再設定し、接続先を確認してください"
+	}
 	if id == "opencode-go" {
 		switch r {
 		case "":

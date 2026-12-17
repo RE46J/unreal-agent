@@ -56,6 +56,9 @@ func DenialMessage(state string) string {
 // shell with the Host's own "subagent" command (U21). Zero means the Session
 // has none.
 type SubagentCLI struct {
+	// PurposeCommand is present only for hosts offering configurable delegation.
+	// It stays available if the default role's connection is down.
+	PurposeCommand string `json:"-"`
 	// SettingsCommand remains available when no Unreal child provider is available.
 	SettingsCommand string `json:"-"`
 	// ContextCommand connects the main Session to its state and record CLI.
@@ -299,6 +302,12 @@ func SessionCommandAvailable(s SubagentCLI) bool {
 // not wait for Unreal's children, or empty when the CLI has none.
 func Prompt(s SubagentCLI, monitor string) string {
 	prompt := workPrompt(s, monitor)
+	if cli := s.PurposeCommand; cli != "" {
+		if !LiteralCLI(cli) {
+			cli = "'" + cli + "'"
+		}
+		prompt += fmt.Sprintf("\nDiscover configured delegation with %s subagent purposes. Use subagent start --purpose-id ID for its selected model, optionally --work-id ID for reassignments. Use purpose IDs to honor configured parents and concurrency limits. A review lists participants, not alternatives. Main and lead sessions can each request independent reviews in parallel.", cli)
+	}
 	if cli := s.ChildCommand; cli != "" {
 		if !LiteralCLI(cli) {
 			cli = "'" + cli + "'"

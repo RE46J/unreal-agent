@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"encoding/json/v2"
 	"fmt"
 	"strings"
 	"testing"
@@ -36,7 +37,22 @@ func leadActivityFixture(t *testing.T, live, workers bool) (Snapshot, UIState, *
 		if err != nil {
 			t.Fatal(err)
 		}
-		return operation.Operation{ID: id, Type: spec.Type, Version: spec.Version, State: spec.State, MaxOutputLength: spec.MaxOutputLength, ToolName: "SubagentStart", Status: operation.StatusAwaiting}
+		op := operation.Operation{ID: id, Type: spec.Type, Version: spec.Version, State: spec.State, MaxOutputLength: spec.MaxOutputLength, ToolName: "SubagentStart", Status: operation.StatusAwaiting}
+		// A submitted plan alone is now "starting". This fixture specifically
+		// exercises admitted workers whose launch was published by the manager.
+		state, err := operation.DecodeRemoteJobState(op)
+		if err != nil {
+			t.Fatal(err)
+		}
+		state.Handle, err = json.Marshal(subagent.Handle{Version: 1, ParentID: parent, ChildID: subagent.ChildID(parent, id), OperationID: id, Started: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		step, err := operation.UpdateRemoteJob(op, state, operation.StatusAwaiting)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return *step.Operation
 	}
 	var leads []session.ID
 	var workerOps []operation.Operation

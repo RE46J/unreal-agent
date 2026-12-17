@@ -33,6 +33,7 @@ type Reader interface {
 	Subscribe(context.Context, session.ID, sessionstore.Sequence, int, int) (host.Subscription, error)
 }
 type Snapshot struct {
+	Replies           host.ReplyMeter
 	Attention         []string
 	HistoryWorkPrefix *host.HistoryWork
 	LastUserAt        time.Time
@@ -381,9 +382,11 @@ func (m *Model) applyView(v host.View, removed []operation.ID) error {
 			clear(s.operationReasons)
 			m.operationAnalysis = nil
 			s.Selection, s.PendingSelection = nil, nil
+			m.resetReplyStatistics()
 			s.Workspace = ""
 		}
 		s.LatestKind, s.LatestAt = item.Kind, item.RecordedAt
+		stats, completed := s.Replies.Observe(item.Data)
 		switch data := item.Data.(type) {
 		case session.Turn:
 			s.TurnID = data.ID
@@ -415,6 +418,9 @@ func (m *Model) applyView(v host.View, removed []operation.ID) error {
 			case sessionstore.HostRuntimeSelection:
 				s.PendingSelection = data.Selection
 			case sessionstore.HostRuntimeApplied:
+				if host.DifferentRuntime(s.Selection, data.Selection) {
+					m.resetReplyStatistics()
+				}
 				s.Selection = data.Selection
 				if s.PendingSelection != nil && data.Selection != nil && s.PendingSelection.Revision <= data.Selection.Revision {
 					s.PendingSelection = nil
@@ -425,13 +431,9 @@ func (m *Model) applyView(v host.View, removed []operation.ID) error {
 			s.CacheLatest = viewer.Usage{}
 			viewer.AddUsage(&s.CacheLatest, data.Response.Usage)
 			viewer.AddUsage(&s.CacheTotal, data.Response.Usage)
-			if data.Response.Generation != nil && data.Response.Generation.Valid() {
-				copy := *data.Response.Generation
-				s.LastGeneration = &copy
-				m.recordGeneration(copy)
-			} else if data.Response.Failure == nil {
-				s.LastGeneration = &llm.GenerationStatistics{Model: data.Response.Model, Tokens: llm.ReportedTokens(data.Response.Usage)}
-				m.recordGeneration(*s.LastGeneration)
+			if completed {
+				s.LastGeneration = &stats
+				m.recordGeneration(stats)
 			}
 			responseTurn = data.TurnID
 			responseSeen = true
@@ -537,7 +539,12 @@ func (m *Model) applyView(v host.View, removed []operation.ID) error {
 	return nil
 }
 
-// recordGeneration runs only for a new canonical response. Equal measurements
+func (m *Model) resetReplyStatistics() {
+	m.state.Replies, m.state.LastGeneration = host.ReplyMeter{}, nil
+	m.speedNext, m.speedCount = 0, 0
+}
+
+// recordGeneration runs only for a new completed reply. Equal measurements
 // from distinct generations are still distinct samples; replayed pages add none.
 func (m *Model) recordGeneration(stats llm.GenerationStatistics) {
 	m.speedHistory[m.speedNext] = stats

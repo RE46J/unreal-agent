@@ -145,9 +145,21 @@ func TestChildServerHelper(t *testing.T) {
 			switch c.Task {
 			case "no-finish":
 				return llm.Response{}, nil
-			case "queue-lead":
+			case "queue-lead", "capacity-lead":
+				if c.Task == "capacity-lead" {
+					if err := waitForWorkerGate(ctx, c.Workspace); err != nil {
+						return llm.Response{}, err
+					}
+				}
 				var started, ended bool
 				for _, item := range r.Input {
+					// A directly admitted worker delivers the terminal tool
+					// result. Queued workers use the existing ended message.
+					if result, ok := item.Data.(llm.ToolResult); ok && c.Task == "capacity-lead" {
+						for _, part := range result.Output {
+							ended = ended || strings.Contains(part.Value, "child complete")
+						}
+					}
 					if call, ok := item.Data.(llm.ToolCall); ok && call.Name == "SubagentStart" {
 						started = true
 					}

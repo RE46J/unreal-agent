@@ -31,7 +31,11 @@ func registeredProviders(initial agentrunner.RuntimeIdentity, extra map[string]a
 	if initial.Provider.Provider == loginProvider {
 		descriptors = append(descriptors, loginDescriptor())
 	}
-	return provider.New(descriptors...)
+	registry, err := provider.New(descriptors...)
+	if err != nil {
+		return nil, err
+	}
+	return registry.WithCompatibleProfiles(), nil
 }
 
 func (h modelUI) catalog(ctx context.Context, id string, refresh bool) (modelcatalog.Catalog, error) {
@@ -149,7 +153,11 @@ func (h modelUI) providers(ctx context.Context) []modelcatalog.Provider {
 				availability = "auth required"
 			}
 		}
-		out = append(out, modelcatalog.Provider{ID: id, Name: modelcatalog.ProviderName(id), Availability: availability, Reason: reason, Tools: h.runtime.ProviderSupportsTools(id), ToolBridge: h.runtime.Capabilities[id].ToolBridge, Catalog: c})
+		name := modelcatalog.ProviderName(id)
+		if p, ok := h.runtime.Providers.CompatibleModels().Profile(backend.Provider); ok {
+			name = p.Name
+		}
+		out = append(out, modelcatalog.Provider{ID: id, Name: name, Availability: availability, Reason: reason, Tools: h.runtime.ProviderSupportsTools(id), ToolBridge: h.runtime.Capabilities[id].ToolBridge, Catalog: c})
 	}
 	return out
 }

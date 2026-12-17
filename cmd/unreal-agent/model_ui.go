@@ -23,6 +23,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
+	"github.com/unreallabsai/unreal-agent/harness/provider"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
@@ -32,33 +33,41 @@ import (
 )
 
 type modelRequest struct {
-	Action         string
-	Handle         operation.ID `json:",omitzero"`
-	ID             session.ID
-	Generation     string
-	Expected       uint64
-	Selection      sessionstore.RuntimeSelection
-	Refresh        bool                     `json:",omitzero"`
-	Provider       string                   `json:",omitzero"`
-	Role           string                   `json:",omitzero"`
-	FastOnly       bool                     `json:",omitzero"`
-	AllSessions    bool                     `json:",omitzero"`
-	InputID        inbox.ID                 `json:",omitzero"`
-	Template, Task string                   `json:",omitzero"`
-	Brief          subagent.BriefFields     `json:",omitzero"`
-	ChildRuntime   *subagent.RuntimeRequest `json:",omitzero"`
-	HostBinding    *launcherHostBinding     `json:",omitzero"`
-	Progress       bool                     `json:",omitzero"`
+	FallbackRevision *uint64        `json:",omitzero"`
+	PurposeID        string         `json:",omitzero"`
+	WorkID           string         `json:",omitzero"`
+	PurposeSettings  *purposeConfig `json:",omitzero"`
+	PurposeDefaults  bool           `json:",omitzero"`
+	Action           string
+	Handle           operation.ID `json:",omitzero"`
+	ID               session.ID
+	Generation       string
+	Expected         uint64
+	Selection        sessionstore.RuntimeSelection
+	Refresh          bool                     `json:",omitzero"`
+	Provider         string                   `json:",omitzero"`
+	Role             string                   `json:",omitzero"`
+	FastOnly         bool                     `json:",omitzero"`
+	AllSessions      bool                     `json:",omitzero"`
+	InputID          inbox.ID                 `json:",omitzero"`
+	Template, Task   string                   `json:",omitzero"`
+	Brief            subagent.BriefFields     `json:",omitzero"`
+	ChildRuntime     *subagent.RuntimeRequest `json:",omitzero"`
+	HostBinding      *launcherHostBinding     `json:",omitzero"`
+	Progress         bool                     `json:",omitzero"`
 	// ModelVersions is the requested value for action model.versions:
 	// "" shows the current value; "latest"/"all" writes it.
 	ModelVersions string `json:",omitzero"`
 }
 type modelReply struct {
-	Children  []childState            `json:",omitzero"`
-	Catalog   *modelcatalog.Catalog   `json:",omitzero"`
-	Providers []modelcatalog.Provider `json:",omitzero"`
-	Error     string                  `json:",omitzero"`
-	Hint      string                  `json:",omitzero"`
+	MayTryCandidate bool                    `json:",omitzero"`
+	ChildPurposes   string                  `json:",omitzero"`
+	PurposeSettings *purposeConfig          `json:",omitzero"`
+	Children        []childState            `json:",omitzero"`
+	Catalog         *modelcatalog.Catalog   `json:",omitzero"`
+	Providers       []modelcatalog.Provider `json:",omitzero"`
+	Error           string                  `json:",omitzero"`
+	Hint            string                  `json:",omitzero"`
 	// ModelVersions and its file details answer action model.versions.
 	ModelVersions        string                               `json:",omitzero"`
 	ModelVersionsPath    string                               `json:",omitzero"`
@@ -101,12 +110,12 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid local request", 400)
 		return
 	}
-	if h.childLayer != "" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "child.continue" && peek.Action != "child.list" {
+	if h.childLayer != "" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "child.continue" && peek.Action != "child.list" && peek.Action != "child.purposes" {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		h.next.ServeHTTP(w, r)
 		return
 	}
-	if peek.Action != "launcher.check" && peek.Action != "runtime.health" && peek.Action != "model.catalog" && peek.Action != "model.select" && peek.Action != "model.providers" && peek.Action != "model.versions" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "child.continue" && peek.Action != "child.list" && peek.Action != "subagent.providers" && peek.Action != "subagent.select" {
+	if peek.Action != "launcher.check" && peek.Action != "runtime.health" && peek.Action != "model.catalog" && peek.Action != "model.select" && peek.Action != "model.providers" && peek.Action != "model.purposes" && peek.Action != "model.versions" && peek.Action != "child.start" && peek.Action != "child.send-parent" && peek.Action != "child.continue" && peek.Action != "child.list" && peek.Action != "child.purposes" && peek.Action != "subagent.providers" && peek.Action != "subagent.select" {
 		r.Body = io.NopCloser(bytes.NewReader(body))
 		h.next.ServeHTTP(w, r)
 		return
@@ -150,6 +159,19 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					out.Error, out.Hint = "child_continue_failed", err.Error()
 				} else {
 					out.Receipt = &receipt
+				}
+				h.writeReply(w, out)
+				return
+			}
+			if peek.Action == "model.purposes" {
+				h.purposeSettings(r.Context(), s, q, &out)
+				h.writeReply(w, out)
+				return
+			}
+			if peek.Action == "child.purposes" {
+				out.ChildPurposes, e = h.runtime.ChildPurposes.DescribePurposes(r.Context(), s.ID, h.templates)
+				if e != nil {
+					out.Error, out.Hint = "purposes_unavailable", e.Error()
 				}
 				h.writeReply(w, out)
 				return
@@ -247,8 +269,9 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if len(h.supported) > 0 {
 				available := false
-				if peek.Action == "model.catalog" && q.Refresh {
-					// Rediscovery has published authenticated backend registrations.
+				if peek.Action == "model.catalog" && (q.Refresh || provider.IsCompatible(id)) {
+					// A named API connection can read its local catalog without
+					// checking unrelated providers or opening another CLI.
 					_, registered := h.runtime.ProviderRuntime(id)
 					available = registered == nil && h.runtime.CheckProvider(r.Context(), id) == nil
 				} else {
@@ -259,6 +282,10 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 				}
 				if !available {
+					if peek.Action == "model.select" && r.Context().Err() == nil {
+						_, missing := h.runtime.ProviderRuntime(id)
+						out.MayTryCandidate = missing != nil || unavailableChildProvider(h.runtime.CheckProvider(r.Context(), id))
+					}
 					out.Error = "provider_unavailable"
 					h.writeReply(w, out)
 					return
@@ -278,9 +305,11 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					e = nil
 				}
 				if q.Selection.Fast && !m.AllowsFast(id) {
+					out.MayTryCandidate = c.Authoritative && c.Available
 					out.Error, out.Hint = llm.ActivityFastUnsupported, "fast unsupported for "+viewer.SafeText(q.Selection.Model)
 				} else if active == nil || e != nil || !m.AllowsEffort(q.Selection.Effort) {
 					out.Error = "selection_unavailable"
+					out.MayTryCandidate = active != nil && c.Authoritative && c.Available
 				} else {
 					choice := q.Selection
 					choice.Provider, choice.Model, choice.Name, choice.ContextWindow = id, m.ID, viewer.SafeText(m.Name), m.ContextWindow
@@ -295,7 +324,13 @@ func (h modelUI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						h.writeReply(w, out)
 						return
 					}
-					if e = s.SelectRuntime(r.Context(), q.Generation, q.Expected, choice); e != nil {
+					selectModel := func() error { return s.SelectRuntime(r.Context(), q.Generation, q.Expected, choice) }
+					if q.FallbackRevision != nil {
+						e = h.subagentModel.withMainGrant(s.ID, *q.FallbackRevision, choice, selectModel)
+					} else {
+						e = selectModel()
+					}
+					if e != nil {
 						switch {
 						case errors.Is(e, host.ErrConflict):
 							out.Error = "selection_changed; reopen /model"
@@ -368,7 +403,8 @@ func (h modelUI) startChild(ctx context.Context, s *host.Session, q modelRequest
 	// The resolver bounds the start by the Session's own capability;
 	// the gateway's read-only baseline would only narrow that, and the
 	// child then follows the Session's mode itself.
-	receipt, e := subagent.StartChildWithBrief(ctx, s, q.Generation, q.InputID, q.Template, q.Task, q.Brief, templates, q.ChildRuntime, h.runtime.ResolveChildRuntime, true)
+	options := subagent.StartOptions{PurposeID: q.PurposeID, WorkID: q.WorkID, Purposes: h.runtime.ChildPurposes}
+	receipt, e := subagent.StartChildWithOptions(ctx, s, q.Generation, q.InputID, q.Template, q.Task, q.Brief, templates, q.ChildRuntime, h.runtime.ResolveChildRuntime, options, true)
 	if e != nil {
 		out.Error = "child_start_failed"
 		var re *subagent.RuntimeError

@@ -63,6 +63,7 @@ type availabilityAdapter struct {
 	llm.Adapter
 	runtime agentrunner.RuntimeConfig
 	id      string
+	quota   *modelUI
 }
 
 func (a availabilityAdapter) RequiresFullToolBatch() bool { return llm.RequiresToolBatch(a.Adapter) }
@@ -94,7 +95,15 @@ func (a availabilityAdapter) Respond(ctx context.Context, request llm.Request, o
 		}
 		return loginResponse(modelcatalog.ProviderName(a.id) + " を利用できません。" + providerGuidance(a.id, reason.ProviderHint(a.id), "。/login で手順を確認し、ログイン後は /model refresh を実行してください") + "。"), nil
 	}
-	return a.Adapter.Respond(ctx, request, options)
+	response, err := a.Adapter.Respond(ctx, request, options)
+	if a.quota != nil && err != nil && rejectedForQuota(response, err) {
+		if owner, ok := host.SessionFromContext(ctx); ok {
+			if active, pending := owner.RuntimeSelection(); active != nil && pending == nil && active.Provider == a.id {
+				a.quota.selectAfterQuota(ctx, owner, *active)
+			}
+		}
+	}
+	return response, err
 }
 
 func (a availabilityAdapter) Reply(ctx context.Context, req llm.ReplyRequest) (llm.ReplyResult, error) {

@@ -197,6 +197,12 @@ func TestRealUnrealLauncherTTYDetachAndReattach(t *testing.T) {
 			if _, err = unix.Write(fd, []byte(text)); err != nil {
 				t.Fatal(err)
 			}
+			if name == "test" {
+				readUntil("操作をやめる")
+				if _, err = unix.Write(fd, []byte("\r")); err != nil {
+					t.Fatal(err)
+				}
+			}
 			done := make(chan error, 1)
 			go func() { done <- cmd.Wait() }()
 			select {

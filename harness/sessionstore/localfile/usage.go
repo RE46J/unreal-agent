@@ -114,6 +114,9 @@ func sameUsageFile(old, current os.FileInfo) bool {
 // reports that the archive resolved it.
 func (s *Store) statResolved(id session.ID) (info os.FileInfo, archived bool, err error) {
 	path, info, err := s.statRecordPath(id)
+	if errors.Is(err, os.ErrNotExist) && path != "" && path != s.sessionPath(id) {
+		info, err = os.Stat(path + ".cold.json")
+	}
 	return info, path != "" && path != s.sessionPath(id), err
 }
 

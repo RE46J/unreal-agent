@@ -96,7 +96,9 @@ func TestComposerSelectAllRunWithSlashMenuAndArrows(t *testing.T) {
 	}()
 	keys <- Key{Text: "/hel"}
 	keys <- Key{Name: "selectall"}
-	waitFor(t, func() bool { return strings.Contains(out.text(), "Type/paste replace") })
+	waitFor(t, func() bool {
+		return strings.Contains(out.text(), "入力・貼り付けで置換  Esc 選択を解除")
+	})
 	keys <- Key{Name: "up"}
 	keys <- Key{Text: "x"}
 	waitFor(t, func() bool { return strings.Contains(out.text(), "/helx") })

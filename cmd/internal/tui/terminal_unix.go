@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -32,6 +34,7 @@ func Terminal(ctx context.Context, c Config) error {
 	defer cancel()
 	keys := make(chan Key, 64)
 	done := make(chan struct{})
+	pause := make(chan chan struct{})
 	go func() {
 		defer close(done)
 		defer close(keys)
@@ -39,6 +42,17 @@ func Terminal(ctx context.Context, c Config) error {
 		buffer := make([]byte, 4096)
 		defer clear(buffer)
 		for ctx.Err() == nil {
+			select {
+			case resume := <-pause:
+				decoder = Decoder{}
+				select {
+				case <-resume:
+				case <-ctx.Done():
+					return
+				}
+				continue
+			default:
+			}
 			ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, 100)
 			if errors.Is(err, unix.EINTR) {
 				continue
@@ -102,7 +116,73 @@ func Terminal(ctx context.Context, c Config) error {
 		_ = title.restore(leave)
 		_, _ = leave.Write([]byte(keyReportsOff + "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l"))
 	}()
+	if c.Login == nil {
+		c.Login = func(loginCtx context.Context, id string) error {
+			// Quiesce the decoder before relinquishing the terminal. Drain queued
+			// keystrokes so a held key cannot block the decoder on a full buffer.
+			resume := make(chan struct{})
+		handshake:
+			for {
+				select {
+				case <-loginCtx.Done():
+					return loginCtx.Err()
+				case _, ok := <-keys:
+					if !ok {
+						return errors.New("端末の入力が終了しました")
+					}
+				case pause <- resume:
+					break handshake
+				}
+			}
+			defer close(resume)
+			for len(keys) > 0 {
+				<-keys
+			}
+			if _, err := c.Output.Write([]byte(keyReportsOff + "\x1b[?1006l\x1b[?1000l\x1b[?2004l\x1b[?25h\x1b[?1049l")); err != nil {
+				return err
+			}
+			if err := term.Restore(fd, state); err != nil {
+				cancel()
+				return err
+			}
+			err := runLoginCLI(loginCtx, id)
+			if _, e := term.MakeRaw(fd); e != nil {
+				cancel()
+				return e
+			}
+			// The CLI can exit with a partial line still queued. Keep the
+			// decoder paused until the private nonblocking descriptor is empty.
+			if e := discardLoginInput(loginCtx, fd); e != nil {
+				cancel()
+				return e
+			}
+			if _, e := c.Output.Write([]byte("\x1b[?1049h\x1b[?2004h\x1b[?1000h\x1b[?1006h" + keyReportsOn)); e != nil {
+				cancel()
+				return e
+			}
+			return err
+		}
+	}
 	return Run(ctx, c)
+}
+
+func discardLoginInput(ctx context.Context, fd int) error {
+	var buf [4096]byte
+	defer clear(buf[:])
+	for ctx.Err() == nil {
+		n, err := unix.Read(fd, buf[:])
+		switch {
+		case errors.Is(err, unix.EINTR):
+			continue
+		case errors.Is(err, unix.EAGAIN):
+			return nil
+		case err != nil:
+			return err
+		case n == 0:
+			return nil
+		}
+	}
+	return ctx.Err()
 }
 
 // Rendering has a bounded write wait and observes cancellation even when the
@@ -150,3 +230,44 @@ const keyReportsOn = "\x1b[>1u\x1b[>4;2m"
 
 // keyReportsOff restores the terminal's previous key reporting.
 const keyReportsOff = "\x1b[<u\x1b[>4m"
+
+// Only these official CLI login commands may acquire the user's TTY.
+// No shell, model arguments, or transcript capture.
+func loginCommand(id string) (string, []string, error) {
+	switch id {
+	case "codex", "copilot":
+		return id, []string{"login"}, nil
+	case "claude":
+		return id, []string{"auth", "login"}, nil
+	default:
+		return "", nil, errors.New("未対応のログイン方法です")
+	}
+}
+func runLoginCLI(ctx context.Context, id string) error {
+	name, args, err := loginCommand(id)
+	if err != nil {
+		return err
+	}
+	binary, err := exec.LookPath(name)
+	if err != nil || !filepath.IsAbs(binary) {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return err
+		}
+		binary = filepath.Join(home, ".local", "bin", name)
+		if info, err := os.Stat(binary); err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+			return errors.New(name + " CLI が見つかりません。インストール後に /login を開いてください")
+		}
+	}
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer tty.Close()
+	cmd := exec.CommandContext(ctx, binary, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = tty, tty, tty
+	if err := cmd.Run(); err != nil {
+		return errors.New(name + " のログインが完了しませんでした。/login で再試行できます")
+	}
+	return nil
+}

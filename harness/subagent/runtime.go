@@ -65,11 +65,15 @@ func StartChild(ctx context.Context, owner *host.Session, generation string, inp
 
 // StartChildWithBrief commits an operator start with optional structured task fields.
 func StartChildWithBrief(ctx context.Context, owner *host.Session, generation string, input inbox.ID, name, task string, brief BriefFields, templates map[string]Template, requested *RuntimeRequest, resolve RuntimeResolver, resolveOverrides ...bool) (host.Receipt, error) {
+	return StartChildWithOptions(ctx, owner, generation, input, name, task, brief, templates, requested, resolve, StartOptions{}, resolveOverrides...)
+}
+
+// StartChildWithOptions commits a start with optional purpose and work IDs.
+func StartChildWithOptions(ctx context.Context, owner *host.Session, generation string, input inbox.ID, name, task string, brief BriefFields, templates map[string]Template, requested *RuntimeRequest, resolve RuntimeResolver, options StartOptions, resolveOverrides ...bool) (host.Receipt, error) {
 	if owner == nil || generation != owner.Generation {
 		return host.Receipt{}, host.ErrStaleGeneration
 	}
-	configured, ok := templates[name]
-	if !ok {
+	if _, ok := templates[name]; !ok && options.PurposeID == "" {
 		return host.Receipt{}, &RuntimeError{Code: "invalid_template"}
 	}
 	if input == "" {
@@ -92,7 +96,14 @@ func StartChildWithBrief(ctx context.Context, owner *host.Session, generation st
 		}
 		var state operation.RemoteJobState
 		var plan Plan
-		if spec.Type != operation.TypeRemoteJob || spec.Version != operation.VersionRemoteJob || json.Unmarshal(spec.State, &state) != nil || state.Plan.Type != PlanType || state.Plan.Version != PlanVersion || json.Unmarshal(state.Plan.Data, &plan) != nil || plan.Validate() != nil || plan.Action != "start" || plan.Template != name || plan.Text != task || plan.Brief != brief {
+		if spec.Type != operation.TypeRemoteJob || spec.Version != operation.VersionRemoteJob ||
+			json.Unmarshal(spec.State, &state) != nil || state.Plan.Type != PlanType || state.Plan.Version != PlanVersion ||
+			json.Unmarshal(state.Plan.Data, &plan) != nil || plan.Validate() != nil || plan.Action != "start" {
+			return host.Receipt{}, host.ErrConflict
+		}
+		auto := options.PurposeID != "" && (name == "" || name == "*" || name == RoleGroup(plan.Template))
+		if plan.WorkID != options.WorkID || plan.Configuration.PurposeID != options.PurposeID ||
+			(!auto && plan.Template != name) || plan.Text != task || plan.Brief != brief {
 			return host.Receipt{}, host.ErrConflict
 		}
 
@@ -108,6 +119,13 @@ func StartChildWithBrief(ctx context.Context, owner *host.Session, generation st
 		}
 		return owner.SubmitOperation(ctx, generation, input, operation.ID(old.OperationID), old.ToolName, spec)
 	}
+	name, configured, err := options.ResolveStart(ctx, owner.ID, templates, name)
+	if err != nil {
+		return host.Receipt{}, err
+	}
+	if options.PurposeID != "" && (resolve == nil || override != nil && !useResolver) {
+		return host.Receipt{}, &RuntimeError{Code: "selection_unsupported"}
+	}
 	bound := false
 	var versionNotes []ModelVersionNote
 	if override != nil && !useResolver {
@@ -121,16 +139,17 @@ func StartChildWithBrief(ctx context.Context, owner *host.Session, generation st
 		ctx = WithResolverContext(ctx, ResolverContext{Handle: StartOperationID(owner.ID, input), Input: input})
 		sink := NewVersionNoteSink()
 		ctx = WithVersionNoteSink(ctx, sink)
+		base := configured
 		configured, e = resolve(ctx, owner, name, configured, requested)
 		if e != nil {
-			return host.Receipt{}, e
+			return host.Receipt{}, base.PurposeError(e, requested)
 		}
 		bound = true
 		versionNotes = sink.Notes()
 	} else if requested != nil {
 		return host.Receipt{}, &RuntimeError{Code: "selection_unsupported"}
 	}
-	spec, e := NewSpec(Plan{Version: 1, Action: "start", ParentID: owner.ID, Template: name, Text: task, Brief: brief, Configuration: &configured, VersionNotes: versionNotes, RuntimeBound: bound, RuntimeOverride: override, Notify: true, UsageReceipt: true})
+	spec, e := NewSpec(Plan{Version: 1, WorkID: options.WorkID, Action: "start", ParentID: owner.ID, Template: name, Text: task, Brief: brief, Configuration: &configured, VersionNotes: versionNotes, RuntimeBound: bound, RuntimeOverride: override, Notify: true, UsageReceipt: true})
 	if e != nil {
 		return host.Receipt{}, e
 	}

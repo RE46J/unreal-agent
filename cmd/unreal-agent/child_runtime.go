@@ -22,15 +22,22 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/opencodego"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
+	"github.com/unreallabsai/unreal-agent/harness/provider"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/harness/subagent"
 	"github.com/unreallabsai/unreal-agent/internal/buildfeatures"
 )
 
 // Only built-in GPT defaults follow the parent's explicit connection choice.
-// Availability never selects a different connection. Explicit operator
+// The caller resolves any consented alternative first. Explicit operator
 // templates and recorded children retain their own selections.
 func builtinGPTTemplate(c agentrunner.RuntimeConfig, template subagent.Template, id string) (subagent.Template, error) {
+	// A named API connection has a closed model list. Do not bind temporary
+	// GPT template IDs to that connection. boundChildRuntime will bind the
+	// explicit choice after catalog validation, including for nested workers.
+	if provider.IsCompatible(id) {
+		return template, nil
+	}
 	if buildfeatures.Disabled(id) {
 		return template, disabledChildError()
 	}
@@ -106,7 +113,7 @@ func configureWorkerModels(c *agentrunner.RuntimeConfig, modelFile string, sourc
 	}
 	backends[c.Identity.Provider.Provider] = agentrunner.ProviderRuntime{Provider: c.Identity.Provider, ReasoningEffort: c.Identity.ReasoningEffort, Claude: c.Identity.Claude, Copilot: c.Identity.Copilot}
 	for id, p := range backends {
-		if b := apiBackend(p, sources[id]); b.Catalog != nil {
+		if b := apiBackendWithModels(p, sources[id], c.Providers.CompatibleModels()); b.Catalog != nil {
 			c.Health[id] = b.Check
 			c.Catalogs[id] = func(ctx context.Context) (modelcatalog.Catalog, error) { return b.Catalog(ctx, false) }
 		}
@@ -115,7 +122,8 @@ func configureWorkerModels(c *agentrunner.RuntimeConfig, modelFile string, sourc
 	if parentLayer == "" {
 		parentLayer = subagent.RoleGroup(parent.Template)
 	}
-	models := subagentModelScope{defaultFile: modelFile, sessionDirectory: c.SessionDirectory, parent: parent.ParentID}
+	models := subagentModelScope{defaultFile: modelFile, sessionDirectory: c.SessionDirectory, parent: parent.ParentID, parentPurpose: parent.PurposeID}
+	c.ChildPurposes = models.childPurposes
 	resolve := childRuntimeResolverForLayer(*c, models, parentLayer)
 	c.ResolveChildRuntime = func(ctx context.Context, owner *host.Session, name string, template subagent.Template, requested *subagent.RuntimeRequest) (subagent.Template, error) {
 		// Older leads recorded already bound templates with no Default. Supply
@@ -148,7 +156,7 @@ func childRuntimeResolver(c agentrunner.RuntimeConfig, modelFile string) subagen
 // resolved layer only records the ancestry and keeps deeper selections below
 // a lead.
 func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentModelScope, parentLayer string) subagent.RuntimeResolver {
-	return func(ctx context.Context, owner *host.Session, name string, template subagent.Template, requested *subagent.RuntimeRequest) (subagent.Template, error) {
+	resolve := func(ctx context.Context, owner *host.Session, name string, template subagent.Template, requested *subagent.RuntimeRequest, automatic bool) (subagent.Template, error) {
 		template.Layer = subagent.ResolveLayer(name, parentLayer)
 		roleDefault := template.Default
 		// The child follows the Session's mode; only its maximum bounds the start.
@@ -173,12 +181,18 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 				return fail("subagent_model_unreadable")
 			}
 			saved, roleChoice = m, m.choice(name)
-			if roleChoice.Provider != "" {
-				choice.Provider = roleChoice.Provider
-			}
-			if roleChoice.Model != "" {
-				choice.Model = roleChoice.Model
-			}
+		}
+		// A configured purpose outranks the legacy role. Leave saved intact:
+		// a lead's purpose must never change its workers' role defaults.
+		if first := template.PurposeChoice; first != nil {
+			roleChoice = subagentModelChoice{Provider: first.Provider, Model: first.Model, Effort: first.Effort, Fast: first.Fast}
+			choice.Effort = first.Effort
+		}
+		if roleChoice.Provider != "" {
+			choice.Provider = roleChoice.Provider
+		}
+		if roleChoice.Model != "" {
+			choice.Model = roleChoice.Model
 		}
 		choice.Fast = roleChoice.Fast
 		// Which setting supplied this start's model (DESIGN 4-a): a role
@@ -186,6 +200,9 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 		// parent selection. A worker bound below a lead carries its role
 		// setting through the lead's saved roles.
 		source := modelVersionSource(name, roleDefault, roleChoice, active != nil)
+		if template.PurposeChoice != nil {
+			source = "purpose " + template.PurposeID
+		}
 		if requested != nil && requested.Model != "" {
 			source = "--model"
 		}
@@ -220,8 +237,27 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 			}
 		}
 		backend, model, versionOut, e := selectChildModelOutcome(ctx, c, &choice, requested, active)
+		if err := ctx.Err(); err != nil {
+			return template, err
+		}
 		if e != nil {
+			var re *subagent.RuntimeError
+			if !errors.As(e, &re) {
+				return template, e
+			}
+			if re.Code == "invalid_model" && re.Hint != "" {
+				re = &subagent.RuntimeError{Code: re.Code, Hint: fmt.Sprintf("%s の設定。%s", name, re.Hint)}
+				e = re
+			}
+			if versionOut.Unavailable {
+				return template, unavailableCandidate{re}
+			}
 			return template, e
+		}
+		// Same-family upgrades still apply to normal first choices. An automatic
+		// alternative requires an exact grant and cannot inherit a replacement.
+		if automatic && (versionOut.Rewritten || model.ID != roleChoice.Model || choice.Provider != roleChoice.Provider || roleChoice.Fast && !model.AllowsFast(choice.Provider)) {
+			return template, unavailableCandidate{&subagent.RuntimeError{Code: "invalid_model"}}
 		}
 		if chosen && choice.Provider == roleChoice.Provider {
 			// The saved role effort is what a rewrite carries over (and what
@@ -230,7 +266,15 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 			if versionOut.Rewritten && roleChoice.Effort != "" {
 				versionOut.FromEffort = roleChoice.Effort
 			}
-			if choice.Provider == opencodego.ProviderID {
+			if template.PurposeChoice != nil {
+				// Never carry Fast or reasoning defaults to a different model.
+				// An unconfigured effort on a purpose means provider default.
+				if roleChoice.Effort == "" || requested != nil && requested.Model != "" && requested.Model != roleChoice.Model {
+					choice.Effort = model.DefaultEffort
+					roleChoice.Effort = ""
+				}
+				choice.Fast = choice.Fast && model.AllowsFast(choice.Provider) && (requested == nil || requested.Model == "" || requested.Model == roleChoice.Model)
+			} else if choice.Provider == opencodego.ProviderID {
 				choice.Effort = subagentEffort(name, model)
 			} else if roleChoice.Effort == "" && !model.AllowsEffort(choice.Effort) {
 				choice.Effort = model.DefaultEffort
@@ -258,7 +302,7 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 				choice.Effort = model.DefaultEffort
 				versionOut.RewrittenEffort = choice.Effort
 			} else {
-				return fail("unsupported_effort")
+				return template, unavailableCandidate{&subagent.RuntimeError{Code: "unsupported_effort", Hint: childModelProblem(name, choice.Provider, choice.Model, choice.Effort)}}
 			}
 		}
 		if versionOut.Rewritten && !model.AllowsFast(choice.Provider) {
@@ -307,7 +351,31 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 		template.Runtime = raw
 		if (chosen || saved.Roles != nil || retarget) && len(template.Subagents) > 0 {
 			workers := make(map[string]subagent.Template, len(template.Subagents))
-			for worker, t := range template.Subagents {
+			// A built-in lead resolves each saved role again in its own
+			// process (configureWorkerModels). A retired default must not
+			// prevent unrelated work. Keep fixed operator templates strict.
+			warned := map[string]bool{}
+			unavailable := func(worker, id, model string, effort llm.ReasoningEffort) error {
+				role := subagent.RoleGroup(worker)
+				hint := childModelProblem(name+" 配下の "+role, id, model, effort)
+				if !c.BuiltinSubagents || models.defaultFile == "" || saved.choice(worker).Model == "" {
+					code := "invalid_model"
+					if effort != "" {
+						code = "unsupported_effort"
+					}
+					return &subagent.RuntimeError{Code: code, Hint: hint}
+				}
+				if !warned[hint] {
+					warned[hint] = true
+					recordModelVersionNote(ctx, owner, subagent.ModelVersionNote{
+						Kind: llm.ActivityChildModelUnavailable, Template: name, Source: "role " + role + " (lead)",
+						Provider: id, FromModel: model, FromEffort: string(effort), Text: hint,
+					})
+				}
+				return nil
+			}
+			for _, worker := range slices.Sorted(maps.Keys(template.Subagents)) {
+				t := template.Subagents[worker]
 				workers[worker] = t
 				workerChoice := saved.choice(worker)
 				id := workerChoice.Provider
@@ -363,7 +431,10 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 						}
 					}
 					if err != nil {
-						return fail("invalid_model")
+						if problem := unavailable(worker, id, workerModel, ""); problem != nil {
+							return template, problem
+						}
+						continue // saved choice remains authoritative when this worker is requested
 					}
 					if id == opencodego.ProviderID {
 						workerEffort = subagentEffort(worker, m)
@@ -384,7 +455,10 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 						if workerRewritten {
 							workerEffort = m.DefaultEffort
 						} else {
-							return fail("unsupported_effort")
+							if problem := unavailable(worker, id, workerModel, workerEffort); problem != nil {
+								return template, problem
+							}
+							continue
 						}
 					}
 					if workerRewritten {
@@ -433,6 +507,67 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 		}
 		return template, nil
 	}
+	return withPurposeAlternatives(resolve)
+}
+
+// Only the selection preflight may return this marker. A later failure (even
+// an identical code from the lead's workers) must never re-run a binding.
+type unavailableCandidate struct{ *subagent.RuntimeError }
+
+type resolvePurposeCandidate func(ctx context.Context, owner *host.Session, name string, template subagent.Template, requested *subagent.RuntimeRequest, automatic bool) (subagent.Template, error)
+
+func withPurposeAlternatives(resolve resolvePurposeCandidate) subagent.RuntimeResolver {
+	return func(ctx context.Context, owner *host.Session, name string, template subagent.Template, requested *subagent.RuntimeRequest) (subagent.Template, error) {
+		primary := template.PurposeChoice
+		alternatives := template.PurposeFallbacks
+		template.PurposeFallbacks = nil
+		if requested != nil || template.PurposeID == "" || primary == nil {
+			alternatives = nil
+		}
+		var firstFailure *subagent.RuntimeError
+		for {
+			if err := ctx.Err(); err != nil {
+				return template, err
+			}
+			chosen, err := resolve(ctx, owner, name, template, requested, firstFailure != nil)
+			blocked, ok := err.(unavailableCandidate)
+			if !ok {
+				if err != nil || firstFailure == nil {
+					return chosen, err
+				}
+				// Preserve the user's first choice separately from the actual runtime.
+				chosen.PurposeChoice = primary
+				selected := sessionstore.SelectionFromConfiguration(chosen.Runtime)
+				if selected == nil {
+					return template, &subagent.RuntimeError{Code: "invalid_template"}
+				}
+				recordModelVersionNote(ctx, owner, subagent.ModelVersionNote{
+					Kind: llm.ActivityChildModelUnavailable, Template: name, Source: "purpose " + template.PurposeID,
+					Provider: primary.Provider, FromModel: primary.Model, FromEffort: string(primary.Effort),
+					ToModel: selected.Model, ToEffort: string(selected.Effort),
+					Text: fmt.Sprintf("用途 %s の第1候補 %s/%s は利用できないため、許可済みの %s/%s を選択しました", template.PurposeID, primary.Provider, primary.Model, selected.Provider, selected.Model),
+				})
+				return chosen, nil
+			}
+			if len(alternatives) == 0 {
+				if firstFailure == nil {
+					return chosen, blocked.RuntimeError
+				}
+				return chosen, &subagent.RuntimeError{Code: firstFailure.Code, Hint: firstFailure.Hint + "。許可済みの切替候補も利用できません"}
+			}
+			if firstFailure == nil {
+				firstFailure = blocked.RuntimeError
+			}
+			template.PurposeChoice, alternatives = &alternatives[0], alternatives[1:]
+		}
+	}
+}
+
+func childModelProblem(role, provider, model string, effort llm.ReasoningEffort) string {
+	if effort != "" {
+		return fmt.Sprintf("%s の %s/%s は推論強度 %s に対応していません。役割の設定を確認してください。", role, provider, model, effort)
+	}
+	return fmt.Sprintf("%s の %s/%s はモデル一覧にありません。役割の設定を確認してください。", role, provider, model)
 }
 
 // --- Job 4, DESIGN sections 4-a/5: model-version rewrite at child start ---
@@ -520,7 +655,10 @@ func recordModelVersionNote(ctx context.Context, owner *host.Session, note subag
 		return
 	}
 	var rec llm.ActivityRecord
-	if note.Kind == llm.ActivityModelVersionOld {
+	if note.Kind == llm.ActivityChildModelUnavailable {
+		rec = llm.ActivityRecord{Kind: note.Kind, ID: note.Handle, Provider: note.Provider, Model: note.FromModel,
+			Template: note.Template, Effort: note.FromEffort, Reason: note.Text}
+	} else if note.Kind == llm.ActivityModelVersionOld {
 		rec = note.VersionOldRecord()
 	} else {
 		rec = note.VersionRewriteRecord()
@@ -537,6 +675,7 @@ func recordModelVersionNote(ctx context.Context, owner *host.Session, note subag
 // mark; an explicit --model naming a superseded version never reaches here
 // (it is refused with a hint in selectChildModel / childProviderForModel).
 type modelVersionOutcome struct {
+	Unavailable     bool   // positive evidence at preflight, before any binding or work
 	Rewritten       bool   // the saved model was superseded and rewritten (latest mode)
 	FromModel       string // original saved ID (also the used ID in all mode)
 	ToModel         string // newest ID (rewrite target, or latest in all mode)
@@ -587,9 +726,9 @@ func selectChildModelOutcome(ctx context.Context, c agentrunner.RuntimeConfig, c
 			}
 		}
 	}
-	backend, catalog, err := childProviderCatalog(ctx, c, choice.Provider)
+	backend, catalog, unavailable, err := childProviderCatalog(ctx, c, choice.Provider)
 	if err != nil {
-		return backend, modelcatalog.Model{}, modelVersionOutcome{}, err
+		return backend, modelcatalog.Model{}, modelVersionOutcome{Unavailable: unavailable}, err
 	}
 	if requested != nil && choice.Provider != originalProvider && requested.Model == "" {
 		choice.Model = backend.Provider.Model.ID
@@ -643,7 +782,7 @@ func selectChildModelOutcome(ctx context.Context, c agentrunner.RuntimeConfig, c
 				return backend, model, modelVersionOutcome{}, &subagent.RuntimeError{Code: "invalid_model", Hint: supersededHintText(choice.Model, target)}
 			}
 		}
-		return backend, model, modelVersionOutcome{}, &subagent.RuntimeError{Code: "invalid_model", Hint: fmt.Sprintf("model %q is not in %s's catalog", choice.Model, choice.Provider)}
+		return backend, model, modelVersionOutcome{Unavailable: true}, &subagent.RuntimeError{Code: "invalid_model", Hint: fmt.Sprintf("model %q is not in %s's catalog", choice.Model, choice.Provider)}
 	}
 	if choice.Provider != originalProvider {
 		choice.Effort, choice.Fast = model.DefaultEffort, false
@@ -666,19 +805,52 @@ func selectChildModel(ctx context.Context, c agentrunner.RuntimeConfig, choice *
 	return backend, model, err
 }
 
-func childProviderCatalog(ctx context.Context, c agentrunner.RuntimeConfig, id string) (agentrunner.ProviderRuntime, modelcatalog.Catalog, error) {
+// Only definitive account/availability failures authorize trying another
+// consented choice. Do not infer failures from arbitrary provider text.
+func unavailableChildProvider(err error) bool {
+	if err == nil || permission.Failure(err) != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var limited llm.UsageLimitFailure
+	if errors.As(err, &limited) {
+		if _, exhausted := limited.UsageLimitReset(); exhausted {
+			return true
+		}
+	}
+	// A local storage or access failure is not proof that a credential
+	// expired. Leave it to the user rather than trying another route.
+	var auth *credential.Error
+	if errors.As(err, &auth) {
+		switch auth.Code {
+		case "not_found", "reauth_required", "external_reauth_required", "api_key_missing_or_invalid", "api_key_source_unconfigured":
+			return true
+		}
+		return false
+	}
+	switch providerFailureReason(err, false) {
+	case modelcatalog.AuthRequired, modelcatalog.CLIMissing:
+		return true
+	}
+	return false
+}
+
+func childProviderCatalog(ctx context.Context, c agentrunner.RuntimeConfig, id string) (agentrunner.ProviderRuntime, modelcatalog.Catalog, bool, error) {
 	backend, err := c.ProviderRuntime(id)
 	if buildfeatures.Disabled(id) {
-		return backend, modelcatalog.Catalog{}, disabledChildError()
+		return backend, modelcatalog.Catalog{}, false, disabledChildError()
 	}
-	if err != nil || c.CheckProvider(ctx, id) != nil {
-		return backend, modelcatalog.Catalog{}, &subagent.RuntimeError{Code: "provider_unavailable", Hint: providerGuidance(id, modelcatalog.AuthRequired.ProviderHint(id), "。ログイン後は /model refresh を実行してください")}
+	unregistered := err != nil
+	if !unregistered {
+		err = c.CheckProvider(ctx, id)
+	}
+	if err != nil {
+		return backend, modelcatalog.Catalog{}, unregistered || unavailableChildProvider(err), &subagent.RuntimeError{Code: "provider_unavailable", Hint: providerGuidance(id, modelcatalog.AuthRequired.ProviderHint(id), "。ログイン後は /model refresh を実行してください")}
 	}
 	catalog, err := c.Catalog(ctx, id)
 	if err != nil || !catalog.Available {
-		return backend, catalog, &subagent.RuntimeError{Code: "provider_unavailable", Hint: providerGuidance(id, modelcatalog.CatalogUnavailable.ProviderHint(id), "。/login でログイン手順を確認してください")}
+		return backend, catalog, unavailableChildProvider(err), &subagent.RuntimeError{Code: "provider_unavailable", Hint: providerGuidance(id, modelcatalog.CatalogUnavailable.ProviderHint(id), "。/login でログイン手順を確認してください")}
 	}
-	return backend, catalog, nil
+	return backend, catalog, false, nil
 }
 
 func childProviderForModel(ctx context.Context, c agentrunner.RuntimeConfig, id string) (string, modelcatalog.Model, error) {
@@ -692,7 +864,7 @@ func childProviderForModel(ctx context.Context, c agentrunner.RuntimeConfig, id 
 		if providerID == loginProvider {
 			continue
 		}
-		_, catalog, err := childProviderCatalog(ctx, c, providerID)
+		_, catalog, _, err := childProviderCatalog(ctx, c, providerID)
 		if err != nil {
 			continue
 		}
@@ -789,6 +961,10 @@ func childTemplateValidator(c agentrunner.RuntimeConfig) func(subagent.Template,
 		// Layer is start metadata. Replay preserves the recorded resolution,
 		// including legacy plans that predate explicit layer attribution.
 		base.Layer = chosen.Layer
+		// Purpose attribution is immutable start metadata. Never re-read
+		// current purpose settings to validate a recorded child.
+		base.PurposeID, base.PurposeRevision, base.PurposeChoice = chosen.PurposeID, chosen.PurposeRevision, chosen.PurposeChoice
+		base.PurposeMaxActive, base.PurposeMaxPerParent = chosen.PurposeMaxActive, chosen.PurposeMaxPerParent
 		// A start on the sub-agents' model binds the lead's workers too.
 		if len(base.Subagents) > 0 && len(chosen.Subagents) == len(base.Subagents) {
 			workers := maps.Clone(base.Subagents)

@@ -70,8 +70,17 @@ func (s *Store) archivedRecord(e ArchiveEntry, end ArchivedAnalysisEnd) (string,
 	if ok, err := s.archivedOnly(e); !ok || err != nil {
 		return "", nil, false, err
 	}
-	path, info, err := statArchive(s.archivedRecordPath(e))
+	base := s.archivedRecordPath(e)
+	path, info, err := statArchive(base)
 	if errors.Is(err, fs.ErrNotExist) {
+		// Derived summaries remain usable while the verified transcript is offline.
+		// Pin the small local manifest, never interpret it as transcript bytes.
+		if ref, x := readCold(base, e.ChildID); x == nil && ref.Parent == e.ParentID && !ref.Verified.IsZero() && ref.End.Equal(end) {
+			marker, x := os.Stat(base + ".cold.json")
+			if x == nil {
+				return base, marker, true, nil
+			}
+		}
 		return "", nil, false, nil
 	}
 	if err != nil {

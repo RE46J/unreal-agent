@@ -8,6 +8,12 @@ import (
 )
 
 func Login(provider string) string {
+	if strings.HasPrefix(provider, "compat-") || provider == "openai" || provider == "claude-api" {
+		return "/login の API キー設定"
+	}
+	if provider == "github-copilot" {
+		return "copilot を起動して /login"
+	}
 	if strings.HasPrefix(provider, "claude") {
 		return "claude を起動して /login"
 	}
@@ -46,6 +52,8 @@ func failure(code, detail, provider string, live bool) string {
 		return strings.TrimPrefix(detail, "fast_unsupported: ")
 	case strings.Contains(text, buildfeatures.OpenCodeGoDisabledCode):
 		return buildfeatures.OpenCodeGoDisabledMessage
+	case Authentication(code, detail) && (strings.HasPrefix(provider, "compat-") || provider == "openai" || provider == "claude-api"):
+		return withAction("API キーが使えません。/login で接続先とキーを確認して ", "/resume してください。", "入力を送り直してください。")
 	case Authentication(code, detail) && provider == "opencode-go":
 		// The key is read for each request, so saving it again needs no restart.
 		return withAction("API キーが使えません。/login の手順で保存し直してから ", "/resume するか、/model で切り替えてください。", "入力を送り直すか、/model で切り替えてください。")
@@ -57,6 +65,12 @@ func failure(code, detail, provider string, live bool) string {
 		return "OpenCode Go のモデル一覧を読み取れません。通信を確認し、/model refresh を実行してください。"
 	case strings.Contains(text, "catalog_unavailable"):
 		return "モデル一覧を読み取れません。CLI の起動・ログイン状態を確認し、/model refresh を実行してください。"
+	case strings.Contains(text, "invalid_model"), strings.Contains(text, "model_not_found"):
+		return withAction("指定のモデルが見つかりません。/model refresh で一覧を更新し、利用できるモデルを選んで ", "/resume してください。", "入力を送り直してください。")
+	case strings.Contains(text, "unsupported_effort"):
+		return "このモデルは指定の推論強度に対応していません。/model で強度を選び直してください。"
+	case strings.Contains(text, "status=502"), strings.Contains(text, "status=503"), strings.Contains(text, "status=504"):
+		return withAction("接続先で一時的な障害が発生しました。時間をおいて ", "/resume してください。", "入力を送り直してください。")
 	case strings.Contains(text, "disconnected"), strings.Contains(text, "transport_failed"):
 		return "接続が切れました。自動で再接続します。"
 	case strings.Contains(text, "writer_owned"):
@@ -69,7 +83,7 @@ func failure(code, detail, provider string, live bool) string {
 		return "モデルを変更できませんでした。/model を開き直して選んでください。"
 	case strings.Contains(text, "tools unsupported"), strings.Contains(text, "text-only"):
 		return withAction("この接続先ではツールを使えません。/model で切り替えて ", "/resume してください。", "入力を送り直してください。")
-	case strings.Contains(text, "forbidden"):
+	case strings.Contains(text, "forbidden"), strings.Contains(text, "status=403"):
 		return withAction("このモデルを利用できません。/model で別のモデルを選んで ", "/resume してください。", "入力を送り直してください。")
 	case strings.Contains(text, "permission"):
 		return withAction("操作が許可されませんでした。/permissions を確認するか、/model で切り替えて ", "/resume してください。", "入力を送り直してください。")

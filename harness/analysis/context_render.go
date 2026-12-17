@@ -309,6 +309,7 @@ func buildGroupColumns(strategy string, window bool) []contextColumn {
 	for _, phase := range []struct{ key, name string }{{"first", "First request"}, {"within", "Within window"}} {
 		for _, c := range []contextColumn{
 			{"requests", "requests", ""}, {"input", "total input", " tokens"},
+			{"nonread", "input minus cache reads (includes writes)", " tokens"}, {"output", "output", " tokens"},
 			{"cache_read", "cache read", " tokens"}, {"cache_write", "cache write", " tokens"}, {"uncached", "uncached input", " tokens"},
 			{"usd_uncached", "list price uncached", " USD"}, {"usd_read", "list price cache read", " USD"},
 			{"usd_write", "list price cache write", " USD"}, {"usd_output", "list price output", " USD"}, {"usd_total", "list price total", " USD"},
@@ -316,6 +317,7 @@ func buildGroupColumns(strategy string, window bool) []contextColumn {
 			columns = append(columns, contextColumn{phase.key + "_" + c.key, phase.name + " " + c.name, c.unit})
 		}
 	}
+	columns = append(columns, contextColumn{"first_hit_percent", "First-request cache hit ratio", "%"}, contextColumn{"nonread", "Input minus cache reads", " tokens"}, contextColumn{"nonread_per_request", "Input minus cache reads per measured request", " tokens"})
 	columns = append(columns, contextColumn{"within_hit_percent", "Within-window cache hit ratio", "%"})
 	columns = append(columns, recordColumns...)
 	for _, command := range stateCommands {

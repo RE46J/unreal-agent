@@ -27,14 +27,22 @@ type childBrief struct {
 }
 
 type childPlan struct {
+	WorkID                                            string
 	Rework                                            uint64
 	Action, ParentID, Template, Handle, Text, Request string
 	Allow                                             bool
-	Configuration                                     *struct{ Runtime jsontext.Value }
-	Brief                                             childBrief
+	Configuration                                     *struct {
+		Runtime   jsontext.Value
+		PurposeID string
+	}
+	Brief childBrief
 }
 
 type childHandle struct {
+	Check *struct {
+		Passed bool
+		NotRun string
+	}
 	Version       uint32
 	Brief         *struct{ Fields childBrief }
 	Finish        *sessionstore.FinishRecord
@@ -127,7 +135,9 @@ func (o *contextObserver) child(handle string, p childPlan) contextstate.Child {
 
 func newContextChild(handle string, p childPlan) contextstate.Child {
 	child := contextstate.Child{Handle: handle, Template: p.Template, State: contextstate.ChildRunning}
+	child.WorkID = p.WorkID
 	if p.Configuration != nil {
+		child.PurposeID = p.Configuration.PurposeID
 		if selection := sessionstore.SelectionFromConfiguration(p.Configuration.Runtime); selection != nil {
 			child.Model, child.Effort = selection.Model, string(selection.Effort)
 		}
@@ -300,6 +310,10 @@ func (o *contextObserver) operationIntent(op operation.Operation) {
 		}
 		child := newContextChild(p.Handle, start)
 		child.Rework, child.LastEvent = p.Rework, o.source
+		child.Attempt = string(op.ID)
+		if p.WorkID != "" {
+			child.WorkID = p.WorkID
+		}
 		delete(o.facts.PendingReports, operation.ID(p.Handle))
 		delete(o.facts.DeferredReports, operation.ID(p.Handle))
 		delete(o.facts.OfferedReports, operation.ID(p.Handle))
@@ -427,6 +441,19 @@ func (o *contextObserver) childCheckpoint(op operation.Operation, previous opera
 	}
 	child := o.child(handle, p)
 	child.Rework = p.Rework
+	if p.Action == "continue" {
+		child.Attempt = string(op.ID)
+	}
+	if check := wire.Check; check != nil {
+		switch {
+		case check.NotRun != "":
+			child.Check = "not_run"
+		case check.Passed:
+			child.Check = "passed"
+		default:
+			child.Check = "failed"
+		}
+	}
 	if wire.Brief != nil {
 		task := p.Text
 		if p.Action == "continue" {

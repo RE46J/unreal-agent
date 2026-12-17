@@ -891,20 +891,42 @@ class CommonSnapshotTests(unittest.TestCase):
             self.assertIn("共通開発キット", result.stdout)
         self.assertFalse((self.home / ".local/state/unreal-agent-common").exists())
 
-    def test_final_wrong_os_arch_glibc_and_loader_refused(self):
-        shims = self.root / "shims"; shims.mkdir()
-        self.env["PATH"] = str(shims) + ":/usr/bin:/bin"
-        cases = (("uname", "echo Darwin"),
-                 ("uname", 'if [ "$1" = -s ]; then echo Linux; else echo aarch64; fi'),
-                 ("getconf", "echo 'glibc 2.1'"),
-                 ("ldd", "echo 'libc.so.6 => not found'; exit 1"))
+    def test_final_kit_refuses_unusable_binaries_before_activating_commands(self):
+        # The doctor runs each packaged executable directly. Simulate errors
+        # at that boundary, including a failed load and a missing help marker.
+        cases = (("unreal", "#!/missing/unreal-test-loader\n"),
+                 ("unreal-agent", "#!/bin/sh\necho 'Exec format error' >&2\nexit 1\n"),
+                 ("unreal-agent-runner", "#!/bin/sh\necho 'GLIBC version not found' >&2\nexit 127\n"),
+                 ("unreal-agent-auth", "#!/bin/sh\necho 'libc.so.6 not found' >&2\nexit 126\n"))
         for name, body in cases:
-            with self.subTest(name=name, body=body):
-                p = shims / name; p.write_text("#!/bin/sh\n" + body + "\n"); p.chmod(0o700)
-                result = self.run_script("install.sh")
+            with self.subTest(binary=name):
+                case = self.root / name
+                case.mkdir()
+                package = shutil.copytree(self.package, case / "kit")
+                (package / name).write_text(body)
+                home = case / "home"
+                home.mkdir(mode=0o700)
+
+                def run(script, *args):
+                    return subprocess.run(["bash", str(package / script), *args],
+                                          env=dict(self.env, HOME=str(home)),
+                                          capture_output=True, text=True, timeout=120)
+
+                diagnostic = name + ": non-inference CLI check failed"
+                result = run("doctor.sh", "--preflight")
                 self.assertNotEqual(result.returncode, 0)
-                self.assertFalse((self.home / ".local").exists())
-                p.unlink()  # Only a deliberately invalid disposable fixture.
+                self.assertIn(diagnostic, result.stderr)
+                self.assertFalse((home / ".local").exists())
+                result = run("install.sh")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertNotIn("INSTALLED:", result.stdout)
+                result = run("development.sh", "--disable-codex", "--disable-claude")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("common_install_failed", result.stderr + result.stdout)
+                for command in ("unreal", "unreal-agent"):
+                    self.assertFalse((home / ".local/bin" / command).exists())
+                self.assertFalse(common.settings_path(home).exists())
 
 
 if __name__ == "__main__": unittest.main()

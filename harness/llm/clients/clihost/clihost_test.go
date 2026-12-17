@@ -156,3 +156,25 @@ func TestDroppedReadsTheHomeDirectory(t *testing.T) {
 		t.Error("Dropped read a file outside the drop folder")
 	}
 }
+
+func TestPurposeDiscoveryFollowsHostAndSession(t *testing.T) {
+	s := SubagentCLI{Binary: cli, Templates: []string{"worker-medium"}, SettingsCommand: cli}
+	if strings.Contains(Prompt(s, ""), "subagent purposes") {
+		t.Fatal("legacy prompt unexpectedly advertised purpose support")
+	}
+	s.PurposeCommand = cli
+	s.Available = func(context.Context) bool { return false }
+	turn := s.ForTurn(t.Context(), "root")
+	if turn.Binary != "" {
+		t.Fatal("unavailable default route advertised")
+	}
+	prompt := Prompt(turn, "")
+	for _, want := range []string{cli + " subagent purposes", "--purpose-id ID", "--work-id ID"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("missing %s", want)
+		}
+	}
+	if strings.Contains(Prompt(s.ForTurn(t.Context(), ""), ""), "subagent purposes") {
+		t.Fatal("a request outside a Session advertised children")
+	}
+}

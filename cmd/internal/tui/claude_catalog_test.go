@@ -104,13 +104,10 @@ func TestClaudeModelRefreshAndNoEffortConfirmationRemainLocalUntilCommit(t *test
 	}
 	waitFor(t, func() bool { return strings.Contains(out.text(), "No effort model") })
 	keys <- Key{Name: "enter"}
-	waitFor(t, func() bool { return strings.Contains(out.text(), "No effort parameter") })
-	select {
-	case <-selection:
-		t.Fatal("model stage committed selection")
-	default:
+	// An explicitly unsupported effort parameter is omitted on the model choice.
+	if strings.Contains(out.text(), "No effort parameter") {
+		t.Fatal("forced a meaningless confirmation")
 	}
-	keys <- Key{Name: "enter"}
 	select {
 	case choice := <-selection:
 		if choice.Model != "no-effort" || choice.Effort != "" || choice.Validate() != nil {

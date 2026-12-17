@@ -109,8 +109,8 @@ func TestAttentionBandPriorityCountAndZeroRows(t *testing.T) {
 			t.Fatalf("attention=%q, want %q", plainRows(got), want)
 		}
 		f := RenderFrame(s, u, 160, 40)
-		if f.Lines[35] != want || !strings.Contains(f.Lines[36], "^D detach") || f.ConversationHeight != base.ConversationHeight-1 || f.CursorY != base.CursorY {
-			t.Fatal("band is not one row above keybar", frameText(f))
+		if f.Lines[36] != want || !strings.HasPrefix(f.Lines[37], "─") || f.ConversationHeight != base.ConversationHeight-1 || f.CursorY != base.CursorY {
+			t.Fatal("band is not one row above separator", frameText(f))
 		}
 	}
 	check("[▲ 要確認  F の失敗を判断してください  ↑ 会話で確認]", bandWarn)
@@ -186,32 +186,32 @@ func TestGaugeContextRateColorsAndOmission(t *testing.T) {
 	s.LastGeneration.Tokens.Output = 138
 	s.LastGeneration.Source = "client_clock"
 	s.Selection.ContextWindow = 1_000_000
-	s.CacheTotal = viewer.Usage{Known: true, Input: 100, CachedInput: 98}
+	s.Replies.Input, s.Replies.Read = 100, 98
 	u.Parent = &viewer.Row{Usage: viewer.Usage{Known: true, Input: 144_400_000, Output: 738_800}}
 	for _, rate := range []int64{0, 23, 46, 69, 92, 115, 138, 138} {
 		stats := *s.LastGeneration
 		stats.Tokens.Output = rate
 		s.SpeedHistory = append(s.SpeedHistory, stats)
 	}
-	context := "コンテキスト ▕█████░░░░░░░▏394k (39%)"
+	context := "コンテキスト ▕█████░░░░░░░▏394k/1m"
 	speed := "速度 ▁▂▃▄▅▆▇▇ ~69.0 tok/s"
-	cache := "キャッシュ ▕██████████▏98.00%"
+	cache := "キャッシュヒット ▕██████████▏98.00%"
 	for _, want := range []string{
-		context + " · " + speed + " · " + cache,
-		context + " · " + speed,
-		context + " · 速度 ~69.0 tok/s",
-		"コンテキスト 394k (39%) · 速度 ~69.0 tok/s",
+		cache + " · " + speed + " · " + context,
+		cache + " · 速度 ~69.0 tok/s · " + context,
+		"キャッシュヒット 98.00% · 速度 ~69.0 tok/s · " + context,
+		"キャッシュヒット 98.00% · 速度 ~69.0 tok/s · コンテキスト 394k/1m",
 	} {
 		if got := statisticsBar(s, u, layout{width: textLine(want, normal).width()}).plain(); got != want {
 			t.Fatalf("gauge got %q, want %q", got, want)
 		}
 	}
-	if got := statisticsBar(s, u, layout{width: 300}).plain(); strings.Contains(got, "累計") || got != context+" · "+speed+" · "+cache {
+	if got := statisticsBar(s, u, layout{width: 300}).plain(); strings.Contains(got, "累計") || got != cache+" · "+speed+" · "+context {
 		t.Fatal("wide gauge must omit totals", got)
 	}
 	s.Selection.ContextWindow = 0
 	got := statisticsBar(s, u, layout{width: 200}).plain()
-	if !strings.HasPrefix(got, "コンテキスト 394k · ") {
+	if !strings.HasSuffix(got, " · コンテキスト 394k") {
 		t.Fatal("unknown context window fabricated a bar/percentage", got)
 	}
 	s.LastGeneration.Source = "provider_api"
@@ -219,6 +219,7 @@ func TestGaugeContextRateColorsAndOmission(t *testing.T) {
 	if strings.Contains(got, "~") || !strings.Contains(got, "69.0 tok/s") {
 		t.Fatal("API speed marked estimated", got)
 	}
+	s.Replies.Input = 0
 	for _, tc := range []struct {
 		input int64
 		role  colorRole
@@ -246,13 +247,13 @@ func TestGaugeUsesLastContextAndSummedCacheUsage(t *testing.T) {
 	s.LastGeneration.Tokens.Input = 700_000
 	s.LastGeneration.ContextTokens, s.LastGeneration.ContextKnown = 394_000, true
 	s.Selection.ContextWindow = 1_000_000
-	s.CacheTotal = viewer.Usage{Known: true, Input: 700_000, CachedInput: 350_000}
+	s.Replies.Input, s.Replies.Read = 700_000, 350_000
 	for _, progress := range []bool{false, true} {
 		if progress {
 			s.Progress = &host.Progress{Mode: "streaming", Statistics: s.LastGeneration}
 		}
 		got := statisticsBar(s, u, layout{width: 160}).plain()
-		if !strings.Contains(got, "コンテキスト ▕█████░░░░░░░▏394k (39%)") || !strings.Contains(got, "50.00%") || strings.Contains(got, "700k") {
+		if !strings.Contains(got, "コンテキスト ▕█████░░░░░░░▏394k/1m") || !strings.Contains(got, "50.00%") || strings.Contains(got, "700k") {
 			t.Fatal("context must use the last call; cache keeps summed usage", got)
 		}
 	}
@@ -301,7 +302,7 @@ func TestGenerationHistoryEightSamplesReplayAndWaits(t *testing.T) {
 	if after := statisticsBar(s, u, makeLayout(160, 40)).plain(); after != before {
 		t.Fatal("wait changed speed", before, after)
 	}
-	// Streaming measurements update the provisional last bar without appending
+	// Streaming measurements never replace a bar or append
 	// a sample on every progress event.
 	m.setProgress(&host.Progress{Epoch: 1, Mode: "streaming", Statistics: s.LastGeneration})
 	if len(m.Snapshot().SpeedHistory) != 8 || generationBars(m.Snapshot(), u.Theme).width() != 9 {

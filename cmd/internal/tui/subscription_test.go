@@ -119,6 +119,17 @@ func TestSubscriptionUsageAcrossSessionTree(t *testing.T) {
 	if moved, err := store.ArchiveChild(t.Context(), localfile.ArchiveEntry{ChildID: archived, ParentID: f.Lead, OperationID: "qwen-archived", Status: operation.StatusCompleted}); err != nil || !moved {
 		t.Fatal(moved, err)
 	}
+	// This settled fixture simulates two live writers below. Hold the
+	// same leases as a real Host so the parent cannot archive/compress a log
+	// between locating it and appending a fresh observation. The archived
+	// qwen worker above still exercises the read-only archive path.
+	for _, id := range []session.ID{f.Lead, f.Workers["flash-first"]} {
+		lease, err := store.AcquireWriter(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer lease.Close()
+	}
 	h, err := host.New(t.Context(), host.Config{Directory: dir, Build: func(ctx context.Context, _ session.ID) (host.Runtime, error) {
 		return host.Runtime{Builder: contextbuilder.NewBuilder(), LLM: archiveAnalysisModel{}, Tools: tool.NewRegistry(tool.StaticTranslators{}), Operations: operation.NewLocalOperationManager(ctx)}, nil
 	}})
@@ -164,12 +175,12 @@ func TestSubscriptionUsageAcrossSessionTree(t *testing.T) {
 		u.Viewer = panel.Snapshot(u.Now)
 		return len(u.Viewer.SubscriptionUsage) == 3
 	})
-	bar := statisticsBar(m.Snapshot(), u, makeLayout(160, 40)).plain()
+	bar := usagePanelText(m.Snapshot(), u, makeLayout(160, 40)).plain()
 	// Freeze display time and compare the entire footer, not a set of
 	// substrings, against the former full-replay breadth-first path.
 	oldUI := u
 	oldUI.Viewer.SubscriptionUsage = replaySubscriptionForFooter(t, owner, dir)
-	if want := statisticsBar(m.Snapshot(), oldUI, makeLayout(160, 40)).plain(); bar != want {
+	if want := usagePanelText(m.Snapshot(), oldUI, makeLayout(160, 40)).plain(); bar != want {
 		t.Fatalf("projected vs full-replay footer:\nnew: %s\nold: %s", bar, want)
 	}
 	for _, want := range []string{"ChatGPT 週 残り26%", "5h 残り100%", "Claude 5h 残り29%", "週 残り69%"} {
@@ -246,7 +257,7 @@ func TestSubscriptionUsageAcrossSessionTree(t *testing.T) {
 	appendUsage(f.Lead, "claude", llm.SubscriptionUsage{Window: "seven_day", Status: "allowed_warning", UsedPercent: new(32.0), ResetsAt: weekReset})
 	waitFor(t, func() bool {
 		u.Viewer = panel.Snapshot(u.Now)
-		return strings.Contains(statisticsBar(m.Snapshot(), u, makeLayout(160, 40)).plain(), "週 残り68%")
+		return strings.Contains(usagePanelText(m.Snapshot(), u, makeLayout(160, 40)).plain(), "週 残り68%")
 	})
 	report = m.Analysis(u.Now, u.Viewer.Rows, u.Viewer.SubscriptionUsage)
 	if lines := strings.Join(analysis.Lines(report, analysis.SubscriptionUsageView, true), "\n"); !strings.Contains(lines, "Claude seven_day / 68% left / used 32%") {
@@ -257,7 +268,7 @@ func TestSubscriptionUsageAcrossSessionTree(t *testing.T) {
 		t.Helper()
 		waitFor(t, func() bool {
 			u.Viewer = panel.Snapshot(u.Now)
-			return strings.Contains(statisticsBar(m.Snapshot(), u, makeLayout(160, 40)).plain(), "週 "+label)
+			return strings.Contains(usagePanelText(m.Snapshot(), u, makeLayout(160, 40)).plain(), "週 "+label)
 		})
 	}
 	checkStaleWeekly := func(status string) {
@@ -424,7 +435,7 @@ func TestSubscriptionResponseRecoveryUsesRecordedRuntime(t *testing.T) {
 		AdapterError: true, Response: llm.Response{Stop: llm.StopComplete},
 	})
 	u := UIState{Now: now.Add(time.Minute), Theme: Theme{Plain: true}}
-	footer := func() string { return statisticsBar(m.Snapshot(), u, makeLayout(160, 40)).plain() }
+	footer := func() string { return usagePanelText(m.Snapshot(), u, makeLayout(160, 40)).plain() }
 	if got := footer(); !strings.Contains(got, "週 残り1%") {
 		t.Fatal("an unrelated response cleared the percentage", got)
 	}
@@ -451,23 +462,31 @@ func TestSubscriptionFooterWidthAndReset(t *testing.T) {
 		f := RenderFrame(s, u, width, 24)
 		bounds(t, f, width, 24)
 		bar := f.Lines[len(f.Lines)-1]
-		if width >= 80 && (!strings.Contains(bar, "ChatGPT 週 残り26%") || !strings.Contains(bar, "Claude 5h 残り29%")) {
-			t.Fatal("room for both providers", width, bar)
+		if strings.Contains(bar, "残り") || strings.Contains(bar, "ChatGPT") || strings.Contains(bar, "Claude") {
+			t.Fatal("allowance leaked into footer", width, bar)
 		}
-		if width == 44 && (!strings.Contains(bar, "10.0 tok/s") || strings.Contains(bar, "ChatGPT") || strings.Contains(bar, "Claude")) {
-			t.Fatal("narrow footer did not drop complete subscription windows", bar)
+		if width >= 44 && !strings.Contains(bar, "10.0 tok/s") {
+			t.Fatal("narrow screen lost speed", bar)
 		}
-		// Only what is left is shown; reset clocks stay in the analysis view.
-		if width == 160 && (strings.Contains(bar, "(11/24 20:50)") || strings.Contains(bar, "(00:50)") || !strings.Contains(bar, "週 残り69%")) {
-			t.Fatal("reset times shown or weekly observation missing", bar)
+		panel := usagePanelText(s, u, makeLayout(width, 24)).plain()
+		if width >= 80 && (!strings.Contains(panel, "ChatGPT 週 残り26%") || !strings.Contains(panel, "Claude 5h 残り29%") || !strings.Contains(panel, "週 残り69%")) {
+			t.Fatal("usage panel missed provider", width, panel)
 		}
 	}
+	if deadline := nextRender(s, u, ViewChat); !deadline.IsZero() {
+		t.Fatal("hidden allowances woke idle display", deadline)
+	}
+	u.Sheet = &Sheet{usage: true}
 	if deadline := nextRender(s, u, ViewChat); !deadline.Equal(reset) {
-		t.Fatal("idle footer does not schedule reset", deadline)
+		t.Fatal("usage panel does not schedule reset", deadline)
 	}
 	u.Now = reset
 	f := RenderFrame(s, u, 160, 24)
-	if bar := f.Lines[len(f.Lines)-1]; strings.Contains(bar, "残り29%") || !strings.Contains(bar, "Claude 週 残り69%") || !strings.Contains(bar, "ChatGPT 週 残り26%") {
-		t.Fatal("cached footer kept a window at its reset", bar)
+	if bar := frameText(f); strings.Contains(bar, "残り29%") || !strings.Contains(bar, "Claude 週 残り69%") || !strings.Contains(bar, "ChatGPT 週 残り26%") {
+		t.Fatal("usage sheet kept a window at its reset", bar)
 	}
+}
+
+func usagePanelText(s Snapshot, u UIState, l layout) line {
+	return textLine(strings.Join(usageSheet(s, u, l.main, 0).Lines, " "), normal)
 }

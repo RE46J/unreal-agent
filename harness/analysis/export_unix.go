@@ -19,6 +19,8 @@ func Export(ctx context.Context, dir, format string, r Report) (string, error) {
 	ext := "json"
 	if strings.EqualFold(format, "markdown") {
 		ext = "md"
+	} else if strings.EqualFold(format, "csv") {
+		ext = "csv"
 	}
 	return privateexport.Write(ctx, dir, "analysis", ext, data)
 }

@@ -81,7 +81,11 @@ type Descriptor struct {
 	// catalog, and resolves the selected effort through that catalog.
 	CatalogModels bool
 }
-type Registry struct{ entries map[string]Descriptor }
+type Registry struct {
+	entries    map[string]Descriptor
+	compatible bool
+	additions  CompatibleModels
+}
 
 // WithModel extends a registered adapter's read-only catalog while retaining
 // its factory, authentication contract and capabilities. It registers no new
@@ -90,11 +94,11 @@ func (r *Registry) WithModel(s Selection) (*Registry, error) {
 	if err := buildfeatures.CheckProvider(s.Provider); err != nil {
 		return nil, err
 	}
-	d, ok := r.entries[s.Provider]
+	d, ok := r.descriptor(s)
 	if !ok {
 		return nil, &Error{Code: "provider_unregistered"}
 	}
-	copy := &Registry{entries: make(map[string]Descriptor, len(r.entries))}
+	copy := &Registry{compatible: r.compatible, additions: r.additions, entries: make(map[string]Descriptor, len(r.entries))}
 	for id, v := range r.entries {
 		copy.entries[id] = v
 	}
@@ -151,7 +155,7 @@ func (r *Registry) Resolve(s Selection) (Selection, error) {
 	if err := buildfeatures.CheckProvider(s.Provider); err != nil {
 		return Selection{}, err
 	}
-	d, ok := r.entries[s.Provider]
+	d, ok := r.descriptor(s)
 	if !ok {
 		return Selection{}, &Error{Code: "unsupported_provider"}
 	}
@@ -213,7 +217,7 @@ func (r *Registry) Resolve(s Selection) (Selection, error) {
 	return s, nil
 }
 func (r *Registry) CatalogModels(id string) bool {
-	return r.entries[id].CatalogModels
+	return r.entries[id].CatalogModels || r.compatible && IsCompatible(id)
 }
 
 func (r *Registry) WindowPrompt(id string) llm.WindowPrompt {
@@ -228,12 +232,12 @@ func (r *Registry) RequiresResolver(s Selection) bool {
 // Model metadata can omit optional capabilities; that does not disable tools on
 // an existing tool-capable adapter. Resolve validates model declarations first.
 func (r *Registry) SupportsTools(s Selection) bool {
-	d, ok := r.entries[s.Provider]
+	d, ok := r.descriptor(s)
 	return ok && slices.Contains(d.Capabilities, "tools")
 }
 
 func (r *Registry) SupportsRuntimeTools(c BuildConfig) bool {
-	d, ok := r.entries[c.Selection.Provider]
+	d, ok := r.descriptor(c.Selection)
 	return ok && (r.SupportsTools(c.Selection) || d.ToolCapability != nil && d.ToolCapability(c))
 }
 
@@ -255,8 +259,9 @@ func (r *Registry) Build(c BuildConfig) (Client, Selection, error) {
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	c.HTTPClient = &hc
-	a := &adapter{config: c, factory: r.entries[s.Provider].New, externalAuth: r.entries[s.Provider].ExternalAuth, fullToolBatch: r.entries[s.Provider].FullToolBatch, idleMaintenance: r.entries[s.Provider].IdleMaintenance}
-	if r.entries[s.Provider].LocalProcess {
+	d, _ := r.descriptor(s)
+	a := &adapter{config: c, factory: d.New, externalAuth: d.ExternalAuth, fullToolBatch: d.FullToolBatch, idleMaintenance: d.IdleMaintenance}
+	if d.LocalProcess {
 		a.processes = &processRequests{cancels: make(map[*context.CancelFunc]context.CancelFunc)}
 	}
 	return a, s, nil

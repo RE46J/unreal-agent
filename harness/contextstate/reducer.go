@@ -339,6 +339,18 @@ func (c *Children) rememberChild(row ChildSummary, v Child, why string, source r
 	if v.Title != "" && (v.ended() || row.Title == "") {
 		row.Title = v.Title
 	}
+	if v.Assignment.WorkID != "" {
+		row.WorkID = v.WorkID
+	}
+	if v.PurposeID != "" {
+		row.PurposeID = v.PurposeID
+	}
+	if v.Attempt != "" {
+		row.Attempt = v.Attempt
+	}
+	if v.Check != "" {
+		row.Check = v.Check
+	}
 	if v.Report != "" {
 		row.Report = v.Report
 	}
@@ -347,7 +359,7 @@ func (c *Children) rememberChild(row ChildSummary, v Child, why string, source r
 	} else if row.Accept == "" {
 		row.Accept = AcceptPending
 	}
-	if v.ReviewedBy != "" {
+	if v.ReviewedBy != "" || v.Accept == AcceptAccepted || v.Accept == AcceptRejected {
 		row.ReviewedBy = v.ReviewedBy
 	}
 	if v.LastEvent != "" {

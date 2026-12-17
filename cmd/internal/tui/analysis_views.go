@@ -14,6 +14,7 @@ import (
 )
 
 var analysisLabels = map[string]struct{ ja, enQuestion, jaQuestion string }{
+	"Layers":                       {"メイン統括", "Which main model directed the work and what did the team use?", "メインの交代とチーム全体の利用量は？"},
 	"Overview":                     {"概要", "Is this Session healthy right now?", "このセッションは今、正常に動いているか？"},
 	"Usage":                        {"トークン使用量", "What consumed tokens, and where is waste?", "何がトークンを消費し、どこに無駄があるか？"},
 	analysis.SubscriptionUsageView: {"サブスクリプション利用枠", "When will each allowance run out?", "各利用枠はいつ使い切るか？"},
@@ -96,6 +97,8 @@ func analysisRows(r analysis.Report, target analysisTarget, theme Theme) []line 
 		}
 	case "Errors":
 		p.errors(r, d, complete)
+	case "Layers":
+		p.layers(r, target.layers)
 	case "Turns":
 		p.turns(r)
 	}

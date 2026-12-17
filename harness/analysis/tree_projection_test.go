@@ -25,7 +25,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/internal/testsession"
 )
 
-// These digests were captured from the old all-history reader at f13bc0c,
+// Based on the old all-history reader at f13bc0c, plus per-phase non-read input and output,
 // after fixing ObservedAt to the report clock. Include private dashboard
 // evidence separately because Encode intentionally omits it from export.
 func checkAnalysisGolden(t *testing.T, data TreeData, wantJSON, wantMarkdown, wantDashboard string) {
@@ -78,8 +78,8 @@ func TestProjectedTreeMatchesArchivedWorkerTree(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkAnalysisGolden(t, data,
-		"6c7b9ff433ac4c8c81551ba70beb7dde978ea2f6a859b54df585dbd13db39c39",
-		"e51c5a3464e9f2535275302943303ddd5af3e06f87dad9b390389927244cd875",
+		"0bab12e8b972e65b17fafb8c446fca2310376645d84c280f388793709e86e1f1",
+		"961a9b5fd699094b504c64edccac13d12406169902e6c6767781cfebd32eaeb1",
 		"cac51e545b87dee49901e34d8a2ef4688d6a10c691ab1f47a2d8530a95e22b84")
 }
 
@@ -155,8 +155,8 @@ func TestProjectedTreePreservesPageReceiptTimingAndTimeline(t *testing.T) {
 		return report
 	}
 	first := compare(
-		"c6e3b6868a2ce7bcd51d25d2981fb9ae20b42f48166d39eac9a24dac42cdf500",
-		"b171cc1517dc534b8313da70e5fb620a77c155b3ce7ecf92d80139d8ba386334",
+		"919baa1e0b119ec7d8901885c3515312100f9bd739ac1755561b605115cc5d66",
+		"49d45740235a6293b4b464c5f459b20fbfd9a50a5c398817093e6d5bbf3461ad",
 		"24e47ee08e17d4207d55e31630a07c3b44e81f10010031f831050c5b8575c2a2")
 	if first.Tools.Completed != 1 || first.Tools.Unresolved != 1 || first.Tools.Canceled != 1 || first.Tools.Elapsed.Value != 10*time.Second || !first.Tools.ElapsedPartial {
 		t.Fatalf("page two lost checkpoint-only elapsed or invented a duration: %+v", first.Tools)
@@ -179,8 +179,8 @@ func TestProjectedTreePreservesPageReceiptTimingAndTimeline(t *testing.T) {
 	b = op(b, operation.StatusCompleted)
 	receipt(at(10), "b", []operation.ID{b.ID}) // latest on the previous observation was still ready
 	second := compare(
-		"26f210c0bd00a0f2eada91926c626e8d9cdc84bbd0fa311d433a6b8bf5ad2391",
-		"4d28b5ac8189c5b2e86ca4b95df148a26108ddbc5a840c052b968bc33aac69d3",
+		"599e0b4731df789183f2468f1ce0a69dac2fe38be3f49ab3f6fb5cc15febe66b",
+		"41616094101b00731ee787a19088c682f5f755d7ec0d520f0003f6abc40bcfca",
 		"0c15cd8f0e86e1b03d5138af35769ecfc2d433e0ef409d6fb5f376a4188728b2")
 	if second.Tools.Completed != 2 || !second.Tools.ElapsedPartial || second.Tools.Elapsed.Value != first.Tools.Elapsed.Value {
 		t.Fatalf("checkpoint manufactured receipt timing on first appended page: %+v", second.Tools)

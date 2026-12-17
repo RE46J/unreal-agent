@@ -140,6 +140,16 @@ type openCodeGoChildren struct {
 // that counts the requests it should never get.
 func startOpenCodeGoChildren(t *testing.T, codex, leadRuns bool, codexResponds ...bool) *openCodeGoChildren {
 	t.Helper()
+	h := prepareAPIChildren(t, codex, leadRuns, codexResponds...)
+	storeKey(t, h.store, openCodeGoKey, openCodeGoChildrenKey)
+	h.start(t)
+	return h
+}
+
+// Compatible-service tests reuse the fake transport but do not install or
+// enable the optional OpenCode Go provider.
+func prepareAPIChildren(t *testing.T, codex, leadRuns bool, codexResponds ...bool) *openCodeGoChildren {
+	t.Helper()
 	binary := testCLI(t, true)
 	f := testclaude.New(t)
 	f.Set(t, testclaude.Config{Catalog: hostClaudeCatalog, AgentFinal: "noted"})
@@ -164,9 +174,7 @@ func startOpenCodeGoChildren(t *testing.T, codex, leadRuns bool, codexResponds .
 	calls, auth := fakeCodexSource(t, &cfg, codex, responders...)
 	h := &openCodeGoChildren{gptHost: &gptHost{binary: binary, gpt: gpt, claude: f, environment: testCLIEnvironment(t)}, server: server, codexCalls: calls, cfg: cfg, codexAuth: auth}
 	h.store = filepath.Join(privateCLIDirectory(t), "credentials")
-	storeKey(t, h.store, openCodeGoKey, openCodeGoChildrenKey)
 	h.modelFile = filepath.Join(privateCLIDirectory(t), "subagent-model.json")
-	h.start(t)
 	return h
 }
 

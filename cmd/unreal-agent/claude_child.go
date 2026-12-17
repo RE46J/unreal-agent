@@ -33,6 +33,9 @@ func configureClaudeChildCommands(runtime *agentrunner.RuntimeConfig, c subagent
 	// Session. The Host approves both in every mode, as it does the native
 	// State and Record tools of the other children.
 	cli.ChildCommand = cli.ContextCommand
+	if runtime.ChildPurposes != nil {
+		cli.PurposeCommand = cli.Binary
+	}
 	if len(c.Subagents) > 0 && modelFile != "" {
 		scope := subagentModelScope{defaultFile: modelFile, sessionDirectory: c.SessionDirectory, parent: c.ParentID}
 		cli.Roles = subagentRoles(*runtime, scope, c.Subagents)

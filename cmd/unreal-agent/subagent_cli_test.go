@@ -43,6 +43,7 @@ type fakeGPT struct {
 	workerModels, workerTiers []string
 	collectorEfforts          []string
 	leadChildTemplate         string
+	leadChildPurpose          string
 	leadChildRuntime          *subagent.RuntimeRequest
 	leadChildOverride         *subagent.RuntimeRequest
 	leadLastInput             string
@@ -133,6 +134,8 @@ func (g *fakeGPT) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			output = call("lead-bash", "Bash", map[string]string{"command": "printf lead > " + g.leadMarker})
 		case !g.routingOnly && !calls["lead-start-lead"]:
 			output = call("lead-start-lead", "SubagentStart", map[string]string{"template": "lead", "task": "another lead"})
+		case g.leadChildPurpose != "" && !calls["list-purposes"]:
+			output = call("list-purposes", "SubagentStart", map[string]string{"action": "purposes", "template": "*"})
 		case !calls["lead-start-worker"]:
 			g.refusedLead = strings.Contains(all, "Unknown child template")
 			template := g.leadChildTemplate
@@ -140,6 +143,10 @@ func (g *fakeGPT) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				template = "worker-high"
 			}
 			args := map[string]any{"template": template, "task": "printf worker > " + g.workerMarker}
+			if g.leadChildPurpose != "" {
+				args["purpose_id"] = g.leadChildPurpose
+				args["work_id"] = "nested-test"
+			}
 			if g.leadChildRuntime != nil {
 				args["runtime"] = g.leadChildRuntime
 				args["brief"] = subagent.BriefFields{Title: "Check delegation"}

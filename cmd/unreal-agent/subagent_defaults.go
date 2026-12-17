@@ -147,6 +147,9 @@ func defaultSubagents(config serveConfiguration, chosen subagentModel, roleSetti
 			// (childRuntimeResolver).
 			model = chosen.Model
 		}
+		if provider.IsCompatible(selection.Provider) {
+			model, effort = selection.Model.ID, ""
+		}
 		selection.Model.ID = model
 		return agentrunner.RuntimeIdentity{Version: 1, Provider: selection, Profile: profile.Default(), Workspace: config.Runtime.Workspace, SystemPrompt: prompt, ReasoningEffort: effort, Claude: claude, Copilot: copilot}
 	}

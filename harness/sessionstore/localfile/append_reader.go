@@ -82,6 +82,9 @@ func (s *Store) statRecord(id session.ID, archived string) (os.FileInfo, error) 
 	info, err := os.Stat(s.sessionPath(id))
 	if errors.Is(err, fs.ErrNotExist) && archived != "" {
 		_, info, err = statArchive(archived)
+		if errors.Is(err, fs.ErrNotExist) {
+			info, err = os.Stat(archived + ".cold.json")
+		}
 	}
 	return info, err
 }

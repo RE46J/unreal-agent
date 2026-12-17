@@ -14,7 +14,6 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
-	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
 
 func TestLoginShowsSubscriptionInstructionsWithoutRequestingKeys(t *testing.T) {
@@ -176,9 +175,10 @@ func TestFailedTurnIsVisibleWhileSessionKeepsRunning(t *testing.T) {
 
 func TestCacheGaugeKeepsTwoDecimalPlaces(t *testing.T) {
 	s, u := idleSnapshot(), plainUI()
-	s.CacheTotal = viewer.Usage{Known: true, Input: 10000, CachedInput: 9837}
+	s = statsFixture("openai-codex")
+	s.Replies.Input, s.Replies.Read = 10000, 9837
 	text := statisticsBar(s, u, makeLayout(160, 40)).plain()
-	if !strings.Contains(text, "キャッシュ ▕██████████▏98.37%") || strings.Contains(text, "cache ") {
+	if !strings.Contains(text, "キャッシュヒット ▕██████████▏98.37%") || strings.Contains(text, "cache ") {
 		t.Fatal(text)
 	}
 }

@@ -20,6 +20,7 @@ type subagentModelScope struct {
 	defaultFile      string
 	sessionDirectory string
 	parent           session.ID
+	parentPurpose    string
 }
 
 var errReadSubagentModels = errors.New("read subagent models")

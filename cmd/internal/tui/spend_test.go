@@ -48,17 +48,21 @@ func TestReportedChargesAndBudgetOverrunInAnalysis(t *testing.T) {
 	}
 }
 
-func TestFooterShowsSpendAfterAllowanceWhenSpacePermits(t *testing.T) {
+func TestUsageShowsSpendAndAllowanceEvenOnNarrowScreens(t *testing.T) {
 	now := time.Now()
 	s := Snapshot{SubscriptionUsage: llm.SubscriptionObservations{{Provider: "openai-codex", ObservedAt: now,
 		SubscriptionUsage: llm.SubscriptionUsage{Window: "primary", ResetsAt: now.Add(time.Hour), UsedPercent: new(13.0), WindowMinutes: new(int64(300))}}}}
 	u := UIState{Now: now, Spend: []ledgerusage.Spend{{Provider: "opencode-go", Currency: "USD", Today: new(87.8), Hourly: new(6.1)}}}
-	wide := statisticsBar(s, u, makeLayout(190, 24)).plain()
+	footer := statisticsBar(s, u, makeLayout(190, 24)).plain()
+	if strings.Contains(footer, "ChatGPT") || strings.Contains(footer, "$87.8") {
+		t.Fatal(footer)
+	}
+	wide := usagePanelText(s, u, makeLayout(190, 24)).plain()
 	if !strings.Contains(wide, "ChatGPT") || !strings.Contains(wide, "OpenCode Go 今日 $87.8 · $6.1/h") {
 		t.Fatal(wide)
 	}
-	narrow := statisticsBar(s, u, makeLayout(75, 24)).plain()
-	if !strings.Contains(narrow, "ChatGPT") || strings.Contains(narrow, "OpenCode Go") {
+	narrow := usagePanelText(s, u, makeLayout(75, 24)).plain()
+	if !strings.Contains(narrow, "ChatGPT") || !strings.Contains(narrow, "OpenCode Go") {
 		t.Fatal(narrow)
 	}
 }
@@ -112,6 +116,12 @@ func TestRunSpendPollingIsSeparateFromExplicitAnalyze(t *testing.T) {
 		}()
 		const footer = "OpenCode Go 今日 $87.8"
 		synctest.Wait()
+		if calls, _ := reads(); len(calls) != 0 || strings.Contains(out.text(), footer) {
+			t.Fatal("charges shown when panel closed", out.text())
+		}
+		keys <- Key{Text: "/usage"}
+		keys <- Key{Name: "enter"}
+		synctest.Wait()
 		spendReads, usageReads := reads()
 		if len(spendReads) != 1 || spendReads[0] != 0 || len(usageReads) != 0 || !strings.Contains(out.text(), footer) {
 			t.Fatalf("startup: Spend=%v Usage=%v\n%s", spendReads, usageReads, out.text())
@@ -133,6 +143,13 @@ func TestRunSpendPollingIsSeparateFromExplicitAnalyze(t *testing.T) {
 		spendReads, usageReads = reads()
 		if len(spendReads) != 3 || spendReads[2] != 30*time.Second || len(usageReads) != 0 || strings.Contains(out.text(), footer) {
 			t.Fatalf("successful empty poll should clear the footer: Spend=%v Usage=%v\n%s", spendReads, usageReads, out.text())
+		}
+		keys <- Key{Name: "escape"}
+		synctest.Wait()
+		time.Sleep(16 * time.Second)
+		synctest.Wait()
+		if calls, _ := reads(); len(calls) != 3 {
+			t.Fatalf("closed /usage kept polling: %v", calls)
 		}
 		keys <- Key{Text: "/analyze"}
 		keys <- Key{Name: "enter"}

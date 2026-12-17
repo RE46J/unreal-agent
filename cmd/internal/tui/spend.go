@@ -12,6 +12,13 @@ import (
 	ledgerusage "github.com/unreallabsai/unreal-agent/harness/usage"
 )
 
+func startSpendWatch(parent context.Context, load func(context.Context) ([]ledgerusage.Spend, error)) (chan []ledgerusage.Spend, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	updates := make(chan []ledgerusage.Spend, 1)
+	go watchSpend(ctx, load, updates)
+	return updates, cancel
+}
+
 func watchSpend(ctx context.Context, load func(context.Context) ([]ledgerusage.Spend, error), updates chan<- []ledgerusage.Spend) {
 	tick := time.NewTicker(15 * time.Second)
 	defer tick.Stop()

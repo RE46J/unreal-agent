@@ -45,7 +45,9 @@ const subagentUsage = `usage: unreal-agent subagent COMMAND
   model set --role ROLE --provider ID --model ID [--effort LEVEL] [--fast on|off] [--all-sessions]
   model set --role ROLE --fast on|off [--all-sessions]
                                          save settings for the calling Session
-  start [--template lead] [--provider ID] [--model ID] [--effort LEVEL] [--task TEXT]
+  purposes                               list available purposes for this caller
+  start [--purpose-id ID] [--work-id ID] [--template NAME]
+        [--provider ID] [--model ID] [--effort LEVEL] [--task TEXT]
         [--title TEXT] [--purpose TEXT] [--inputs TEXT] [--outputs TEXT]
         [--verification TEXT] [--budget-steps N] [--acceptance-criteria TEXT]
         [--check-command TEXT --check-paths GLOBS]
@@ -85,8 +87,20 @@ func runSubagentCLI(ctx context.Context, args []string, stdin io.Reader, out io.
 	switch args[0] {
 	case "model":
 		return c.model(ctx, args[1:])
+	case "purposes":
+		if len(args) != 1 {
+			return errors.New(subagentUsage)
+		}
+		reply, err := modelExchange(ctx, c.client.Extension, modelRequest{Action: "child.purposes", ID: c.parent})
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(c.out, reply.ChildPurposes)
+		return err
 	case "start":
-		template := flags.String("template", "lead", "child template")
+		template := flags.String("template", "", "child template, defaults to lead or the selected purpose's role")
+		purposeID := flags.String("purpose-id", "", "configured orchestration purpose ID (see subagent purposes)")
+		workID := flags.String("work-id", "", "optional stable ID for reassignment of the same task")
 		task := flags.String("task", "", "task text, read from stdin when empty")
 		var brief subagent.BriefFields
 		flags.StringVar(&brief.Title, "title", "", "short task title")
@@ -122,7 +136,10 @@ func runSubagentCLI(ctx context.Context, args []string, stdin io.Reader, out io.
 			}
 			*task = string(data)
 		}
-		return c.start(ctx, *template, strings.TrimSpace(*task), brief, runtime)
+		if *template == "" && *purposeID == "" {
+			*template = "lead"
+		}
+		return c.start(ctx, *template, strings.TrimSpace(*task), brief, runtime, *purposeID, *workID)
 	case "wait":
 		timeout := flags.Duration("timeout", defaultWait, "longest wait")
 		handles, err := parseAll(flags, args[1:])
@@ -460,14 +477,20 @@ func (c subagentCLI) child(ctx context.Context, handle string) (childState, erro
 	return childState{}, fmt.Errorf("this Session has no child %q; see %s subagent list --all", handle, c.name)
 }
 
-func (c subagentCLI) start(ctx context.Context, template, task string, brief subagent.BriefFields, runtime *subagent.RuntimeRequest) error {
+func (c subagentCLI) start(ctx context.Context, template, task string, brief subagent.BriefFields, runtime *subagent.RuntimeRequest, purposeID, workID string) error {
 	version, err := c.client.Version(ctx, c.parent)
 	if err != nil {
 		return fmt.Errorf("cannot reach this Session's Host: %w", err)
 	}
 	input := inbox.ID("cli-start-" + uuid.New().String())
-	if _, err = modelExchange(ctx, c.client.Extension, modelRequest{Action: "child.start", ID: c.parent, Generation: version.Generation, InputID: input, Template: template, Task: task, Brief: brief, ChildRuntime: runtime}); err != nil {
+	if _, err = modelExchange(ctx, c.client.Extension, modelRequest{Action: "child.start", PurposeID: purposeID, WorkID: workID, ID: c.parent, Generation: version.Generation, InputID: input, Template: template, Task: task, Brief: brief, ChildRuntime: runtime}); err != nil {
+		if purposeID != "" {
+			return fmt.Errorf("could not start purpose %q: %w", purposeID, err)
+		}
 		return fmt.Errorf("could not start %q: %w", template, err)
+	}
+	if purposeID != "" {
+		template = fmt.Sprintf("purpose %q", purposeID)
 	}
 	handle := subagent.StartOperationID(c.parent, input)
 	// The Session dispatches the start after accepting it; return once the

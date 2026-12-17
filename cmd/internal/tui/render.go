@@ -21,6 +21,7 @@ type Notification struct {
 	Until            time.Time
 }
 type Sheet struct {
+	usage  bool
 	Title  string
 	Lines  []string
 	Offset int
@@ -63,7 +64,8 @@ type UIState struct {
 
 type Frame struct {
 	Lines                            []string
-	CursorX, CursorY                 int // zero-based hardware cursor coordinates
+	CursorX, CursorY                 int  // zero-based hardware cursor coordinates
+	HideCursor                       bool // a modal picker owns the keyboard
 	Width, Height                    int
 	ConversationHeight, ScrollMax    int
 	ConversationRows                 int
@@ -523,6 +525,10 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 func composer(s Snapshot, u UIState, l layout) ([]line, int, int, int, string) {
 	label := "you"
 	command := strings.HasPrefix(u.Input, "/") && !u.Pasted
+	if command && len(menuOptions(s, u)) == 0 {
+		// A path or a literal slash-prefixed message is still a chat input.
+		_, command = submittedCommand(u.Input)
+	}
 	if command {
 		label = "cmd"
 	}
@@ -629,15 +635,8 @@ func rule(u UIState, l layout, overflow int, label string) line {
 	switch {
 	case u.Selected:
 		value = "Type/paste replace   Backspace/Delete erase   Esc/arrows deselect"
-	case u.Picker != nil:
-		value = "selection; Esc back/cancel"
-		if u.Picker.Kind == "file" {
-			value = "files; Enter/Tab inserts path; Esc closes"
-		}
 	case u.Pasted:
 		value = "pasted: Enter submits; registered commands run"
-	case label == "cmd":
-		value = "commands"
 	case u.View.effective(l.width+1) == ViewOrchestration:
 		value = fmt.Sprintf("Orchestration: line %d; PgUp/PgDn scroll", u.OrchestrationScroll+1)
 	case u.Scroll > 0 || u.Transcript != nil:
@@ -666,53 +665,77 @@ func rule(u UIState, l layout, overflow int, label string) line {
 	value = tail(value, max(0, l.width-4), u.Theme)
 	return textLine(mark+" "+value+" "+strings.Repeat(mark, max(0, l.width-uniseg.StringWidth(value)-3)), meta).clip(l.width)
 }
-func keybar(s Snapshot, u UIState, l layout, label string) line {
-	enter, tab := u.Theme.symbol("⏎", "enter"), u.Theme.symbol("⇥", "tab")
-	value := enter + " send   ^A select all   / commands   ^C stop session   ^D detach"
+func keybar(s Snapshot, u UIState, l layout) line {
+	var value string
 	switch {
-	case u.Selected && u.Picker == nil && u.Sheet == nil:
+	case u.Selected:
 		value = "Type/paste replace  Backspace/Delete erase  Esc/arrows deselect"
-	case u.Picker != nil:
-		value = u.Theme.symbol("↑↓", "up/down") + " select  " + enter + " continue  Esc back/cancel  ^D detach"
-		if u.Picker.Kind == "response-export" {
-			value = u.Theme.symbol("↑↓", "up/down") + " select  " + enter + " export  Esc cancel  ^D detach"
-		}
-		if u.Picker.Kind == "view" {
-			value = u.Theme.symbol("↑↓", "up/down") + " select  " + enter + " apply  Esc cancel  ^D detach"
-		}
-		if u.Picker.Kind == "file" {
-			value = u.Theme.symbol("↑↓", "up/down") + " select  Enter/Tab insert  Esc close  ^D detach"
-		}
 	case u.Busy:
 		value = "^C cancel waiting   ^D detach"
-	case label == "cmd":
-		value = tab + " complete   " + enter + " run   ^C stop session   ^D detach"
-		if len(menuOptions(s, u)) > 0 {
-			value = u.Theme.symbol("↑↓", "up/down") + " select   " + tab + " complete   " + enter + " choose   ^C stop   ^D detach"
-			if l.width < 69 {
-				value = u.Theme.symbol("↑↓ select  "+tab+" complete  "+enter+" choose", "^v  tab fill  enter choose") + " ^C stop ^D detach"
-			}
-		}
-	case u.View.effective(l.width+1) == ViewOrchestration:
-		value = "PgUp/PgDn scroll   /view chat   " + enter + " send   ^C stop   ^D detach"
-	case !s.Connected && s.Status == "connecting":
-		value = enter + " send   ^D detach"
-	case !s.Connected:
-		value = enter + " send (fails until reconnected)   ^D detach"
-	case runtime(s) == "stopped":
-		value = "/resume continue   ^D detach"
-	case runtime(s) == "failed":
-		value = "/resume   ^D detach"
-	case u.Scroll > 0:
-		value = "PgUp/PgDn scroll   " + enter + " send and return to live"
 	case focus(u, s) != "":
-		value = enter + " send to " + string(s.ID) + "   /child-cancel   ^C stop session"
-	case l.width < 69:
-		value = enter + " send  ^A all  / cmds  ^C stop  ^D detach"
-	case l.width >= 119:
-		value += "   PgUp/PgDn scroll"
+		value = u.Theme.symbol("⏎", "enter") + " send to " + string(s.ID) + "   /child-cancel"
+	default:
+		return nil
 	}
 	return l.gutter("", "", textLine(value, meta)).clip(l.width)
+}
+
+// A slash menu or picker has one boundary, above its choices and input.
+// Keep the actions with the title so they never separate items from input.
+func panelRule(u UIState, l layout, overflow int, hasCandidates bool) line {
+	title, keys := "コマンド", "Enter 開く  Esc 閉じる"
+	if p := u.Picker; p != nil {
+		title = pickerTitle(p, u.Theme)
+		keys = "Enter 決定  Esc 戻る"
+		switch {
+		case p.Kind == "response-export":
+			keys = "Enter 書き出す  Esc 戻る"
+		case p.Kind == "file" || p.Kind == "copy" || strings.Contains(p.Hint, "Enter") || strings.Contains(p.Hint, "Esc "):
+			// These pickers have their own per-step actions.
+			keys = ""
+		}
+	} else {
+		if u.Busy {
+			keys = "^C 待機を中止  ^D 切離"
+		} else if u.Selected {
+			keys = "入力・貼り付けで置換  Esc 選択を解除"
+		} else if overflow > 0 {
+			keys = fmt.Sprintf("+%d lines", overflow)
+		} else if !hasCandidates {
+			keys = "Enter 実行"
+		} else if l.width >= 56 {
+			keys += "  ^C 停止  ^D 切離"
+		}
+	}
+	mark := u.Theme.symbol("─", "-")
+	start := textLine(mark+" "+tail(title, max(0, l.width-4), u.Theme)+" ", warningStyle).clip(l.width)
+	space := l.width - start.width()
+	var end line
+	if keys != "" && uniseg.StringWidth(keys)+4 <= space {
+		end = textLine(" "+keys+" ", normal)
+	}
+	return joined(start, textLine(strings.Repeat(mark, space-end.width()), meta), end)
+}
+
+// Group the command input and its choices even when conversation text
+// happens to look like a list. The heading and markers also work in plain
+// terminals, where padding for a background would have no benefit.
+func panelBackground(rows []line, t Theme, width int) {
+	if t.NoColor || t.Plain || t.Depth == Color16 {
+		return
+	}
+	for i, row := range rows {
+		row = row.clip(width)
+		for j := range row {
+			if row[j].style.bg == colorNone {
+				row[j].style.bg = chipColor
+				if row[j].style.fg == colorNone {
+					row[j].style.fg = chipColor
+				}
+			}
+		}
+		rows[i] = append(row, textLine(strings.Repeat(" ", width-row.width()), visualStyle(chipColor))...)
+	}
 }
 
 func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
@@ -721,6 +744,9 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 		u.Now = time.Now()
 	}
 	view := u.View.effective(width)
+	if u.Picker != nil && u.Picker.Kind == "purposes" {
+		return renderPurposeEditor(u, l, view)
+	}
 	if u.analysis != nil {
 		return renderAnalysisScreen(u, l, view)
 	}
@@ -751,24 +777,45 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 	}
 	f := Frame{Width: l.width, Height: l.height}
 	f.View = view
+	f.HideCursor = u.Picker != nil && u.Picker.Kind != "file"
 	if l.height == 0 {
 		return f
 	}
 	if width < 20 || height < 6 {
-		f.Lines = append(f.Lines, header(s, u, l).paint(u.Theme))
-		if u.Picker != nil {
-			rows, offset := pickerRows(u.Picker, u, l, max(0, l.height-3))
-			f.PickerOffset = offset
+		hasCandidates := len(menuOptions(s, u)) > 0
+		if (u.Picker != nil || hasCandidates) && l.height >= 3 {
+			// This compact layout has no transcript. Replace the ordinary
+			// header with the active panel to preserve its current choice.
+			f.Lines = append(f.Lines, panelRule(u, l, 0, hasCandidates).paint(u.Theme))
+			budget := l.height - 3
+			var rows []line
+			if f.HideCursor {
+				budget++ // no composer
+			}
+			if u.Picker != nil {
+				rows, f.PickerOffset = pickerOptions(u.Picker, u, l, budget)
+			} else {
+				rows, f.MenuOffset = commandSheetWithin(s, u, l, budget)
+			}
 			for _, row := range rows {
 				f.Lines = append(f.Lines, row.clip(l.width).paint(u.Theme))
 			}
+		} else {
+			f.Lines = append(f.Lines, header(s, u, l).paint(u.Theme))
 		}
-		if l.height > 1 {
+		if f.HideCursor {
+			for len(f.Lines) < l.height-1 {
+				f.Lines = append(f.Lines, "")
+			}
+			f.CursorY = max(0, l.height-2)
+		} else if l.height > 1 {
 			for len(f.Lines) < l.height-2 {
 				f.Lines = append(f.Lines, "")
 			}
 			text := u.Input
+			cursor := uniseg.StringWidth(text[:min(len(text), max(0, u.Cursor))])
 			if u.Secret {
+				cursor = min(64, uniseg.GraphemeClusterCount(text[:min(len(text), max(0, u.Cursor))]))
 				text = strings.Repeat("*", min(64, uniseg.GraphemeClusterCount(text)))
 			}
 			color := normal
@@ -776,7 +823,7 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 				color.reverse = true
 			}
 			f.Lines = append(f.Lines, textLine(text, color).clip(l.width).paint(u.Theme))
-			f.CursorX = min(max(0, l.width-1), uniseg.StringWidth(text))
+			f.CursorX = min(max(0, l.width-1), cursor)
 			f.CursorY = len(f.Lines) - 1
 		}
 		f.Lines = append(f.Lines, statisticsBar(s, u, l).paint(u.Theme))
@@ -791,18 +838,11 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 	if view == ViewSplit {
 		inputLayout = applySplitWidths(l, u.splitConfig)
 	}
-	shortHint := ""
-	if height < 16 {
-		shortHint = "^C stop"
-		if u.Busy {
-			shortHint = "^C cancel waiting"
-		}
-		inputLayout.text = max(1, inputLayout.text-len(shortHint)-2)
-	}
 	input, cy, cx, overflow, label := composer(s, u, inputLayout)
-	if shortHint != "" {
-		i := len(input) - 1
-		input[i] = joined(input[i], textLine(strings.Repeat(" ", max(1, l.main-input[i].width()-len(shortHint)))+shortHint, meta)).clip(l.main)
+	panel := u.Picker != nil || (label == "cmd" && u.Sheet == nil)
+	if f.HideCursor {
+		// Only file completion still edits the underlying composer.
+		input, cy, cx, overflow = nil, 0, 0, 0
 	}
 	full := l
 	if f.View == ViewChat {
@@ -822,8 +862,12 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 		attention = attentionBand(s, u, full)
 	}
 	footer := len(attention) + 2 + len(input) // rule, composer, permanent statistics row
-	if l.height >= 16 {
-		footer++
+	var hints line
+	if l.height >= 16 && !panel {
+		hints = keybar(s, u, full)
+		if len(hints) > 0 {
+			footer++
+		}
 	}
 	dockUI := u
 	if f.View == ViewOrchestration && dockUI.Busy {
@@ -845,14 +889,22 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 		states = nil
 		notifications = nil
 	}
+	if panel {
+		// Even a short terminal needs room for the current selection.
+		minimum = min(minimum, max(0, l.height-1-blank-footer-1))
+	}
 	maxDock := max(0, l.height-1-blank-footer-minimum)
 	// Sheets and child detail yield room to state/errors above the Rule. Keeping
 	// an old conversation on screen never hides an uncertain-send retry notice.
-	if len(states)+len(notifications) > maxDock {
-		states = states[:min(len(states), max(0, maxDock-len(notifications)))]
+	statusBudget := maxDock
+	if panel {
+		statusBudget = max(0, maxDock-1)
 	}
-	if len(notifications) > maxDock {
-		notifications = notifications[:maxDock]
+	if len(states)+len(notifications) > statusBudget {
+		states = states[:min(len(states), max(0, statusBudget-len(notifications)))]
+	}
+	if len(notifications) > statusBudget {
+		notifications = notifications[:statusBudget]
 	}
 	available := max(0, maxDock-len(states)-len(notifications))
 	clipDock := func(rows []line, limit int, title string) []line {
@@ -872,23 +924,25 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 		dock = childDock(s, u, l, u.Sheet != nil || label == "cmd")
 	}
 	childBudget := available
-	if len(menuOptions(s, u)) > 0 {
+	hasCandidates := len(menuOptions(s, u)) > 0
+	if hasCandidates {
 		childBudget = max(0, available-1)
 	}
 	dock = clipDock(dock, childBudget, "")
-	if u.Sheet == nil && u.Picker == nil {
-		// Give the menu its actual row budget. A later generic truncation must
-		// never replace a selected command with a hidden-row count.
-		commands, offset := commandSheetWithin(s, u, l, max(0, available-len(dock)))
-		f.MenuOffset = offset
-		dock = append(dock, commands...)
-	}
-	var extra []line
-	if u.Picker != nil {
-		extra, f.PickerOffset = pickerRows(u.Picker, u, l, available)
+	var choices, extra []line
+	if panel {
+		budget := max(0, available-len(dock))
+		if u.Picker != nil {
+			choices, f.PickerOffset = pickerOptions(u.Picker, u, full, budget)
+		} else {
+			choices, f.MenuOffset = commandSheetWithin(s, u, full, budget)
+		}
 	}
 	title := ""
 	if u.Sheet != nil {
+		if u.Sheet.usage {
+			u.Sheet = usageSheet(s, u, l.main, u.Sheet.Offset)
+		}
 		title = u.Sheet.Title
 		if u.Theme.ASCII {
 			title = strings.ReplaceAll(title, " · ", " / ")
@@ -910,10 +964,10 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 	dock = append(dock, states...)
 	dock = append(dock, notifications...)
 	gap := 0
-	if l.height >= 24 && len(dock) > 0 && len(dock) < maxDock {
+	if l.height >= 24 && len(dock) > 0 && len(dock)+len(choices) < maxDock {
 		gap = 1
 	}
-	room := max(0, l.height-1-blank-footer-len(dock)-gap)
+	room := max(0, l.height-1-blank-footer-len(dock)-len(choices)-gap)
 	pulseRow := pulse(s, u, l)
 	if f.View == ViewOrchestration {
 		pulseRow = nil
@@ -1000,12 +1054,22 @@ func RenderFrame(s Snapshot, u UIState, width, height int) Frame {
 		}
 	}
 	rows = append(rows, attention...)
-	if l.height >= 16 {
-		rows = append(rows, keybar(s, u, full, label))
+	if len(hints) > 0 {
+		rows = append(rows, hints)
 	}
-	rows = append(rows, rule(u, full, overflow, label))
+	if panel {
+		rows = append(rows, panelRule(u, full, overflow, hasCandidates))
+		panelBackground(choices, u.Theme, full.width)
+		panelBackground(input, u.Theme, full.width)
+		rows = append(rows, choices...)
+	} else {
+		rows = append(rows, rule(u, full, overflow, label))
+	}
 	f.CursorY = len(rows) + cy
 	f.CursorX = max(0, cx)
+	if f.HideCursor {
+		f.CursorY = max(0, len(rows)-1)
+	}
 	rows = append(rows, input...)
 	if u.cache != nil {
 		rows = append(rows, u.cache.statistics(s, u, full))

@@ -169,6 +169,7 @@ func (m *Model) seedTail(v host.View) error {
 			s.CacheTotal.Responses = h.UsageResponses
 			s.CacheTotal.Partial = h.UsagePartial
 		}
+		s.Replies, s.LastGeneration = h.Replies, nil
 		m.speedNext, m.speedCount = 0, 0
 		for _, stats := range h.Generations {
 			m.recordGeneration(stats)

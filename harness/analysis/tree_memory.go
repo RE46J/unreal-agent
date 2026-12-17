@@ -38,7 +38,7 @@ func (n *storedTreeNode) updateMemoryEstimate() int64 {
 		next += int64(unsafe.Sizeof(*a)+unsafe.Sizeof(*m)) +
 			sliceMemory(a.activities) + sliceMemory(a.compactions) + sliceMemory(a.turns) + sliceMemory(a.events) + sliceMemory(a.errors) +
 			sliceMemory(a.providerOK) + sliceMemory(a.approvalSpans) + sliceMemory(a.treeReceipts.receipts) +
-			mapMemory(a.turnIndex) + mapMemory(a.continuations) + mapMemory(a.calls) + int64(len(a.calls))*int64(unsafe.Sizeof(call{})) +
+			mapMemory(a.usagePositions) + mapMemory(a.turnIndex) + mapMemory(a.continuations) + mapMemory(a.calls) + int64(len(a.calls))*int64(unsafe.Sizeof(call{})) +
 			mapMemory(a.nestedTools) + mapMemory(a.operations) + mapMemory(a.routingInputs) + mapMemory(a.deliveredReports) +
 			mapMemory(a.approvalStarts) + mapMemory(a.treeReceipts.before) + m.estimatedRetainedBytes() +
 			sliceMemory(c.positions) + sliceMemory(c.windows) + int64(len(c.windows))*int64(unsafe.Sizeof(contextWindowLog{})) +
@@ -55,7 +55,7 @@ func (n *storedTreeNode) updateMemoryEstimate() int64 {
 
 // The metrics' immediate storage; the caller counts the struct itself.
 func (m *sessionMetrics) estimatedRetainedBytes() int64 {
-	return sliceMemory(m.requests) + sliceMemory(m.waitSpans) + mapMemory(m.starts) + mapMemory(m.reviews) + mapMemory(m.times)
+	return sliceMemory(m.work.Requests) + sliceMemory(m.work.Attempts) + sliceMemory(m.work.Judgments) + sliceMemory(m.work.Decisions) + sliceMemory(m.work.Delays) + mapMemory(m.work.byOp) + mapMemory(m.work.byHandle) + mapMemory(m.work.open) + sliceMemory(m.roles.Periods) + mapMemory(m.roles.turns) + sliceMemory(m.requests) + sliceMemory(m.waitSpans) + mapMemory(m.starts) + mapMemory(m.reviews) + mapMemory(m.times)
 }
 
 // The frozen node's immediate storage, as for a live projection. Results

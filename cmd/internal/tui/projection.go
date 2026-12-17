@@ -86,7 +86,7 @@ func projectEntries(item host.HistoryItem, scopes *llm.ToolScopes) []Entry {
 			result[len(result)-1].TurnID = session.TurnID(a.ID)
 		} else if a != nil && a.Kind == llm.ActivityFastUnsupported {
 			add("host", a.Reason, "")
-		} else if a != nil && (a.Kind == llm.ActivityModelVersionRewrite || a.Kind == llm.ActivityModelVersionOld) && a.Reason != "" {
+		} else if a != nil && (a.Kind == llm.ActivityModelVersionRewrite || a.Kind == llm.ActivityModelVersionOld || a.Kind == llm.ActivityChildModelUnavailable) && a.Reason != "" {
 			// Job 4, sections 4-a/5: the one-line notice in the conversation,
 			// built from the canonical record the resolver wrote.
 			add("host", a.Reason, "")

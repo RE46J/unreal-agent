@@ -32,6 +32,7 @@ var spendSummaryVersions = map[int]struct{ types, summaries string }{
 	1: {"a94149688073ef49578dea9b992ed13960b9b1e84c36c0652c3906d32662f700", "b5b3618208be08f2620635533d4ae768d9262b1a46a95affbd12e415bf3f96d4"},
 	2: {"fec6ad15c86825cc0f296e70def3feab7304d80069ab7bbb4e9121d3ea42d4df", "1873a328303a515317cd4b81899a552f2b8c0ce32f81bb7c1af62784bdb09fa4"},
 	3: {"2d35ef57d59197c783501e84b457e1e6daae0d326fe0cf3463af202675c7df83", "795633719e07cf2f7bcb35de10e9f5c2de8a5fe6ad95911fc74682eb18c5811d"},
+	4: {"24c67622a35199885dcd6fc77a64cc64b7cf2f5788d65c3c34451aab9c028305", "ac2ca506343b43337715884043c95c24792dca54a5a4b7cccf76579e7b085c2d"},
 }
 
 type footerSpend struct {
@@ -311,6 +312,11 @@ func TestSpendSummaryRebuildsSummariesThatDoNotMatch(t *testing.T) {
 			info, err := os.Stat(path)
 			checkSpend(t, err)
 			checkSpend(t, os.Chtimes(path, time.Time{}, info.ModTime().Add(-time.Hour)))
+		}, false},
+		{"previous version", func(t *testing.T, s footerSpend) {
+			editSummary(t, s, "old", func(data []byte) []byte {
+				return bytes.Replace(data, fmt.Appendf(nil, `{"Version":%d,`, sub.SpendSummaryVersion), fmt.Appendf(nil, `{"Version":%d,`, sub.SpendSummaryVersion-1), 1)
+			})
 		}, false},
 		{"version", func(t *testing.T, s footerSpend) {
 			editSummary(t, s, "old", func(data []byte) []byte {

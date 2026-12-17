@@ -44,6 +44,9 @@ type permissionWatchResult struct {
 }
 
 type Config struct {
+	PurposeSettings      PurposeSettingsFunc
+	Connections          ConnectionStore
+	Login                func(context.Context, string) error
 	WatchPermissions     func(context.Context, string) (permission.ControlConnection, error)
 	Client               Client
 	ID                   session.ID
@@ -344,6 +347,26 @@ func Run(ctx context.Context, c Config) error {
 		})
 	}
 	var renderer Renderer
+	var purpose *purposeEditor
+	purposeUpdates := make(chan purposeUpdate)
+	var displayUI *displayDialog
+	displayUpdates := make(chan displayUpdate)
+	var loginUpdates <-chan catalogReply
+	var login *loginFlow
+	var focusProvider string
+	defer func() {
+		if login != nil {
+			login.reset()
+		}
+	}()
+	openLogin := func(action string) {
+		login = newLogin(c.Connections)
+		login.back = u.Picker
+		if action != "" {
+			login.choose(action)
+		}
+		u.Picker, u.Sheet = login.picker, nil
+	}
 	var complete completion
 	complete.reset()
 	clock := time.NewTimer(time.Hour)
@@ -359,10 +382,13 @@ func Run(ctx context.Context, c Config) error {
 	viewerDirty := true
 	viewerSecond := int64(0)
 	analysisUpdates := make(chan analysisUpdate, 1)
-	spendUpdates := make(chan []ledgerusage.Spend, 1)
-	if c.Spend != nil {
-		go watchSpend(ctx, c.Spend, spendUpdates)
-	}
+	var spendUpdates chan []ledgerusage.Spend
+	var stopSpend context.CancelFunc
+	defer func() {
+		if stopSpend != nil {
+			stopSpend()
+		}
+	}()
 	width, height := 80, 24
 	previousHeight, previousRows := 0, 0
 	previousConversationHeight := 0
@@ -396,6 +422,16 @@ func Run(ctx context.Context, c Config) error {
 		}
 		if dirty {
 			u.Now = time.Now()
+			// Reading the charge ledger is useful only while /usage is open.
+			// A fresh channel keeps a late reply from a previous panel out.
+			if c.Spend != nil && u.Sheet != nil && u.Sheet.usage {
+				if stopSpend == nil {
+					spendUpdates, stopSpend = startSpendWatch(ctx, c.Spend)
+				}
+			} else if stopSpend != nil {
+				stopSpend()
+				stopSpend, spendUpdates, u.Spend = nil, nil, nil
+			}
 			if !u.Notification.Until.IsZero() && !u.Now.Before(u.Notification.Until) {
 				u.Notification = Notification{}
 			}
@@ -611,6 +647,23 @@ func Run(ctx context.Context, c Config) error {
 		case spend := <-spendUpdates:
 			u.Spend = spend
 			dirty = true
+		case update := <-displayUpdates:
+			if displayUI != nil && update.owner == displayUI {
+				displayUI.accept(update)
+				dirty = true
+			}
+		case reply := <-loginUpdates:
+			loginUpdates = nil
+			if login != nil {
+				login.acceptCatalog(reply)
+				u.Picker = login.picker
+				dirty = true
+			}
+		case update := <-purposeUpdates:
+			if purpose != nil && update.owner == purpose {
+				purpose.accept(update)
+				dirty = true
+			}
 		case result := <-analysisUpdates:
 			if u.analysis == result.screen {
 				u.analysis.accept(result, time.Now(), makeLayout(width, height).width)
@@ -714,6 +767,80 @@ func Run(ctx context.Context, c Config) error {
 				return nil
 			}
 			dirty = true
+			if displayUI != nil {
+				if displayUI.key(key, frame.Width, frame.View == ViewSplit, height) {
+					displayUI.cancel()
+					displayUI = nil
+					u.Picker = nil
+				}
+				u.displayNames = display.config.ModelNames
+				u.displayRouteMarks = display.config.RouteMarks
+				u.splitConfig = display.config
+				continue
+			}
+			if purpose != nil {
+				if purpose.key(key, height) {
+					purpose.cancel()
+					u.Picker = purpose.back
+					purpose = nil
+				}
+				continue
+			}
+			if login != nil {
+				action, e := login.key(ctx, key, c.Connections)
+				if action == "fetch" {
+					loginUpdates = login.fetch(ctx, c.Connections)
+					action = ""
+				} else if login.models.cancel == nil {
+					loginUpdates = nil
+				}
+				if action == "added" {
+					if login.back != nil && login.back.Kind == "model" {
+						updateRegistered(login.back, login.profile.ModelIDs())
+					}
+					action = ""
+				}
+				u.Picker = login.picker
+				if e != nil {
+					u.Picker.Hint = SafeText(e.Error())
+					continue
+				}
+				if action == "" {
+					continue
+				}
+				back := login.back
+				if action == "saved" && login.profile != nil {
+					if sel, err := login.profile.Selection(); err == nil {
+						focusProvider = sel.Provider
+					}
+				}
+				login.reset()
+				login, u.Picker = nil, nil
+				if action == "cancel" {
+					u.Picker = back
+					continue
+				}
+				if action != "saved" {
+					if c.Login == nil {
+						notice("この端末からはログインできません", "warning")
+						continue
+					}
+					e = c.Login(ctx, action)
+					renderer = Renderer{}
+					previousWidth = -1
+					if e != nil {
+						notice(e.Error(), "warning")
+						continue
+					}
+				}
+				if c.Connections == nil && m.Snapshot().Selection == nil {
+					notice("ログイン処理が完了しました。", "")
+					continue
+				}
+				editor.replace("/model refresh")
+				queued <- Key{Name: "enter"}
+				continue
+			}
 			if p := u.analysis; p != nil {
 				format, close := p.key(key, frame)
 				switch {
@@ -776,6 +903,11 @@ func Run(ctx context.Context, c Config) error {
 					}
 				}
 			}
+			if key.Name == "escape" && !key.Paste && u.Picker == nil && u.Sheet == nil && !editor.Pasted && len(menuOptions(s, u)) > 0 {
+				editor.Clear()
+				complete.resetMenu(&u)
+				continue
+			}
 			if files.key(key, &u, &editor, width, height) {
 				continue
 			}
@@ -795,6 +927,22 @@ func Run(ctx context.Context, c Config) error {
 			}
 			if !key.Paste && u.Picker != nil && !u.Busy {
 				p := u.Picker
+				if p.Kind == "model" && p.localModels &&
+					(strings.EqualFold(key.Text, "r") || key.Name == "enter" && p.Selection >= len(p.Catalog.Models)) {
+					dlg, err := catalogFor(c.Connections, p)
+					if err != nil {
+						p.Hint = SafeText(err.Error())
+						continue
+					}
+					login = dlg
+					if key.Name == "enter" && p.Selection == len(p.Catalog.Models)+1 {
+						login.show(loginManual)
+					} else {
+						loginUpdates = login.fetch(ctx, c.Connections)
+					}
+					u.Picker = login.picker
+					continue
+				}
 				move := func(delta int) {
 					if p.Kind == "copy" && p.CopyOlder && delta > 0 && p.Selection+delta >= len(p.Options)-1 {
 						// Rendering updates Offset on the event loop. Detach the
@@ -808,6 +956,13 @@ func Run(ctx context.Context, c Config) error {
 						p.move(delta)
 					}
 				}
+				if p.Kind == "copy" && strings.EqualFold(key.Text, "l") {
+					u.Picker = nil
+					start("最新の応答をコピー中", func(ctx context.Context) commandResult {
+						return clipboardTextResult(LastResponseText(ctx, c.Client, c.ID, p.CopyThrough))
+					})
+					continue
+				}
 				if p.Kind == "copy" && (key.Text == " " || key.Name == "space") {
 					p.toggleCopy()
 					continue
@@ -817,7 +972,7 @@ func Run(ctx context.Context, c Config) error {
 					if p.Kind == "permission-once" {
 						u.PermissionDismissed = p.PermissionOperation
 					}
-					if p.Kind == "fast" {
+					if p.back != nil || p.Kind == "fast" {
 						u.Picker = p.back
 					} else if p.Kind == "effort" {
 						var current *sessionstore.RuntimeSelection
@@ -913,6 +1068,20 @@ func Run(ctx context.Context, c Config) error {
 						})
 						continue
 					}
+					if p.Kind == "session-action" {
+						u.Picker = nil
+						if p.Selection != 0 {
+							continue
+						}
+						if p.Commands[0] == "/detach" {
+							return nil
+						}
+						start("会話を再開中", func(ctx context.Context) commandResult {
+							_, err := c.Client.Open(ctx, host.Resume, c.ID)
+							return commandResult{text: "session resumed", err: err}
+						})
+						continue
+					}
 					if p.Kind == "command" {
 						chosen := p.Commands[p.Selection]
 						u.Picker = nil
@@ -931,7 +1100,42 @@ func Run(ctx context.Context, c Config) error {
 						continue
 					}
 					if p.Kind == "provider" {
+						if p.Selection >= len(p.Providers) {
+							if p.Selection == p.versionIndex && c.ModelVersions != nil {
+								start("表示する世代を確認中", func(ctx context.Context) commandResult {
+									value, _, _, err := c.ModelVersions(ctx, "")
+									if err != nil {
+										return commandResult{err: err}
+									}
+									q := commandPicker("表示するモデルの世代", []string{"最新版のみ", "すべての世代"}, []string{"/model versions latest", "/model versions all"})
+									q.back = p
+									if value == "all" {
+										q.Selection = 1
+									}
+									return commandResult{picker: q}
+								})
+							} else {
+								u.Picker = nil
+								editor.replace("/model refresh")
+								queued <- Key{Name: "enter"}
+							}
+							continue
+						}
 						b := p.Providers[p.Selection]
+						if (b.ID == purposeMenuID || b.ID == purposeApplyID) && c.PurposeSettings != nil {
+							purpose = newPurposeEditor(ctx, c, p, s, purposeUpdates)
+							if b.ID == purposeApplyID {
+								purpose.quick = true
+								purpose.load()
+								purpose.redraw()
+							}
+							u.Picker = purpose.picker
+							continue
+						}
+						if c.Connections != nil && (b.ID == addCompatible || b.ID == configureGo) {
+							openLogin(b.ID)
+							continue
+						}
 						current := s.Selection
 						start("loading "+b.Name+" catalog", func(ctx context.Context) commandResult {
 							catalog := b.Catalog
@@ -952,6 +1156,8 @@ func Run(ctx context.Context, c Config) error {
 							next.Providers = p.Providers
 							next.Revision = p.Revision
 							next.Title = b.Name + " · Model"
+							next.back = p
+							next.withModelActions(c.Connections)
 							result := commandResult{picker: next}
 							if c.RuntimeCapabilities != nil {
 								result.capabilities, _ = c.RuntimeCapabilities(ctx)
@@ -968,13 +1174,16 @@ func Run(ctx context.Context, c Config) error {
 						}
 					}
 					if p.Kind == "model" {
-						if chosen := p.Catalog.Models[p.Selection]; chosen.EffortUnknown {
+						if chosen := p.Catalog.Models[p.Selection]; chosen.EffortUnknown || chosen.SupportsEffort != nil && !*chosen.SupportsEffort {
 							// The catalog names no Unreal effort: the request
 							// carries no reasoning effort, so no effort step.
 							chooseFast(chosen, "")
 							continue
 						}
 						u.Picker = p.effort(s.Selection)
+						if p.back != nil {
+							u.Picker.back = p
+						}
 						continue
 					}
 					if p.Kind == "response-export" {
@@ -1181,6 +1390,12 @@ func Run(ctx context.Context, c Config) error {
 				continue
 			}
 			if candidate, ok := selectedCommand(s, u); ok {
+				if candidate.Name == "/resume" || candidate.Name == "/detach" {
+					u.Picker = sessionActionPicker(candidate.Name, c.ID)
+					editor.Clear()
+					complete.resetMenu(&u)
+					continue
+				}
 				if candidate.Args == requiredArguments {
 					editor.replace(commandPrefix(candidate))
 					complete.resetMenu(&u)
@@ -1262,7 +1477,8 @@ func Run(ctx context.Context, c Config) error {
 					u.splitConfig = display.config
 				}
 				if len(parts) == 1 {
-					u.Sheet = &Sheet{Title: "display", Lines: display.lines(c.DisplayFile, frame.Width)}
+					displayUI = newDisplayDialog(ctx, c, &display, snapshot(), displayUpdates)
+					u.Picker, u.Sheet = displayUI.picker, nil
 					continue
 				}
 				if parts[1] == "width" || parts[1] == "chat" || parts[1] == "gap" || parts[1] == "work" {
@@ -1458,6 +1674,8 @@ func Run(ctx context.Context, c Config) error {
 					}
 					return clipboardResult(prepareConversationCopy(ctx, c.Client, c.ID, through, false))
 				})
+			case "/usage":
+				u.Sheet = &Sheet{usage: true}
 			case "/help":
 				u.Sheet = helpSheet(u.Theme, height < 20)
 			case "/model":
@@ -1470,6 +1688,8 @@ func Run(ctx context.Context, c Config) error {
 				if len(parts) == 2 && c.RefreshModelCatalog != nil {
 					fetch = c.RefreshModelCatalog
 				}
+				focusID := focusProvider
+				focusProvider = ""
 				start("loading model catalog", func(ctx context.Context) commandResult {
 					selectionSnapshot := s
 					if current == nil {
@@ -1501,11 +1721,35 @@ func Run(ctx context.Context, c Config) error {
 						if e != nil {
 							return commandResult{err: e}
 						}
-						if len(providers) > 1 || current != nil && buildfeatures.Disabled(current.Provider) {
+						if c.Connections != nil {
+							providers = connectionChoices(providers)
+						}
+						if c.PurposeSettings != nil {
+							providers = purposeMenu(ctx, c, selectionSnapshot, providers)
+						}
+						if c.PurposeSettings != nil || len(providers) > 1 || current != nil && buildfeatures.Disabled(current.Provider) {
 							p = providerPicker(providers, current)
 						} else if len(providers) == 1 {
 							p = modelPicker(catalog, current, providers[0].Tools)
 							p.capability(modelcatalog.Capabilities{Tools: providers[0].Tools, ToolBridge: providers[0].ToolBridge})
+						}
+					}
+					if p.Kind == "provider" {
+						if c.RefreshModelCatalog != nil {
+							p.Options = append(p.Options, "接続先を再検出")
+						}
+						if c.ModelVersions != nil {
+							p.versionIndex = len(p.Options)
+							p.Options = append(p.Options, modelVersionsLabel)
+						}
+						if focusID != "" {
+							for i, v := range p.Providers {
+								if v.ID == focusID {
+									p.Selection = i
+									p.Hint = "保存しました。推論は未確認です"
+									break
+								}
+							}
 						}
 					}
 					if selectionSnapshot.PendingSelection != nil {
@@ -1547,6 +1791,10 @@ func Run(ctx context.Context, c Config) error {
 				}
 				stopSession(chosen...)
 			case "/login":
+				if c.Login != nil || c.Connections != nil {
+					openLogin("")
+					continue
+				}
 				u.Sheet = &Sheet{Title: "ログイン", Lines: []string{
 					"Codex: Bash で codex login を実行してください。",
 					"Claude: 別の Bash で claude を起動し、その中で /login を実行してください。",
@@ -1578,7 +1826,7 @@ func Run(ctx context.Context, c Config) error {
 					if !ok {
 						text = "unknown command " + parts[0] + "; type / or /help"
 						kind = "warning"
-					} else if strings.Contains(text, "request failed:") {
+					} else if strings.HasPrefix(text, "子を起動できません。") || strings.HasPrefix(text, "Child request failed.") || strings.Contains(text, "request failed:") {
 						kind = "error"
 					} else if strings.HasPrefix(text, "usage:") || strings.HasPrefix(text, "unknown") || strings.HasPrefix(text, "invalid") {
 						kind = "warning"

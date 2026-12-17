@@ -172,6 +172,7 @@ func registerNormalProviders(ctx context.Context, config serveConfiguration, cod
 	if !discover {
 		return config, nil
 	}
+	registerCompatible(&config, credentials)
 	// Fixed traversal only controls registration order, never initial selection.
 	// Claude is the Claude Code route (U21); the older claude-code route is
 	// no longer discovered.
@@ -299,7 +300,10 @@ func bootstrapRuntime(ctx context.Context, o launchOptions, choose initialProvid
 	}
 	if requested := getenv("UNREAL_HARNESS_LLM_MODEL"); requested != "" {
 		var catalog modelcatalog.Catalog
-		if id == claudeagent.ProviderID {
+		models := connectionDirectory(openCodeGoStore(o.credentials, o.defaultCredentials))
+		if profile, ok := provider.CompatibleModels(models.additionalModels).Profile(p.Provider); ok {
+			catalog = compatibleCatalog(profile)
+		} else if id == claudeagent.ProviderID {
 			catalog, _, err = claudeagent.Discover(ctx, p.Claude.Binary, nil)
 		} else if id == copilotagent.ProviderID {
 			catalog, _, err = copilotagent.Discover(ctx, p.Copilot.Binary, nil)
@@ -456,7 +460,7 @@ func normalRediscovery(config serveConfiguration, codexFile string, keyStore fun
 			} else if registered, ok := live.Lookup(id); ok {
 				runtime = registered.Runtime
 			}
-			b := apiBackend(runtime, config.apiKeySources()[id])
+			b := apiBackendWithModels(runtime, config.apiKeySources()[id], connectionDirectory(keyStore()).additionalModels)
 			if id == claudeagent.ProviderID {
 				catalog := &claudeCatalog{binary: runtime.Claude.Binary}
 				b.Catalog, b.Check = catalog.read, catalog.check

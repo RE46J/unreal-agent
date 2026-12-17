@@ -19,6 +19,8 @@ type TreeData struct {
 type reportData Report
 
 type treeDataJSON struct {
+	Work          *WorkLinks           `json:",omitzero"`
+	Orchestration *OrchestrationReport `json:",omitzero"`
 	Report        reportData
 	Subscription  llm.SubscriptionObservations `json:",omitzero"`
 	Dashboard     *Dashboard                   `json:",omitzero"`
@@ -29,6 +31,9 @@ type treeDataJSON struct {
 
 func (d TreeData) MarshalJSON() ([]byte, error) {
 	wire := treeDataJSON{Report: reportData(d.Report), Subscription: d.Subscription, Dashboard: d.Report.Dashboard}
+	if tree := d.Report.Tree; tree != nil {
+		wire.Work, wire.Orchestration = tree.Work, tree.Orchestration
+	}
 	if dash := wire.Dashboard; dash != nil {
 		wire.OpenLimit, wire.OpenApprovals = dash.Wall.openLimit, dash.Wall.openApprovals
 	}
@@ -58,5 +63,8 @@ func (d *TreeData) UnmarshalJSON(raw []byte) error {
 	}
 	*d = TreeData{Report: Report(wire.Report), Subscription: wire.Subscription}
 	d.Report.Dashboard = wire.Dashboard
+	if tree := d.Report.Tree; tree != nil {
+		tree.Work, tree.Orchestration = wire.Work, wire.Orchestration
+	}
 	return nil
 }

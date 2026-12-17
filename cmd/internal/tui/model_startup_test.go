@@ -65,8 +65,10 @@ func TestModelOpenedBeforeInitialSyncRetainsCanonicalProviderNamespace(t *testin
 	close(release)
 	waitFor(t, func() bool { return strings.Contains(out.text(), "No effort model") })
 	keys <- Key{Name: "enter"}
-	waitFor(t, func() bool { return strings.Contains(out.text(), "No effort parameter") })
-	keys <- Key{Name: "enter"}
+	// An explicitly unsupported effort parameter is omitted on the model choice.
+	if strings.Contains(out.text(), "No effort parameter") {
+		t.Fatal("forced a meaningless confirmation")
+	}
 	waitFor(t, func() bool { return len(selected) == 1 })
 	choice := <-selected
 	if choice.Provider != "claude-code" || choice.Model != "no-effort" || choice.Effort != "" || choice.Validate() != nil {

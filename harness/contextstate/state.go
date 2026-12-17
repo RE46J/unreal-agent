@@ -193,7 +193,17 @@ const (
 	EndedByFailure           Ending = "failed"
 )
 
+// Assignment is metadata for this particular execution. It never grants
+// permission and a successful machine check is distinct from acceptance.
+type Assignment struct {
+	WorkID    string `json:"work_id,omitempty"`
+	PurposeID string `json:"purpose_id,omitempty"`
+	Attempt   string `json:"attempt,omitempty"`
+	Check     string `json:"check,omitempty"`
+}
+
 type Child struct {
+	Assignment
 	Evidence
 	Handle              string           `json:"handle"`
 	Title               string           `json:"title"`
@@ -229,6 +239,7 @@ type Children struct {
 
 // ChildSummary is the report row kept after settlement, without the brief or result body.
 type ChildSummary struct {
+	Assignment
 	Title        string         `json:"title"`
 	State        ChildStatus    `json:"state"`
 	Accept       Acceptance     `json:"accept"`
@@ -240,14 +251,14 @@ type ChildSummary struct {
 
 func (c Child) summary() ChildSummary {
 	return ChildSummary{
-		Title: c.Title, State: c.State, Accept: c.Accept, ReviewReason: c.ReviewReason, ReviewedBy: c.ReviewedBy,
+		Assignment: c.Assignment, Title: c.Title, State: c.State, Accept: c.Accept, ReviewReason: c.ReviewReason, ReviewedBy: c.ReviewedBy,
 		Report: c.Report, LastEvent: c.LastEvent,
 	}
 }
 
 func (s ChildSummary) child(handle string) Child {
 	return Child{
-		Handle: handle, Title: s.Title, State: s.State, Accept: s.Accept, ReviewReason: s.ReviewReason, ReviewedBy: s.ReviewedBy,
+		Assignment: s.Assignment, Handle: handle, Title: s.Title, State: s.State, Accept: s.Accept, ReviewReason: s.ReviewReason, ReviewedBy: s.ReviewedBy,
 		Report: s.Report, LastEvent: s.LastEvent,
 	}
 }

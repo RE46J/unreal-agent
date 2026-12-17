@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/unreallabsai/unreal-agent/harness/contextengine"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
@@ -86,12 +87,13 @@ func (b *builder) SetHistoryItem(item sessionstore.Item) {
 	b.sourceOutputIndex = 0
 	if item.Kind == sessionstore.ItemFork {
 		b.forkSequence = item.Sequence
+		b.lastResponseAt = time.Time{}
 		b.window = windowProjection{}
 		b.windowTurn = windowTurn{}
 		b.recordedContextPolicy = nil
 		b.rebuildHistoricalWindow = false
 		b.selectionContinuation = false
-		clear(b.derived)
+		b.forgetProjection()
 		b.estimate = derivedEstimate{}
 	}
 }
@@ -195,6 +197,7 @@ func (b *builder) contextResponse(response llm.Response) {
 			_, acknowledgeWindow = b.turnBounds[source.TurnID]
 		}
 		b.acknowledgeContinuation(response)
+		b.lastResponseAt = b.source.RecordedAt
 		b.lastInput, b.lastInputKnown = 0, false
 		b.lastEstimate = requestEstimate{}
 		input, known := int64(0), false
@@ -245,6 +248,7 @@ func (b *builder) contextResponse(response llm.Response) {
 				continue
 			}
 			hasToolCall = true
+			b.noteRead(call)
 			b.callOrigins[call.CallID] = b.historyProvider
 			var args struct {
 				MaxOutputLength int `json:"max_output_length"`
@@ -458,7 +462,7 @@ func (b *builder) deriveUnit(u contextengine.Unit) []llm.Item {
 	if u.ID <= b.window.fitThrough {
 		fit = windowFitForUnit(u, b.window.fitExcerptChars, b.window.fitPreserveInputs)
 	}
-	rendered := b.renderUnit(u, b.excerptChars(), fit)
+	rendered := b.projectRead(&b.reads, u, b.renderUnit(u, b.excerptChars(), fit))
 	for i := range rendered {
 		rendered[i].Responses = &llm.ItemEncoding{}
 	}
@@ -638,7 +642,7 @@ func (b *builder) ApplyContext(r sessionstore.ContextRecord) {
 		}
 	case "runtime":
 		b.portableBefore = r.Through
-		clear(b.derived)
+		b.forgetProjection()
 		b.estimate = derivedEstimate{}
 		b.addUnit(llm.Item{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleUser, Text: "Runtime changed to " + r.Provider + " / " + r.Model + "."}}, contextengine.UserMessage, contextengine.Keep, false, "")
 	}
@@ -663,7 +667,7 @@ func (b *builder) applyHistoricalToolProjection(id string, items []llm.Item) {
 		if u, ok := b.engine.ResolveUnit(id); ok {
 			if group := b.continuations[u.Group]; group != nil && !group.portable {
 				group.portable = true
-				clear(b.derived)
+				b.forgetProjection()
 				b.estimate = derivedEstimate{}
 			}
 		}

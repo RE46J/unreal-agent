@@ -19,16 +19,18 @@ import (
 )
 
 type translator struct {
-	action    string
-	session   *host.Session
-	owner     session.ID
-	child     bool
-	templates map[string]runtime.Template
-	resolve   func(string, runtime.Template, *runtime.RuntimeRequest) (runtime.Template, error)
+	action         string
+	startOptions   runtime.StartOptions
+	bindingContext context.Context
+	session        *host.Session
+	owner          session.ID
+	child          bool
+	templates      map[string]runtime.Template
+	resolve        func(string, runtime.Template, *runtime.RuntimeRequest) (runtime.Template, error)
 }
 
 // BindRuntime exposes model selection wherever the Host binds child runtimes.
-func BindRuntime(extensions []tool.Extension, ctx context.Context, owner *host.Session, resolve runtime.RuntimeResolver) {
+func BindRuntime(extensions []tool.Extension, ctx context.Context, owner *host.Session, resolve runtime.RuntimeResolver, sources ...runtime.PurposeSource) {
 	for i := range extensions {
 		t, ok := extensions[i].Translator.(*translator)
 		if !ok || t.action != "start" {
@@ -42,6 +44,12 @@ func BindRuntime(extensions []tool.Extension, ctx context.Context, owner *host.S
 			return resolve(ctx, owner, name, base, r)
 		}
 		props := extensions[i].Definition.Tool.Parameters["properties"].(map[string]any)
+		if len(sources) > 0 && sources[0] != nil {
+			t.startOptions.Purposes = sources[0]
+			t.bindingContext = ctx
+			props["purpose_id"] = map[string]any{"type": "string", "description": "Configured purpose ID. Discover with action purposes and template *. For a start, template * selects its allowed role. Use purpose IDs to honor parents and concurrency limits. Review members participate together."}
+			props["action"].(map[string]any)["enum"] = []string{"start", "continue", "list", "show", "wait", "purposes"}
+		}
 		props["model"] = map[string]any{"type": "string", "description": "Model ID in an available provider catalog. Omit to use the role's selection."}
 		props["provider"] = map[string]any{"type": "string", "description": "Registered provider ID. Required when multiple providers offer the model."}
 		props["effort"] = map[string]any{"type": "string", "description": "Reasoning effort offered by the selected model."}
@@ -88,7 +96,7 @@ func Extensions(owner session.ID, templates map[string]runtime.Template, child b
 		isChild                   bool
 	}{
 		{"SubagentStart", "start", "Start a child (the default action) or list, show, or wait for owned children. For list, show, or wait, use a template name or * for all roles. Show also takes a handle. For same-scope rework or re-review only, use continue with template *, ended handle and task (new instructions); the original runtime and history are reused. The start can queue when the Session tree is at capacity.", map[string]any{
-			"template": map[string]any{"type": "string"}, "task": map[string]any{"type": "string"}, "brief": brief,
+			"template": map[string]any{"type": "string"}, "work_id": map[string]any{"type": "string", "description": "Optional stable work ID. Reuse for reassignment of the same task."}, "task": map[string]any{"type": "string"}, "brief": brief,
 			"action":          map[string]any{"type": "string", "enum": []string{"start", "continue", "list", "show", "wait"}},
 			"handle":          map[string]any{"type": "string", "description": "Owned child handle. Optional for wait."},
 			"all":             map[string]any{"type": "boolean", "description": "Include ended children in list."},
@@ -110,6 +118,8 @@ func Extensions(owner session.ID, templates map[string]runtime.Template, child b
 }
 func (t *translator) Translate(ctx tool.Context, call llm.ToolCall) tool.CallStatus {
 	var args struct {
+		PurposeID    string                  `json:"purpose_id"`
+		WorkID       string                  `json:"work_id"`
 		Action       string                  `json:"action"`
 		All          bool                    `json:"all"`
 		WaitSeconds  int                     `json:"timeout_seconds"`
@@ -162,7 +172,15 @@ func (t *translator) Translate(ctx tool.Context, call llm.ToolCall) tool.CallSta
 		p.Review, p.Text = args.Decision, args.Reason
 	}
 	if t.action == "start" && args.Action != "" && args.Action != "start" {
+		if args.WorkID != "" || args.PurposeID != "" {
+			return tool.ErrorStatus("Only a new start takes purpose_id and work_id", 0)
+		}
 		switch args.Action {
+		case "purposes":
+			if t.startOptions.Purposes == nil {
+				return tool.ErrorStatus("Purpose discovery unavailable", 0)
+			}
+			p.Action = "purposes"
 		case "continue":
 			if args.Provider != "" || args.Model != "" || args.Effort != "" || args.Runtime != nil || args.Brief != (runtime.BriefFields{}) {
 				return tool.ErrorStatus("Continue uses the original runtime and brief", 0)
@@ -181,11 +199,16 @@ func (t *translator) Translate(ctx tool.Context, call llm.ToolCall) tool.CallSta
 	}
 	if p.Action == "start" {
 		p.UsageReceipt = true
-		config, ok := t.templates[args.Template]
-		if !ok {
-			return tool.ErrorStatus("Unknown child template", 0)
+		options := t.startOptions
+		options.PurposeID = args.PurposeID
+		name, config, err := options.ResolveStart(t.bindingContext, t.owner, t.templates, args.Template)
+		if err != nil {
+			if re, ok := err.(*runtime.RuntimeError); ok && re.Code == "invalid_template" {
+				return tool.ErrorStatus("Unknown child template", 0)
+			}
+			return tool.ErrorStatus(err.Error(), 0)
 		}
-		p.Template = args.Template
+		p.Template, p.WorkID = name, args.WorkID
 		request := args.Runtime
 		if t.child {
 			// Older nested calls used a removed runtime field. Keep their
@@ -200,9 +223,15 @@ func (t *translator) Translate(ctx tool.Context, call llm.ToolCall) tool.CallSta
 		}
 		if t.resolve != nil {
 			var e error
-			config, e = t.resolve(args.Template, config, request)
+			base := config
+			config, e = t.resolve(name, config, request)
 			if e != nil {
-				return tool.ErrorStatus(e.Error(), 0)
+				return tool.ErrorStatus(base.PurposeError(e, request).Error(), 0)
+			}
+			if args.PurposeID != "" && request != nil {
+				copy := *request
+				copy.Effort = copy.Effort.Normalize()
+				p.RuntimeOverride = &copy
 			}
 			p.RuntimeBound = true
 		} else if request != nil {
@@ -264,6 +293,9 @@ func (t *translator) TranslateResult(id string, status tool.CallStatus, ops []op
 				Preview     string `json:",omitzero"`
 			}{Handle: op.ID, Status: op.Status, Message: s.TerminalResult}
 			plan, _ := runtime.DecodePlan(op)
+			if plan.Action == "purposes" && op.Status == operation.StatusCompleted && s.TerminalError == "" {
+				return llm.ToolResult{CallID: id, Output: []llm.ToolResultOutput{{Kind: llm.ToolResultText, Value: s.TerminalResult}}}, nil
+			}
 			if t.action == "start" && plan.Action == "start" && plan.UsageReceipt {
 				value.Selection, value.Budget = plan.SelectionText(), plan.BudgetText()
 				if handle, err := runtime.DecodeHandle(op); err == nil {

@@ -152,7 +152,7 @@ func TestPastedMultilineChildCommandReachesProductionStartHandler(t *testing.T) 
 	if q.ChildRuntime == nil || q.ChildRuntime.Provider != "openai-codex" || q.ChildRuntime.Model != "gpt-6.1-sol" || q.ChildRuntime.Effort != "medium" {
 		t.Fatal("child start lost explicit provider/model/effort")
 	}
-	waitInteractive(t, func() bool { return strings.Contains(out.String(), "Child start accepted") })
+	waitInteractive(t, func() bool { return strings.Contains(out.String(), "起動依頼を受け付けました。") })
 	after, err := json.Marshal(client.view)
 	if err != nil || !reflect.DeepEqual(before, after) || delegated.Load() != 0 || client.submissions.Load() != 0 || len(starts) != 0 {
 		t.Fatal("child command mutated parent history/Operations, repeated, or fell through")

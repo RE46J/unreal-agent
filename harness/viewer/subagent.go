@@ -35,13 +35,26 @@ func DecodeSubagent(parent session.ID, op operation.Operation) (Child, bool, err
 	if plan.ParentID != parent {
 		return Child{}, false, fmt.Errorf("subagent parent identity mismatch")
 	}
+	var launch LaunchState
+	if (plan.Action == "start" || plan.Action == "continue") && !terminal(op.Status) {
+		launch = Launching
+		if len(state.Handle) != 0 {
+			if h, err := subagent.DecodeHandle(op); err == nil {
+				if h.Started {
+					launch = ""
+				} else if h.QueuedAhead != nil {
+					launch = Queued
+				}
+			}
+		}
+	}
 	if plan.Action == "continue" {
-		return Child{handle: plan.Handle, rework: plan.Rework}, false, nil
+		return Child{handle: plan.Handle, rework: plan.Rework, Launch: launch}, false, nil
 	}
 	if plan.Action != "start" {
 		return Child{}, false, nil
 	}
-	return Child{ID: plan.ChildID, Label: strings.Clone(short(taskTitle(plan.Title()))), Selection: sessionstore.SelectionFromConfiguration(plan.Configuration.Runtime)}, true, nil
+	return Child{ID: plan.ChildID, Launch: launch, Label: strings.Clone(short(taskTitle(plan.Title()))), Selection: sessionstore.SelectionFromConfiguration(plan.Configuration.Runtime)}, true, nil
 }
 func DecodeFinish(item host.HistoryItem) (*Finish, error) {
 	if item.Kind != sessionstore.ItemHostRecord {

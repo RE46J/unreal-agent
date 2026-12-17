@@ -58,6 +58,7 @@ type RuntimeConfig struct {
 	// Child starts resolve current operator choices; recovery validates the
 	// already recorded runtime without selecting a different model.
 	ResolveChildRuntime   subagent.RuntimeResolver
+	ChildPurposes         subagent.PurposeSource
 	ValidateChildTemplate func(subagent.Template, subagent.Template) error
 	// Context is a versioned, disposable projection strategy. It is deliberately
 	// outside immutable runtime/auth identity, so old histories need no migration.

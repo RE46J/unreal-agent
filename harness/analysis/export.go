@@ -9,6 +9,8 @@ import (
 
 func Encode(r Report, format string) ([]byte, error) {
 	switch strings.ToLower(format) {
+	case "csv", "research json":
+		return encodeComparison(r, strings.EqualFold(format, "csv"))
 	case "json":
 		return json.Marshal(r, jsontext.WithIndent("  "))
 	case "markdown":
@@ -27,7 +29,7 @@ func Encode(r Report, format string) ([]byte, error) {
 		}
 		return []byte(b.String()), nil
 	default:
-		return nil, errors.New("export format must be JSON or Markdown")
+		return nil, errors.New("export format must be JSON, Markdown, Research JSON or CSV")
 	}
 }
 func markdownText(s string) string {

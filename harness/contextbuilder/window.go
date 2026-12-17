@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/unreallabsai/unreal-agent/harness/contextengine"
@@ -85,7 +86,7 @@ func (b *builder) refreshContextPolicy(persist func(sessionstore.ContextRecord) 
 		}
 	}
 	if b.window.header == "" && b.excerptChars() != config.ForRole(b.provider, b.contextRole).ToolOutputExcerptChars {
-		clear(b.derived)
+		b.forgetProjection()
 		b.estimate = derivedEstimate{}
 	}
 	b.contextConfig = config
@@ -112,7 +113,7 @@ func (b *builder) SetWindowPrompt(render llm.WindowPrompt) {
 	// provider resets the estimate in SetRuntimeProvider.
 	if (b.windowPrompt == nil) != (render == nil) {
 		b.estimate = derivedEstimate{}
-		clear(b.derived)
+		b.forgetProjection()
 	}
 	b.windowPrompt = render
 }
@@ -196,7 +197,7 @@ func (b *builder) applyWindow(r sessionstore.ContextRecord) {
 	} else {
 		b.window.deliveredThrough = delivered
 	}
-	clear(b.derived)
+	b.forgetProjection()
 	b.estimate = derivedEstimate{}
 }
 
@@ -282,10 +283,17 @@ func (b *builder) prepareWindow(ctx context.Context, persist func(sessionstore.C
 	}
 	headerChanged := b.window.header != "" && b.window.header != header
 	headerRebuild := headerChanged || b.selectionContinuation || b.rebuildHistoricalWindow
+	// Only consider an earlier rebuild on an actual request after inactivity.
+	// A user-selected interval never triggers synthetic keepalives. A fresh or
+	// small window and private CLI conversations keep their normal lifecycle.
+	cold := !midTurn && !headerRebuild && !overBudget && !atThreshold && !providerOverflow &&
+		b.windowPrompt == nil && config.CacheRewarmMinutes > 0 && !b.lastResponseAt.IsZero() &&
+		!b.window.firstRequest && b.window.header != "" && growth >= config.RebuildTarget(budget.Input) &&
+		b.source.RecordedAt.Sub(b.lastResponseAt)/time.Minute >= time.Duration(config.CacheRewarmMinutes)
 	if !midTurn && b.window.midTurn && b.window.firstRequest && !overBudget && !providerOverflow && !headerRebuild {
 		return false, nil // use the just-committed tool boundary for its first request
 	}
-	if !atThreshold && !overBudget && !providerOverflow && !headerRebuild {
+	if !cold && !atThreshold && !overBudget && !providerOverflow && !headerRebuild {
 		if midTurn || b.window.header != "" {
 			return false, nil
 		}
@@ -394,6 +402,12 @@ func (b *builder) prepareWindow(ctx context.Context, persist func(sessionstore.C
 		tailStats.Previous = &previous
 	}
 	var causes []string
+	if cold {
+		if after >= estimate || after >= before {
+			return false, nil
+		}
+		causes = append(causes, "after_idle")
+	}
 	if atThreshold {
 		causes = append(causes, "threshold")
 	}
@@ -661,8 +675,9 @@ func (b *builder) selectWindowTail(units []contextengine.Unit, required map[stri
 
 func (b *builder) renderWindowTail(tail *windowTail, excerpt int, fit *int, preserveInputs bool) {
 	tail.items = tail.items[:0]
+	var reads visibleReads
 	for _, u := range tail.units {
-		tail.items = append(tail.items, b.renderUnit(u, excerpt, windowFitForUnit(u, fit, preserveInputs))...)
+		tail.items = append(tail.items, b.projectRead(&reads, u, b.renderUnit(u, excerpt, windowFitForUnit(u, fit, preserveInputs)))...)
 	}
 }
 

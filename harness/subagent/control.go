@@ -65,7 +65,7 @@ func ContinuationPlan(owner *host.Session, handle operation.ID, text string) (Pl
 	if !ok || !terminalStatus(current.Status) {
 		return Plan{}, fmt.Errorf("child is running; use subagent send %s", handle)
 	}
-	next := Plan{Version: 1, Action: "continue", ParentID: owner.ID, Handle: handle, Text: text, Rework: rework + 1, Notify: true}
+	next := Plan{Version: 1, Action: "continue", WorkID: p.WorkID, ParentID: owner.ID, Handle: handle, Text: text, Rework: rework + 1, Notify: true}
 	return next, next.Validate()
 }
 

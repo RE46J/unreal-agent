@@ -45,7 +45,7 @@ func TestKeyReportsFromWindowsTerminal(t *testing.T) {
 	}
 }
 
-func TestOldFailuresLeaveTheDock(t *testing.T) {
+func TestTerminalFailuresLeaveTheDockWithoutInput(t *testing.T) {
 	now := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 	failed := func(id string, ended time.Time) viewer.Row {
 		return viewer.Row{ID: session.ID("s/" + id), Label: id, ParentID: "s", CreatedAt: ended.Add(-time.Minute), ParentOperationStatus: operation.StatusFailed,
@@ -61,7 +61,7 @@ func TestOldFailuresLeaveTheDock(t *testing.T) {
 		text = append(text, l.plain())
 	}
 	got := strings.Join(text, "\n")
-	if !strings.Contains(got, "失敗 1") {
-		t.Fatalf("dock should keep only the recent failure:\n%s", got)
+	if got != "" {
+		t.Fatalf("dock should not retain any ended failures:\n%s", got)
 	}
 }

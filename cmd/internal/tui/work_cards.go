@@ -221,12 +221,6 @@ func newWorkCardIndex(s Snapshot, panel viewer.PanelSnapshot, now time.Time, nam
 	marks := childMarks(rows)
 	states := make(map[session.ID]visualState, len(rows))
 	activeDescendant := activeChildAncestors(rows, s)
-	lastUser := s.LastUserAt
-	for _, e := range s.Entries {
-		if e.Role == "you" && e.At.After(lastUser) {
-			lastUser = e.At
-		}
-	}
 	for _, r := range rows {
 		states[r.ID] = childVisualState(r, s)
 	}
@@ -255,16 +249,17 @@ func newWorkCardIndex(s Snapshot, panel viewer.PanelSnapshot, now time.Time, nam
 	var beads []workBead
 	for _, r := range rows {
 		state := states[r.ID]
-		keep := !state.ended() || state == stateFailed && (activeDescendant[r.ID] || r.Finish != nil && r.Finish.RecordedAt.After(lastUser))
+		keep := !state.ended() || state == stateFailed && activeDescendant[r.ID]
 		retained[r.ID] = keep
 		if keep {
 			lineage[r.ParentID] = append(lineage[r.ParentID], r)
 		} else {
-			// Activity after a finish is not a completion timestamp. Without
-			// Finish, keep the time unknown and use ID only as a stable tie-break.
+			// Only explicit end times can order completion records.
 			var at time.Time
 			if r.Finish != nil {
 				at = r.Finish.RecordedAt
+			} else if r.End != nil {
+				at = r.End.EndedAt
 			}
 			beads = append(beads, workBead{id: r.ID, state: state, at: at})
 		}
@@ -353,7 +348,7 @@ func newWorkCardIndex(s Snapshot, panel viewer.PanelSnapshot, now time.Time, nam
 					continue
 				}
 				for _, op := range parent.Operations {
-					if op.ID == r.ParentOperationID && op.Elapsed.Known {
+					if op.ID == childAttemptID(r) && op.Elapsed.Known {
 						timing = cardTiming{value: op.Elapsed.Value, known: true, running: !terminalStatus(op.Status) && parent.Runtime == viewer.RuntimeRunning}
 						break
 					}

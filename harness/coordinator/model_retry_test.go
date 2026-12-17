@@ -253,7 +253,10 @@ func TestParentContextSummaryFailureKeepsChild(t *testing.T) {
 		startModelFailureTestChild(t, run)
 		run.input(t, externalEvent(t, 20, "latest", "Continue"))
 		run.assertRunning(t)
-		if calls.Load() != 2 || len(activities) != 1 || activities[0].Kind != llm.ActivityModelFailure || !strings.Contains(activities[0].Reason, "summary endpoint unavailable") || !run.current.hasPendingOperations() {
+		if calls.Load() != 2 || len(activities) != 3 ||
+			activities[0].Kind != "child_wait_begin" || activities[1].Kind != "child_wait_end" ||
+			!activities[1].StartedAt.After(activities[0].StartedAt) ||
+			activities[2].Kind != llm.ActivityModelFailure || !strings.Contains(activities[2].Reason, "summary endpoint unavailable") || !run.current.hasPendingOperations() {
 			t.Fatal("overflow recovery retried or terminated the Session after the summary failed", calls.Load(), activities)
 		}
 		run.input(t, progressPeerInput(t, "reply", "message", "child has a result"))

@@ -20,7 +20,7 @@ For a subscription connection, prepare the login inside the Linux environment wh
 - **Codex:** Install the official Codex CLI and run `codex login` in Bash with your ChatGPT subscription.
 - **Docker Sandbox (host-managed Codex OAuth):** Prepare the host login instead. See [Providers — Docker Sandboxes Codex OAuth](providers.md#docker-sandboxes-codex-oauth).
 
-> **Note:** Running `/login` inside Unreal displays subscription sign-in instructions. With neither subscription ready, installation still succeeds (exit code `0`). After a later login, run `/model refresh` and select the connection; no reinstall is needed. If you explicitly disabled a subscription provider, re-enable it with `bash development.sh --configure-providers --codex-auto` for Codex or `bash development.sh --configure-providers` for Claude.
+> **Note:** Use `/login` to launch the official ChatGPT, Claude or Copilot login command. You can also change a managed API key or add a named OpenAI-compatible service from the terminal. With neither subscription ready, installation still succeeds (exit code `0`). After a later login, run `/model refresh` and select the connection; no reinstall is needed. If you explicitly disabled a subscription provider, re-enable it with `bash development.sh --configure-providers --codex-auto` for Codex or `bash development.sh --configure-providers` for Claude.
 
 ### Optional: Register an API Key Connection
 

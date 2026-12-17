@@ -5,6 +5,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
+	"github.com/unreallabsai/unreal-agent/harness/provider"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	"github.com/unreallabsai/unreal-agent/internal/buildfeatures"
 	"slices"
@@ -13,6 +14,9 @@ import (
 
 // Picker is UI-local, using the slash menu's selection window and styles.
 type Picker struct {
+	versionIndex        int
+	localModels         bool
+	Matrix              *purposeMatrix
 	PermissionRevision  uint64
 	PermissionOperation string
 	Instructions        []string
@@ -59,7 +63,11 @@ func providerPicker(providers []modelcatalog.Provider, current *sessionstore.Run
 		p.Revision = current.Revision
 	}
 	for i, b := range providers {
-		label := SafeText(b.Name) + " · " + SafeText(b.Availability)
+		state := b.Availability
+		if provider.IsCompatible(b.ID) && state == "available" {
+			state = "設定済み"
+		}
+		label := SafeText(b.Name) + " · " + SafeText(state)
 		hint := ""
 		if b.Reason != "" {
 			hint = b.Reason.ProviderHint(b.ID)
@@ -239,11 +247,42 @@ func pickerRows(p *Picker, u UIState, l layout, budget int) ([]line, int) {
 	if p == nil || budget <= 0 {
 		return nil, 0
 	}
-	title := p.Title
-	if u.Theme.ASCII {
-		title = strings.ReplaceAll(title, " · ", " / ")
+	rows := []line{l.gutter("", "", textLine(pickerTitle(p, u.Theme), strong).clip(l.text))}
+	options, offset := pickerOptions(p, u, l, budget-1)
+	return append(rows, options...), offset
+}
+
+func pickerTitle(p *Picker, t Theme) string {
+	if t.ASCII {
+		return strings.ReplaceAll(p.Title, " · ", " / ")
 	}
-	rows := []line{l.gutter("", "", textLine(title, strong).clip(l.text))}
+	return p.Title
+}
+
+// Dialog editors draw their own caret. Keep its surrounding graphemes in
+// view when a URL or model name extends past the terminal edge.
+func pickerText(p *Picker, value string, st style, width int) line {
+	row := textLine(value, st)
+	if (p.Kind == "login" || p.Kind == "display") && row.width() > width {
+		if caret := slices.IndexFunc(row, func(g glyph) bool { return g.text == "▏" }); caret >= 0 {
+			first, space := caret, width-row[caret].width
+			for first > 0 && row[first-1].width <= space {
+				first--
+				space -= row[first].width
+			}
+			row = row[first:]
+		}
+	}
+	return row.clip(width)
+}
+
+// In the chat dock the title occupies the separator. Full-screen views use
+// pickerRows, which renders it on a line of its own.
+func pickerOptions(p *Picker, u UIState, l layout, budget int) ([]line, int) {
+	if budget <= 0 {
+		return nil, 0
+	}
+	var rows []line
 	for _, instruction := range p.Instructions {
 		for _, wrapped := range wrapLine(textLine(instruction, warningStyle), l.text, true, 0) {
 			if len(rows) < budget-2 {
@@ -251,8 +290,8 @@ func pickerRows(p *Picker, u UIState, l layout, budget int) ([]line, int) {
 			}
 		}
 	}
-	if p.Hint != "" && budget >= 3 {
-		rows = append(rows, l.gutter("", "", textLine(p.Hint, warningStyle).clip(l.text)))
+	if p.Hint != "" && len(rows) < budget-min(1, len(p.Options)) {
+		rows = append(rows, l.gutter("", "", pickerText(p, p.Hint, warningStyle, l.text)))
 	}
 	limit := max(0, budget-len(rows))
 	start, end := menuWindow(len(p.Options), p.Selection, p.Offset, limit)
@@ -273,7 +312,7 @@ func pickerRows(p *Picker, u UIState, l layout, budget int) ([]line, int) {
 			}
 			label = check + label
 		}
-		rows = append(rows, l.gutter("", mark, textLine(label, st).clip(l.text)))
+		rows = append(rows, l.gutter("", mark, pickerText(p, label, st, l.text)))
 	}
 	if (end < len(p.Options) || p.Kind == "copy" && p.CopyOlder) && len(rows) < budget {
 		rows = append(rows, l.gutter("", "", textLine(u.Theme.symbol("↓", "v")+" more", meta)))

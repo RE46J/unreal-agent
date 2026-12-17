@@ -135,14 +135,14 @@ func TestWorkCardsStallAtFiveMinutesChangesStripeAndText(t *testing.T) {
 	}
 }
 
-func TestWorkCardsRetainFailureAfterUserOrWithActiveDescendants(t *testing.T) {
+func TestWorkCardsMoveFailuresToBeadsIndependentlyOfUserInput(t *testing.T) {
 	now := time.Unix(10000, 0)
 	for _, tc := range []struct {
 		name             string
 		finish           time.Time
 		activeDescendant bool
 		keep             bool
-	}{{"before user", now.Add(-2 * time.Minute), false, false}, {"same as user", now.Add(-time.Minute), false, false}, {"after user", now.Add(-30 * time.Second), false, true}, {"active descendant", now.Add(-2 * time.Minute), true, true}} {
+	}{{"before user", now.Add(-2 * time.Minute), false, false}, {"same as user", now.Add(-time.Minute), false, false}, {"after user", now.Add(-30 * time.Second), false, false}, {"active descendant", now.Add(-2 * time.Minute), true, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, u := idleSnapshot(), plainUI()
 			s.Entries = []Entry{{Role: "you", At: now.Add(-time.Minute)}}
@@ -353,7 +353,7 @@ func TestWorkCardsMainPulseJapanese(t *testing.T) {
 func TestChildDockSingleLineBadgesStatesAndOverflow(t *testing.T) {
 	s, u := idleSnapshot(), childUI(30)
 	rows := childDock(s, u, makeLayout(45, 20), false)
-	if len(rows) != 1 || rows[0].plain() != "子  [A]▸ [B]▸ [C]▸ +27   作業中 30 · 失敗 0" || rows[0].width() > 44 {
+	if len(rows) != 1 || rows[0].plain() != "子  [A]▸ [B]▸ [C]▸ [D]▸ [E]▸ +25   作業中 30" || rows[0].width() > 44 {
 		t.Fatal("one-line dock", plainRows(rows), rows[0].width())
 	}
 	u = childUI(4)
@@ -364,12 +364,12 @@ func TestChildDockSingleLineBadgesStatesAndOverflow(t *testing.T) {
 	u.Viewer.Rows[4].NeedsResync = true
 	s.Permissions.Pending = []permission.Pending{{ID: "op-0"}}
 	rows = childDock(s, u, makeLayout(100, 24), false)
-	if got := rows[0].plain(); got != "子  [A]▸ [B]▸ [C]✗ [D]?   作業中 2 · 失敗 1  不明 1" {
+	if got := rows[0].plain(); got != "子  [A]▸ [B]▸ [D]?   作業中 2  不明 1" {
 		t.Fatalf("typed states = %q", got)
 	}
 	u.Now = time.Unix(10000, 0)
 	u.Viewer.Rows[1].LastActivityAt = u.Now.Add(-5 * time.Minute)
-	u.Viewer.Rows[3].LastActivityAt = u.Now.Add(-time.Minute) // a recent failure stays
+	u.Viewer.Rows[3].LastActivityAt = u.Now.Add(-time.Minute) // even a recent terminal failure leaves
 	rows = childDock(s, u, makeLayout(100, 24), false)
 	if !strings.Contains(rows[0].plain(), "[A]!") || rows[0][6].style.fg != stateStall {
 		t.Fatal("stalled dock state", plainRows(rows))
@@ -378,8 +378,8 @@ func TestChildDockSingleLineBadgesStatesAndOverflow(t *testing.T) {
 	u.Viewer.Rows[4].ParentOperationStatus = operation.StatusCompleted
 	u.Viewer.Rows[4].Finish = &viewer.Finish{Status: "success"}
 	rows = childDock(s, u, makeLayout(100, 24), false)
-	if got := rows[0].plain(); strings.Contains(got, "[D]") || !strings.Contains(got, "[C]✗") {
-		t.Fatalf("finished child stays in the dock or failure left it: %q", got)
+	if got := rows[0].plain(); strings.Contains(got, "[D]") || strings.Contains(got, "[C]") {
+		t.Fatalf("terminal child in the dock: %q", got)
 	}
 }
 

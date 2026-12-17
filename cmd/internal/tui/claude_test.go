@@ -92,10 +92,7 @@ func TestClaudeClosedInitFailureBandUsesFirstLine(t *testing.T) {
 			if brackets > 0 {
 				want = "[" + want + "]"
 			}
-			bandAt := size[1] - 5
-			if size[1] < 16 {
-				bandAt++
-			}
+			bandAt := size[1] - 4
 			band := sgrRE.ReplaceAllString(f.Lines[bandAt], "")
 			if band != want || !strings.Contains(text, "この接続先ではツールを使えません") || strings.Contains(text, failure) || len(f.Lines) != size[1] || f.CursorY != size[1]-2 {
 				t.Fatal("bounded failure hid the closed reason or moved composer", size)

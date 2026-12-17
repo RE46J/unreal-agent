@@ -122,6 +122,12 @@ func topologyState(state visualState) (string, bool) {
 		return "done", false
 	case stateFailed:
 		return "failed", false
+	case stateStarting:
+		return "starting", false
+	case stateQueued:
+		return "queued", false
+	case stateUsageWait:
+		return "usage_wait", false
 	case stateWorking:
 		return "running", true
 	case stateCanceling:
@@ -239,6 +245,9 @@ func BuildOrchestration(s Snapshot, panel viewer.PanelSnapshot, now time.Time, l
 	spawn := map[string]bool{}
 	for _, r := range rows {
 		spawn["agent:"+string(r.ParentID)+"/op:"+string(r.ParentOperationID)] = true
+		if r.ParentAttemptID != "" {
+			spawn["agent:"+string(r.ParentID)+"/op:"+string(r.ParentAttemptID)] = true
+		}
 		if !chosen[r.ID] {
 			out.Hidden++
 			continue

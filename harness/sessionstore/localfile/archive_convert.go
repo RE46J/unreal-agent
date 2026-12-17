@@ -133,6 +133,11 @@ func (s *Store) convertArchive(ctx context.Context, r *ArchiveConversion, compre
 	if existing != nil && !existing.Mode().IsRegular() {
 		return fmt.Errorf("not a regular file: %s", target)
 	}
+	if errors.Is(srcErr, fs.ErrNotExist) && errors.Is(dstErr, fs.ErrNotExist) {
+		if ref, err := readCold(base, r.Child); err == nil && !ref.Verified.IsZero() {
+			return nil
+		}
+	}
 	if errors.Is(srcErr, fs.ErrNotExist) && existing != nil {
 		return nil
 	}

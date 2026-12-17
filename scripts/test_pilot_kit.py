@@ -222,9 +222,11 @@ class KitSnapshotTests(unittest.TestCase):
         self.assertEqual(list(protected.iterdir()), [])
 
     def test_doctor_reports_actual_execution_failure(self):
-        binary = self.package / "unreal"
+        # self.package is shared by the whole class, including later installs.
+        package = shutil.copytree(self.package, self.root / "broken-kit")
+        binary = package / "unreal"
         binary.write_text("#!/bin/sh\nexit 42\n"); binary.chmod(0o700)
-        result = self.run_script("doctor.sh")
+        result = self.run_script("doctor.sh", package=package)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unreal: non-inference CLI check failed", result.stderr)
 

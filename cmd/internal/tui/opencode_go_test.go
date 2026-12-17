@@ -9,6 +9,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
+	"github.com/unreallabsai/unreal-agent/internal/buildfeatures"
 )
 
 // /login explains how to save the OpenCode Go key in another shell; the TUI
@@ -24,15 +25,25 @@ func TestLoginShowsOpenCodeGoKeyCommand(t *testing.T) {
 		waitFor(t, func() bool { return strings.Contains(out.text(), "入力待ち") })
 		keys <- Key{Text: "/login"}
 		keys <- Key{Name: "enter"}
-		waitFor(t, func() bool { return strings.Contains(out.text(), "Extra Usage") })
-		text := out.text()
-		for _, want := range []string{"codex login", "claude を起動", "OpenCode Go", "キーは画面に出ません", "/model refresh", "docs/opencode-go.md"} {
-			if !strings.Contains(text, want) {
-				t.Fatal(want, text)
-			}
+		marker := "Extra Usage"
+		if !buildfeatures.OpenCodeGoEnabled {
+			marker = buildfeatures.OpenCodeGoDisabledMessage
 		}
-		if strings.Contains(text, command) != (given != "") || given == "" && strings.Contains(text, "pbpaste |") {
-			t.Fatal("key command", given != "", text)
+		waitFor(t, func() bool { return strings.Contains(out.text(), marker) })
+		text := out.text()
+		if !buildfeatures.OpenCodeGoEnabled {
+			if strings.Contains(text, "Extra Usage") || strings.Contains(text, command) || !strings.Contains(text, "codex login") || !strings.Contains(text, "claude を起動") {
+				t.Fatal("disabled build must omit Go key setup and preserve other subscription instructions", text)
+			}
+		} else {
+			for _, want := range []string{"codex login", "claude を起動", "OpenCode Go", "キーは画面に出ません", "/model refresh", "docs/opencode-go.md"} {
+				if !strings.Contains(text, want) {
+					t.Fatal(want, text)
+				}
+			}
+			if strings.Contains(text, command) != (given != "") || given == "" && strings.Contains(text, "pbpaste |") {
+				t.Fatal("key command", given != "", text)
+			}
 		}
 		for _, gone := range []string{"PROVIDER ID", "API key", "store key", "private:", "pkill"} {
 			if strings.Contains(text, gone) {

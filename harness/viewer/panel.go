@@ -147,7 +147,7 @@ func (p *Panel) childTargets(now time.Time) (targets, wanted []session.ID) {
 	_, supportsTree := p.client.Reader.(topologyInspector)
 	var candidates []session.ID
 	for _, r := range p.client.Model.Rows(now) {
-		if (r.ParentID == p.parent || supportsTree && r.Depth > 1) && r.ID != selected && r.Finish == nil && !terminal(r.ParentOperationStatus) {
+		if (r.ParentID == p.parent || supportsTree && r.Depth > 1) && r.ID != selected && r.ParentRuntime != RuntimeStopped && r.Finish == nil && !terminal(r.ParentOperationStatus) {
 			candidates = append(candidates, r.ID)
 		}
 	}
@@ -454,10 +454,10 @@ func (p *Panel) execute(ctx context.Context, r panelRequest) string {
 	p.mu.Unlock()
 	p.notify()
 	if err != nil {
-		return "child request failed: " + SafeText(err.Error()) + "; /child-retry reuses its input ID"
+		return "Child request failed. " + SafeText(err.Error()) + "  Retry with /child-retry."
 	}
 	if r.action == "/child-resume" {
-		return "parent ownership confirmed; child recovery is owned by the host"
+		return "Resume request checked. Watch the child status for progress."
 	}
-	return "sent to " + SafeText(string(r.child)) + "; its state updates as it runs"
+	return "Cancellation request sent to child. Watch the status for completion."
 }

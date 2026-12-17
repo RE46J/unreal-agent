@@ -196,10 +196,10 @@ func TestSubmitRetryAndControlUseSeparateChannels(t *testing.T) {
 	waitFor(t, func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.inputs) == 2 })
 	waitFor(t, func() bool {
 		// Submit reaching the fake does not mean Run has consumed its result.
-		// Old output may still contain an earlier idle keybar; require the
+		// Old output may still contain an earlier command menu; require the
 		// current screen to leave both the command menu and pending request.
 		value := out.text()
-		return strings.Contains(value, "› Ask, or type / for commands") && strings.Contains(value, "^C stop session") && !strings.Contains(value, "^C cancel waiting")
+		return strings.Contains(value, "› Ask, or type / for commands") && !strings.Contains(value, "^C stop session") && !strings.Contains(value, "^C cancel waiting")
 	})
 	if strings.Contains(out.rawText(), "input committed") {
 		t.Fatal("ACK must not become a display notification")

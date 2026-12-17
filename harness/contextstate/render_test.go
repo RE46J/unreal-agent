@@ -187,3 +187,26 @@ func TestRenderLargeSessionWithUnreviewedChildren(t *testing.T) {
 		}
 	}
 }
+
+func TestReopenSeparatesMachineCheckAndAcceptance(t *testing.T) {
+	var p Projection
+	apply := func(i int, v ChildUpdate) {
+		t.Helper()
+		if err := p.Apply(fixtureEvent(t, i, ChildChanged, v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fact := Assignment{PurposeID: "review", WorkID: "work-1", Check: "passed"}
+	apply(1, ChildUpdate{Child: Child{Handle: "x", Assignment: fact, State: ChildFinished, Report: record.Item("t", 1)}})
+	apply(2, ChildUpdate{Child: Child{Handle: "x", State: ChildFinished, Accept: AcceptAccepted, ReviewedBy: "harness"}})
+	apply(3, ChildUpdate{Child: Child{Handle: "x", State: ChildFinished, Accept: AcceptRejected}})
+	got := p.State.RenderWindow(2).Children.Current["x"]
+	if got.Accept != AcceptRejected || got.ReviewedBy != "" || got.Assignment != fact || got.Report == "" {
+		t.Fatalf("wrong attribution %+v", got)
+	}
+	apply(4, ChildUpdate{Reopened: true, Child: Child{Handle: "x", State: ChildRunning, Assignment: Assignment{PurposeID: "review", WorkID: "work-1", Attempt: "x2"}}})
+	next := p.State.RenderWindow(2).Children.Current["x"]
+	if next.Accept != AcceptPending || next.Check != "" || next.Report != "" || next.Attempt != "x2" {
+		t.Fatalf("inherited stale acceptance %+v", next)
+	}
+}

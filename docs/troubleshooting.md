@@ -15,7 +15,7 @@ If you see `auth required`, `external_reauth_required`, `OAuth session expired`,
 2. **Reload the provider in Unreal:** Return to Unreal and run `/model refresh` (or select the provider in `/model`).
 3. **Resume if stopped:** If the Session stopped due to the error, run `/resume`.
 
-> **Note:** Signing in on your Windows/macOS host does not automatically sign in a Linux WSL environment or Docker Sandbox unless you are using configured Docker Sandbox OAuth forwarding. Also note that `/login` inside Unreal only displays sign-in instructions; actual authentication always happens in `claude` or `codex`.
+> **Note:** Signing in on your Windows/macOS host does not automatically sign in a Linux WSL environment or Docker Sandbox unless you are using configured Docker Sandbox OAuth forwarding. In the standard launcher, use `/login` to start the official CLI for ChatGPT, Claude or Copilot, or manage API keys for explicit connections.
 
 ---
 
@@ -39,7 +39,7 @@ If `unreal` does not start or points to the wrong command:
    unreal development
    ```
 4. **Verify binaries and system libraries:**
-   From the extracted kit directory, run `bash doctor.sh` to verify binary checksums and glibc compatibility.
+   Run `bash doctor.sh` in the extracted kit to check the CLI and prerequisites. Verify the archive SHA-256 separately before extraction.
 
 > **Tip:** `unreal --workspace-info` inspects the **current directory's** workspace. To inspect a Session located in another project, run `ucd <session-name>` first, then run `unreal --workspace-info`. Do not delete or overwrite config/session files manually to clear a workspace mismatch error.
 

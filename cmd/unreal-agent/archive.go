@@ -10,9 +10,15 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore/localfile"
 )
 
-const archiveUsage = "usage: unreal-agent archive compress|restore --sessions DIR [--mib-per-sec N]"
+const archiveUsage = "usage: unreal-agent archive compress|restore|list|export|release|recall --sessions DIR [options] (see archive ACTION --help)"
 
 func runArchive(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "list", "export", "release", "recall":
+			return runCold(ctx, args, out)
+		}
+	}
 	if len(args) == 0 || (args[0] != "compress" && args[0] != "restore") {
 		return errors.New(archiveUsage)
 	}

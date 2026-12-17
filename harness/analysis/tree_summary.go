@@ -23,7 +23,7 @@ import (
 // that the projection or the summary uses changes. TestNodeSummaryVersion
 // records a fingerprint of those types and a digest of a fixed tree's
 // summaries for each version, and fails until both are updated together.
-const summaryVersion = 3
+const summaryVersion = 5
 
 // frozenNode is the report input of a finished child, decoded from the
 // summary beside its archived record instead of replayed from that record.
@@ -255,6 +255,7 @@ type nodeSummary struct {
 	Routing            routingCounts
 	Metrics            metricsSummary
 	Tools              []ToolSample
+	UsagePositions     []UsagePosition
 	UsageSamples       []UsageSample
 	Context            ContextSignal
 	Calls              []modelCallSummary
@@ -285,6 +286,8 @@ type modelCallSummary struct {
 }
 
 type metricsSummary struct {
+	Work                   WorkLinks `json:",omitzero"`
+	Roles                  roleSummary
 	ID                     session.ID
 	Created                time.Time
 	Parent                 session.ID
@@ -302,6 +305,7 @@ type metricsSummary struct {
 }
 
 type requestSummary struct {
+	Position  UsagePosition
 	Request   RequestMetric
 	Turn      session.TurnID
 	ToolBatch bool
@@ -364,7 +368,7 @@ func decodeNodeSummary(data []byte, id session.ID) (nodeSummary, error) {
 	if err := json.Unmarshal(data, &s, summaryOptions); err != nil {
 		return nodeSummary{}, err
 	}
-	if s.Version != summaryVersion || s.Session != id || s.Metrics.ID != id {
+	if s.Version != summaryVersion || s.Session != id || s.Metrics.ID != id || len(s.UsagePositions) != len(s.UsageSamples) {
 		return nodeSummary{}, fmt.Errorf("analysis summary of %q has version %d for %q", id, s.Version, s.Session)
 	}
 	return s, nil
@@ -385,6 +389,9 @@ func (n *storedTreeNode) summarize(id session.ID, end localfile.ArchivedAnalysis
 		Partial: a.partial, LastActivity: a.lastActivity, ProviderOK: a.providerOK, Subscription: a.subscriptionUsage,
 		Routing: a.routing(), Metrics: summarizeMetrics(a.metrics), Tools: p.toolSamples(), UsageSamples: a.usageSamples(""),
 		Context: a.context.dashboard(0), WindowStrategy: a.context.windowStrategy(), ContextFallback: key.fallback, ContextRole: key.role}
+	for _, sample := range s.UsageSamples {
+		s.UsagePositions = append(s.UsagePositions, sample.Position)
+	}
 	if facts := n.cursor.ContextFacts(); facts != nil {
 		s.Facts = sessionstore.ContextFacts{Through: facts.Through, Rows: slices.Clone(facts.Rows)}
 	}
@@ -415,11 +422,11 @@ func (n *storedTreeNode) summarize(id session.ID, end localfile.ArchivedAnalysis
 }
 
 func summarizeMetrics(m *sessionMetrics) metricsSummary {
-	s := metricsSummary{ID: m.id, Created: m.created, Parent: m.parent, Template: m.template, Layer: m.layer,
+	s := metricsSummary{ID: m.id, Work: m.work.WorkLinks, Roles: m.roles.roleSummary, Created: m.created, Parent: m.parent, Template: m.template, Layer: m.layer,
 		Selection: storeSelection(m.selection), Finish: m.finish, Ended: m.ended, EndSource: m.endSource,
 		Wait: m.wait, WaitStart: m.waitStart, WaitRetryAt: m.waitRetryAt}
 	for _, r := range m.requests {
-		s.Requests = append(s.Requests, requestSummary{Request: r, Turn: r.turn, ToolBatch: r.toolBatch})
+		s.Requests = append(s.Requests, requestSummary{Request: r, Position: r.Position, Turn: r.turn, ToolBatch: r.toolBatch})
 	}
 	s.Starts = make(map[string]childStartSummary, len(m.starts))
 	for handle, start := range m.starts {
@@ -468,6 +475,11 @@ func frozenTreeNode(s nodeSummary) *TreeNode {
 		routing: s.Routing, metrics: thawMetrics(s.Metrics), tools: s.Tools, usageSamples: s.UsageSamples, context: s.Context,
 		missingInvocations: s.MissingInvocations, windowStrategy: s.WindowStrategy, startStrategies: s.StartStrategies,
 		contextKey: contextKey{s.ContextFallback, s.ContextRole}}
+	for i, pos := range s.UsagePositions {
+		if i < len(f.usageSamples) {
+			f.usageSamples[i].Position = pos
+		}
+	}
 	for _, e := range s.Errors {
 		f.errors = append(f.errors, Event(e))
 	}
@@ -481,11 +493,12 @@ func frozenTreeNode(s nodeSummary) *TreeNode {
 }
 
 func thawMetrics(s metricsSummary) *sessionMetrics {
-	m := &sessionMetrics{id: s.ID, created: s.Created, parent: s.Parent, template: s.Template, layer: s.Layer,
+	m := &sessionMetrics{id: s.ID, work: workLog{WorkLinks: s.Work}, roles: roleHistory{roleSummary: s.Roles}, created: s.Created, parent: s.Parent, template: s.Template, layer: s.Layer,
 		selection: (*sessionstore.RuntimeSelection)(s.Selection), finish: s.Finish, ended: s.Ended, endSource: s.EndSource, wait: s.Wait,
 		waitStart: s.WaitStart, waitRetryAt: s.WaitRetryAt, skipWaitSpans: true}
 	for _, r := range s.Requests {
 		request := r.Request
+		request.Position = r.Position
 		request.turn, request.toolBatch = r.Turn, r.ToolBatch
 		m.requests = append(m.requests, request)
 	}

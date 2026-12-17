@@ -76,7 +76,7 @@ func TestModelPickerEffortsScrollingFallbackAndBottom(t *testing.T) {
 			u := UIState{Picker: p, Theme: theme}
 			f := RenderFrame(Snapshot{ID: "test", Connected: true, Running: true, Selection: current}, u, size[0], size[1])
 			text := strings.Join(f.Lines, "\n")
-			if !strings.Contains(text, "Model 11") || f.CursorY != size[1]-2 || !strings.Contains(f.Lines[len(f.Lines)-2], "Ask") {
+			if !strings.Contains(text, "Model 11") || f.CursorY != size[1]-2 || !f.HideCursor || strings.Contains(text, "Ask, or type") {
 				t.Fatal(size, text)
 			}
 			for _, line := range f.Lines {

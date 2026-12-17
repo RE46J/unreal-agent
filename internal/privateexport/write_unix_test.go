@@ -203,3 +203,20 @@ func TestRuntimeConfigAbandonedTempDoesNotBlockNewCreation(t *testing.T) {
 		}
 	}
 }
+
+func TestCSVOnlyForAnalysis(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "exports")
+	for _, prefix := range []string{"session", "response", "../analysis"} {
+		if _, err := Write(t.Context(), dir, prefix, "csv", nil); err == nil {
+			t.Fatal("CSV enabled for", prefix)
+		}
+	}
+	path, err := Write(t.Context(), dir, "analysis", "csv", []byte("record\n"))
+	if err != nil || !strings.HasSuffix(path, ".csv") {
+		t.Fatalf("%s: %v", path, err)
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.Mode().Perm() != 0600 {
+		t.Fatal("CSV permissions", err)
+	}
+}

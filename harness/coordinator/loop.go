@@ -85,6 +85,8 @@ type coordinator struct {
 	keepAliveRungAt   time.Time
 	keepAliveExpired  bool
 	modelRetry        <-chan time.Time
+	backoff           inferenceBackoff
+	waitingOnChildren bool
 	usageRetryAt      time.Time
 	completedChildren []operation.Operation
 	failedModel       *failedModelTurn
@@ -328,6 +330,7 @@ func (current *coordinator) runLoop(ctx context.Context) error {
 	var keepAlive <-chan time.Time
 	var keepAliveAt time.Time
 	for {
+		current.observeChildWait(ctx)
 		if !current.isWaitingForOnlyToolCalls() {
 			heartbeat = nil
 		} else if heartbeat == nil && current.dependencies.ToolHeartbeatInterval > 0 {
@@ -615,6 +618,7 @@ func (current *coordinator) held() bool {
 // model is called again for the user's next input, with what arrived since.
 func (current *coordinator) interruptAgent(ctx context.Context, reason string) error {
 	current.stopIdle("user_interrupt")
+	current.backoff = inferenceBackoff{}
 	current.modelRetry = nil
 	if err := current.clearUsageWait(ctx); err != nil {
 		return err
@@ -678,6 +682,9 @@ func (current *coordinator) processModelResponse(ctx context.Context, modelRespo
 	current.interruptModel()
 	// Respond has returned: the cache keep-alive clock counts from here.
 	current.noteModelCallEnd()
+	if modelResponse.err == nil {
+		current.backoff = inferenceBackoff{}
+	}
 	if modelResponse.err != nil {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -692,6 +699,7 @@ func (current *coordinator) processModelResponse(ctx context.Context, modelRespo
 		var limited llm.UsageLimitFailure
 		if errors.As(modelResponse.err, &limited) {
 			if until, reached := limited.UsageLimitReset(); reached {
+				current.backoff = inferenceBackoff{}
 				return current.waitForUsage(ctx, until)
 			}
 		}
@@ -706,17 +714,20 @@ func (current *coordinator) processModelResponse(ctx context.Context, modelRespo
 	if modelResponse.err != nil {
 		var retryable interface{ RetryableModelFailure() bool }
 		if current.dependencies.RetryModelFailures && !llm.IsContextOverflow(modelResponse.err, modelResponse.response) && errors.As(modelResponse.err, &retryable) && retryable.RetryableModelFailure() {
+			delay := current.backoff.next(current.modelRevision)
+			at := time.Now().UTC()
 			if record := current.dependencies.RecordActivity; record != nil {
-				if err := record(ctx, llm.ActivityRecord{Kind: "model_retry", ID: string(modelResponse.turnID), StartedAt: time.Now().UTC(), Reason: modelResponse.err.Error()}); err != nil {
+				if err := record(ctx, llm.ActivityRecord{Kind: "model_retry", ID: string(modelResponse.turnID), StartedAt: at, RetryAt: at.Add(delay), Reason: modelResponse.err.Error()}); err != nil {
 					slog.Warn("record model retry", "error", err)
 				}
 			}
 			// The failed response has not executed tools. Retry from canonical
 			// history in this Session; committed Operations are never replayed.
 			current.state.callModel = false
-			current.modelRetry = time.After(2 * time.Second)
+			current.modelRetry = time.After(delay)
 			return nil
 		}
+		current.backoff = inferenceBackoff{}
 		return current.failModelTurn(ctx, modelResponse.turnID, fmt.Errorf("call model for turn %q: %w", modelResponse.turnID, modelResponse.err))
 	}
 	statuses, err := current.handleModelResponse(ctx, sessionstore.ModelResponse{

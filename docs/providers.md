@@ -1,8 +1,10 @@
 # Providers
 
+[Configure model priorities by purpose](orchestration.md)
+
 **Language:** English | [日本語](ja/providers.md)
 
-Unreal Agent supports Claude and ChatGPT subscription logins, optional OpenAI and Anthropic API connections, and OpenCode Go under a single installation and `/model` menu. **Connections authenticated with API keys are used only after explicit selection.** OpenAI and Anthropic API connections incur separate API billing; OpenCode Go uses its subscription key. Unreal never switches providers automatically or falls back from an expired subscription to an API key. See [OpenCode Go](#opencode-go-api-key).
+Unreal Agent supports Claude and ChatGPT subscription logins, optional OpenAI and Anthropic API connections, and OpenCode Go under a single installation and `/model` menu. **API key connections require explicit selection or approval as an alternative.** OpenAI and Anthropic APIs bill separately. OpenCode Go uses its subscription key. When starting a child by purpose or explicitly applying the main selection, only alternatives approved with B in [orchestration settings](orchestration.md) are eligible for automatic switching. See [OpenCode Go](#opencode-go-api-key).
 
 ---
 
@@ -94,7 +96,7 @@ bash development.sh --openai-api-key-file /absolute/openai.key --anthropic-api-k
 Each flag is optional. OpenAI API (`openai`) uses Unreal's existing Responses adapter and does not require a Codex subscription login. Claude API (`claude-api`) requires the official Claude Code CLI and uses the same tools and permission handling as subscription Claude.
 
 - **Explicit source:** Settings contain only a file path, or an environment variable name explicitly chosen with `--openai-api-key-env NAME` / `--anthropic-api-key-env NAME`. Merely setting `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` never registers or selects an API connection. Key values are not written to configuration, logs, history, UI, or errors. Key files are reread when used; files without permissions 0600 are rejected.
-- **Selection:** After registration, choose the API row in `/model`. A Session retains its selected connection on resume and never switches between subscription and API authentication automatically. API labels in `/model` and status displays identify separate billing.
+- After registration, choose the API row in `/model`. A Session retains its selected connection on resume. API labels in `/model` and status displays identify separate billing.
 - **Models:** After you open the OpenAI API connection, Unreal reads its [`GET /v1/models` catalog](https://developers.openai.com/api/reference/resources/models/methods/list). That response does not advertise reasoning effort levels, so Unreal omits the optional effort setting. Claude API models come from the selected Claude Code initialization handshake.
 - **Claude authentication:** `claudeagent` passes `ANTHROPIC_API_KEY` only for the selected API route; the subscription route continues to remove API key and auth-token variables. With Claude Code **2.1.322**, a fake API key alongside fake subscription OAuth produced `init.apiKeySource=ANTHROPIC_API_KEY` and an `x-api-key` request to a local fake server. No real inference was used. Additional settings flags are unnecessary; empty `--setting-sources` does not isolate OAuth, and `--bare` also changes instruction loading, so Unreal uses neither for this route.
 - **Usage:** Response `Usage.AuthMethod` and `claude_usage` connection metadata distinguish API keys from subscriptions and retain token counts. API cost calculation is not included.
@@ -158,7 +160,7 @@ Unreal can add OpenCode Go as an additional provider with an API key saved in th
 - **Provider ID:** `opencode-go`
 - **Registration:** No config is needed. The provider is registered only while a key is saved in the managed store; without one nothing changes, `/model` does not list it, and nothing is sent to OpenCode.
 - **Selection:** Saving a key only registers the connection. Choose OpenCode Go in `/model` or `unreal-agent subagent model`, or set `UNREAL_HARNESS_LLM_PROVIDER=opencode-go` explicitly at first launch. It is excluded from automatic initial selection.
-- **Endpoint:** Requests go only to the Go subscription endpoint above. Unreal never switches to Zen, to another provider, or to an API key automatically: if the selected model is unavailable, the request fails.
+- The OpenCode Go connection sends requests only to the Go subscription endpoint above. Automatically switching to another connection requires explicit approval for that candidate and purpose.
 
 Full details: [OpenCode Go](opencode-go.md) (Japanese).
 
@@ -168,9 +170,9 @@ Full details: [OpenCode Go](opencode-go.md) (Japanese).
 
 When Codex is configured or enabled for discovery, or an OpenAI API connection is explicitly registered, Unreal prepares built-in GPT templates if Permission Modes have a configured `Maximum` and no explicit `Subagents` configuration replaces the defaults. Template models are independent of the parent Session's active model.
 
-Without a saved `unreal-agent subagent model` choice, an **OpenAI API** parent uses `openai` for its built-in GPT children and their workers. Other parents retain the `openai-codex` subscription route. Availability never changes that choice. API children keep their template models and configured effort; the subscription defaults below remain unchanged. Explicit operator templates and existing children retain their recorded connections.
+Without purpose candidates or a saved `unreal-agent subagent model` choice, an **OpenAI API** parent uses `openai` for its built-in GPT children and their workers. Other parents retain the `openai-codex` subscription route. Availability never changes that choice. API children keep their template models and configured effort. The subscription defaults below remain unchanged. Explicit operator templates and existing children retain their recorded connections.
 
-Claude delegates through Unreal. Every Claude Code Session launched by Unreal has the built-in `Agent` and legacy `Task` tools disabled. An unavailable role keeps its selected connection and reports how to restore it.
+Claude delegates through Unreal. Every Claude Code Session launched by Unreal has the built-in `Agent` and legacy `Task` tools disabled. If the selected connection and any approved alternatives are unavailable, Unreal reports how to restore access.
 
 | Template / Role | Model & Effort | Purpose |
 | --- | --- | --- |
@@ -189,7 +191,7 @@ Claude delegates through Unreal. Every Claude Code Session launched by Unreal ha
 
 ### Choosing subagent models
 
-On the user's instruction, the main agent reads and changes settings from its Session's shell using the agent-facing CLI. There is no child-model TUI menu.
+Choose candidates per purpose in the TUI under `/model` → [オーケストレーション設定](orchestration.md). On the user's instruction, the main agent reads and changes runtime role defaults from its Session's shell using the agent-facing CLI.
 
 ```sh
 unreal-agent subagent model show
@@ -198,7 +200,7 @@ unreal-agent subagent model set --role worker --provider openai-codex --model gp
 unreal-agent subagent model show --role worker
 ```
 
-Roles are `lead`, `worker` (all `worker-*` templates), `collector`, and `all` (replace every role). Any registered, available provider may be chosen; its model must exist in its catalog, and an explicit `--effort` must be offered by that model. Omitting effort keeps template-derived defaults. An explicit worker effort applies to every worker. The collector remains independent, defaulting to `gpt-6-luna` / medium. Roles are not tied to providers. API-key connections require an explicit user choice; unavailable connections never cause fallback.
+Roles are `lead`, `worker` (all `worker-*` templates), `collector`, and `all` (replace every role). Choose an available registered provider and a model in its catalog. The model must support any explicit `--effort`. Omitting effort keeps template-derived defaults. An explicit worker effort applies to every worker. The collector remains independent, defaulting to `gpt-6-luna` / medium. Roles are not tied to providers. The CLI setting alone cannot authorize automatic switching.
 
 Use `--fast on` on any role with a supported ChatGPT subscription model. A full model selection with `--fast off` or without `--fast` uses standard speed. Once a role has a saved model, `model set --role worker --fast off` changes speed and keeps its provider, model, and effort. `model show` displays the saved mode.
 

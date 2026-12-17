@@ -34,7 +34,7 @@ func children(u UIState, s Snapshot) []viewer.Row {
 	}
 	for _, r := range u.Viewer.Rows {
 		if r.ID != s.ID && r.ParentID != "" {
-			if runtime := parents[r.ParentID]; runtime != "" {
+			if runtime := parents[r.ParentID]; runtime != "" && r.ParentRuntime != viewer.RuntimeStopped {
 				r.ParentRuntime = runtime
 			}
 			if parentResync {
@@ -75,6 +75,9 @@ func childState(r viewer.Row, s Snapshot, t Theme) (string, string, style, bool)
 		return "?", "unknown", warningStyle, false
 	}
 	switch childVisualState(r, s) {
+	case stateStarting, stateQueued:
+		mark, text, style := childVisualState(r, s).presentation(t)
+		return mark, text, style, false
 	case stateUsageWait:
 		return t.symbol("◌", "."), llm.UsageLimitWaiting(r.UsageWaitUntil), warningStyle, false
 	case stateEnded:
@@ -96,6 +99,12 @@ func childState(r viewer.Row, s Snapshot, t Theme) (string, string, style, bool)
 	}
 	return "?", "unknown", warningStyle, false
 }
+func childAttemptID(r viewer.Row) operation.ID {
+	if r.ParentAttemptID != "" {
+		return r.ParentAttemptID
+	}
+	return r.ParentOperationID
+}
 func childElapsed(r viewer.Row, s Snapshot, u UIState) string {
 	if !s.Connected && r.Finish == nil {
 		return ""
@@ -106,7 +115,7 @@ func childElapsed(r viewer.Row, s Snapshot, u UIState) string {
 	for _, p := range u.Viewer.Rows {
 		if p.ID == r.ParentID {
 			for _, op := range p.Operations {
-				if op.ID == r.ParentOperationID && op.Elapsed.Known {
+				if op.ID == childAttemptID(r) && op.Elapsed.Known {
 					return coarseDuration(op.Elapsed.Value)
 				}
 			}
@@ -319,18 +328,10 @@ func childDock(s Snapshot, u UIState, l layout, compact bool) []line {
 		}
 	}
 	marks := marksFor(u, s)
-	// Finished children leave the dock. A failure stays in view for a while
-	// so it is noticed, then leaves too. A failure with no known end time is
-	// an old child the viewer no longer follows (only its parent operation is
-	// known), so it is not shown. /children and the Orchestration view keep
-	// every child.
+	// Ended children remain in /children and completion history. They
+	// leave the active dock immediately, even while the editor is idle.
 	rows = slices.DeleteFunc(slices.Clone(rows), func(r viewer.Row) bool {
-		state := childVisualState(r, s)
-		if state == stateFailed {
-			ended := childEndedAt(r)
-			return ended.IsZero() || !u.Now.IsZero() && u.Now.Sub(ended) > failureDockTime
-		}
-		return state.ended()
+		return childVisualState(r, s).ended()
 	})
 	if len(rows) == 0 {
 		return nil
@@ -341,20 +342,25 @@ func childDock(s Snapshot, u UIState, l layout, compact bool) []line {
 		}
 		return rows[i].ID < rows[j].ID
 	})
-	working, failed, unknown := 0, 0, 0
+	working, starting, queued, unknown := 0, 0, 0, 0
 	for _, r := range rows {
 		switch childVisualState(r, s) {
 		case stateWorking, stateCanceling:
 			working++
-		case stateFailed:
-			failed++
+		case stateStarting:
+			starting++
+		case stateQueued:
+			queued++
 		case stateUnknown:
 			unknown++
 		}
 	}
-	summary := fmt.Sprintf("   作業中 %d · 失敗 %d", working, failed)
-	if u.Theme.ASCII {
-		summary = strings.ReplaceAll(summary, " · ", " / ")
+	summary := fmt.Sprintf("   作業中 %d", working)
+	if starting > 0 {
+		summary += fmt.Sprintf("  起動中 %d", starting)
+	}
+	if queued > 0 {
+		summary += fmt.Sprintf("  順番待ち %d", queued)
 	}
 	if unknown > 0 {
 		summary += fmt.Sprintf("  不明 %d", unknown)
@@ -407,20 +413,4 @@ func childRail(s Snapshot, u UIState, l layout, height int) []line {
 	}
 	out, _, _ := workCardPane(snapshot, u, l.rail, height-len(detail), true)
 	return append(out, detail...)
-}
-
-// failureDockTime is how long a failed child stays in the dock after it ended.
-const failureDockTime = 30 * time.Minute
-
-// childEndedAt is the latest recorded end of a child: its finish report, its
-// end record or its last canonical activity; zero when none is known.
-func childEndedAt(r viewer.Row) time.Time {
-	at := r.LastActivityAt
-	if r.Finish != nil && r.Finish.RecordedAt.After(at) {
-		at = r.Finish.RecordedAt
-	}
-	if r.End != nil && r.End.EndedAt.After(at) {
-		at = r.End.EndedAt
-	}
-	return at
 }

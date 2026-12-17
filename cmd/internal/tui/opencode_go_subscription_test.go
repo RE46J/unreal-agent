@@ -109,7 +109,7 @@ func TestOpenCodeGoUsageFromHTTPToFooter(t *testing.T) {
 		{true, "OpenCode Go 5h left 70% / 7d left 0% / month left 50%"},
 	} {
 		u.Theme.ASCII = tc.ascii
-		bar := statisticsBar(s, u, makeLayout(160, 40)).plain()
+		bar := usagePanelText(s, u, makeLayout(160, 40)).plain()
 		if !strings.Contains(bar, tc.want) {
 			t.Errorf("footer missing %q: %s", tc.want, bar)
 		}
