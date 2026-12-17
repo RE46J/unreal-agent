@@ -10,6 +10,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
+	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
 	ledgerusage "github.com/unreallabsai/unreal-agent/harness/usage"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
@@ -30,6 +31,8 @@ type Sheet struct {
 // UIState is disposable presentation state, owned by the terminal event loop.
 type UIState struct {
 	Spend                 []ledgerusage.Spend
+	spendStatus           spendStatus
+	spendUpdatedAt        time.Time
 	PermissionDismissed   string
 	Theme                 Theme
 	Now                   time.Time
@@ -143,6 +146,20 @@ func (l layout) row(r displayRow) line {
 	switch r.role {
 	case "you":
 		mark, color = r.seam, visualStyle(stateYou)
+		// Paint the full-width band only for visible rows. The wrapped
+		// glyphs are shared by the body cache and must stay untouched.
+		band := make(line, len(r.content)+max(0, l.text-r.content.width()))
+		copy(band, r.content)
+		for i := range band {
+			if i >= len(r.content) {
+				band[i] = glyph{text: " ", width: 1, style: normal}
+			}
+			band[i].style.bg = youBlock
+			if band[i].style.fg == colorNone {
+				band[i].style.fg = colorDefault
+			}
+		}
+		r.content = band
 	case "agent":
 		color = visualStyle(stateMain)
 		if mark == "↪" || mark == ">" {
@@ -342,7 +359,8 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 		out = append(out, displayRow{content: textLine("ここが会話の始まり", meta), historyBoundary: s.HistoryFirst})
 	}
 	gap := func() {
-		if len(out) > 0 && len(out[len(out)-1].content) > 0 {
+		// Even an empty user line occupies a colored band.
+		if len(out) > 0 && (len(out[len(out)-1].content) > 0 || out[len(out)-1].role == "you") {
 			out = append(out, displayRow{})
 		}
 	}
@@ -356,6 +374,16 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 			boundary := workFrom
 			if boundary == 0 {
 				boundary = s.HistoryFirst // A prefix-only row belongs to this page.
+			}
+			if u.collect != nil && len(work.reports) > 0 {
+				// Track only the senders in this conversation, including any
+				// whose badge hasn't appeared in the viewer yet.
+				if u.collect.reportMarks == nil {
+					u.collect.reportMarks = make(map[session.ID]string, len(work.reports))
+				}
+				for id := range work.reports {
+					u.collect.reportMarks[id] = marks[id]
+				}
 			}
 			row := displayRow{content: work.row(marks, l.text, u.Theme), historyBoundary: boundary}
 			if active {
@@ -444,14 +472,6 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 			switch e.Role {
 			case "you":
 				mark = u.Theme.symbol("▎", "|")
-				b.text = append(line(nil), b.text...)
-				b.text = joined(b.text, textLine(strings.Repeat(" ", max(0, l.text-b.text.width())), normal))
-				for j := range b.text {
-					b.text[j].style.bg = youBlock
-					if b.text[j].style.fg == colorNone {
-						b.text[j].style.fg = colorDefault
-					}
-				}
 			case "agent":
 				if show && i == 0 {
 					mark = u.Theme.symbol("●", "*")
@@ -479,8 +499,8 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 			for _, b := range chips {
 				out = append(out, displayRow{content: b.text})
 			}
-			if timed && u.collect != nil {
-				u.collect.patches = append(u.collect.patches, timedChips{start: start, end: len(out), entry: e, rangeIndex: len(u.collect.entryRanges)})
+			if u.collect != nil && len(chips) > 0 {
+				u.collect.patches = append(u.collect.patches, chipPatch{start: start, end: len(out), entry: e, rangeIndex: len(u.collect.entryRanges), timed: timed})
 			}
 		}
 		if u.collect != nil && len(out) > entryStart {
@@ -563,12 +583,14 @@ func composer(s Snapshot, u UIState, l layout) ([]line, int, int, int, string) {
 	var parts []line
 	row, col, pos, cursorRow, cursorCol := 0, 0, 0, 0, 0
 	current := line(nil)
-	g := uniseg.NewGraphemes(SafeText(input))
-	for g.Next() {
-		start, end := g.Positions()
-		str, w := g.Str(), g.Width()
+	// Cursor positions are byte offsets, wrapping uses cell widths. Avoid
+	// sentence/word lookahead and splitting each glyph a second time.
+	rest, state := SafeText(input), -1
+	for len(rest) > 0 {
+		str, tail, w, next := uniseg.FirstGraphemeClusterInString(rest, state)
+		rest, state = tail, next
+		start, end := pos, pos+len(str)
 		if str == "\t" {
-			str = "    "
 			w = 4
 		}
 		if str != "\n" && col+w > textWidth {
@@ -594,7 +616,13 @@ func composer(s Snapshot, u UIState, l layout) ([]line, int, int, int, string) {
 			if u.Selected {
 				color.reverse = true
 			}
-			current = append(current, textLine(str, color)...)
+			if str == "\t" {
+				for range 4 {
+					current = append(current, glyph{text: " ", width: 1, style: color})
+				}
+			} else {
+				current = append(current, glyph{text: str, width: w, style: color})
+			}
 			col += w
 		}
 		pos = end

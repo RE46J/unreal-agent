@@ -61,7 +61,7 @@ func (w *copyMessageWalker) apply(item host.HistoryItem, visit func(MessageChoic
 			emit(0, "You", publicUserText(data))
 		}
 	case sessionstore.HostRecord:
-		if data.Kind == sessionstore.HostReply && data.Reply != nil {
+		if isPublicReply(data) {
 			emit(0, "Agent", exportText(data.Reply.Text))
 		}
 	case sessionstore.ModelResponse:
@@ -74,6 +74,41 @@ func (w *copyMessageWalker) apply(item host.HistoryItem, visit func(MessageChoic
 			}
 		}
 	}
+}
+
+// publicPage reads from a fixed, exclusive boundary. A nil page asks the
+// caller to use a forward scan. Older Hosts can lack the context needed to
+// distinguish a response from a compaction whose turn is outside this page.
+func publicPage(ctx context.Context, r Reader, id session.ID, before sessionstore.Sequence, limit int) (*host.HistoryPage, error) {
+	backward, ok := r.(BackwardReader)
+	if !ok || before <= 1 {
+		return nil, nil
+	}
+	if ctx.Err() != nil {
+		return nil, &ExportError{Code: "canceled"}
+	}
+	v, err := backward.InspectBefore(ctx, id, before, limit)
+	if err != nil || ctx.Err() != nil {
+		return nil, exportFailure(ctx, err, "history_unavailable")
+	}
+	page := &v.History
+	n := len(page.Items)
+	if n == 0 || n > limit || sessionstore.Sequence(n) >= before {
+		return nil, &ExportError{Code: "history_unavailable"}
+	}
+	first := before - sessionstore.Sequence(n)
+	for i, item := range page.Items {
+		if item.Sequence != first+sessionstore.Sequence(i) {
+			return nil, &ExportError{Code: "history_unavailable"}
+		}
+		if page.CopyContext == nil && first > 1 {
+			if response, ok := item.Data.(sessionstore.ModelResponse); ok && response.TurnID != "" {
+				return nil, nil
+			}
+		}
+	}
+	page.Older = first > 1
+	return page, nil
 }
 
 type copyPage struct {
@@ -91,27 +126,27 @@ func loadCopyPage(ctx context.Context, r Reader, id session.ID, before sessionst
 		choice.Preview = strings.Clone(clipBytes(first, 240))
 		page.messages = append(page.messages, choice)
 	}
-	if backward, ok := r.(BackwardReader); ok {
-		for {
-			v, err := backward.InspectBefore(ctx, id, before, historyPageItems)
-			if err != nil {
+	for {
+		history, err := publicPage(ctx, r, id, before, historyPageItems)
+		if err != nil {
+			return copyPage{}, err
+		}
+		if history == nil {
+			if err := walkCopyMessages(ctx, r, id, before-1, collect); err != nil {
 				return copyPage{}, exportFailure(ctx, err, "history_unavailable")
 			}
-			w := copyPageWalker(v.History)
-			for _, item := range v.History.Items {
-				w.apply(item, collect)
-			}
-			page.older = v.History.Older
-			if len(v.History.Items) > 0 {
-				page.before = v.History.Items[0].Sequence
-			}
-			if len(page.messages) > 0 || !page.older {
-				break
-			}
-			before = page.before
+			page.older = false
+			break
 		}
-	} else if err := walkCopyMessages(ctx, r, id, before-1, collect); err != nil {
-		return copyPage{}, exportFailure(ctx, err, "history_unavailable")
+		w := copyPageWalker(*history)
+		for _, item := range history.Items {
+			w.apply(item, collect)
+		}
+		page.before, page.older = history.Items[0].Sequence, history.Older
+		if len(page.messages) > 0 || !page.older {
+			break
+		}
+		before = page.before
 	}
 	slices.Reverse(page.messages)
 	return page, nil
@@ -155,25 +190,30 @@ func CopyMessagesText(ctx context.Context, r Reader, id session.ID, choices []Me
 		}
 		bodies = append(bodies, text)
 	}
-	var err error
-	if backward, ok := r.(BackwardReader); ok {
-		slices.Sort(sequences)
-		for _, sequence := range sequences {
-			var v host.View
-			v, err = backward.InspectBefore(ctx, id, sequence+1, 1)
-			if err != nil {
-				break
-			}
-			w := copyPageWalker(v.History)
-			for _, item := range v.History.Items {
-				w.apply(item, collect)
-			}
+	// Batch only adjacent selections. A large gap must not pull in unrelated history.
+	slices.Sort(sequences)
+	for i := 0; i < len(sequences); {
+		j := i + 1
+		for j < len(sequences) && j-i < historyPageItems && sequences[j] == sequences[j-1]+1 {
+			j++
 		}
-	} else {
-		err = walkCopyMessages(ctx, r, id, through, collect)
-	}
-	if err != nil {
-		return "", exportFailure(ctx, err, "history_unavailable")
+		page, err := publicPage(ctx, r, id, sequences[j-1]+1, j-i)
+		if err != nil {
+			return "", err
+		}
+		if page == nil || len(page.Items) != j-i {
+			// A reader can return fewer records than requested. Rescan the
+			// remaining selection in order without duplicating completed runs.
+			if err := walkCopyMessages(ctx, r, id, through, collect); err != nil {
+				return "", exportFailure(ctx, err, "history_unavailable")
+			}
+			break
+		}
+		w := copyPageWalker(*page)
+		for _, item := range page.Items {
+			w.apply(item, collect)
+		}
+		i = j
 	}
 	if len(selected) > 0 {
 		return "", &ExportError{Code: "response_unavailable"}

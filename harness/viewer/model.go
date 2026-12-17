@@ -179,6 +179,9 @@ func (m *Model) Replace(id session.ID, view host.View) error {
 // Child plans are decoded when their Operation changes, never when a UI asks
 // for rows or advances its clock.
 func (m *Model) setOperation(p *projection, op operation.Operation) bool {
+	return m.observeOperation(p, op, nil)
+}
+func (m *Model) observeOperation(p *projection, op operation.Operation, changed *[]session.ID) bool {
 	old, exists := p.operations[op.ID]
 	if exists && (reflect.DeepEqual(old, op) || terminal(old.Status) && !terminal(op.Status)) {
 		// An ID lookup can see the terminal checkpoint before an older
@@ -195,6 +198,15 @@ func (m *Model) setOperation(p *projection, op operation.Operation) bool {
 			child.Selection = &selection
 		}
 		p.rememberAttempt(child, op.ID)
+		if changed != nil && err == nil {
+			id := child.ID
+			if child.handle != "" {
+				id = p.children[child.handle].child.ID
+			}
+			if id != "" {
+				*changed = append(*changed, id)
+			}
+		}
 		decoded := decodedChild{child, ok, err}
 		childChanged = !reflect.DeepEqual(p.children[op.ID], decoded)
 		if ok || err != nil {
@@ -313,6 +325,9 @@ func (m *Model) appendPage(id session.ID, after sessionstore.Sequence, view host
 // Apply accepts only the next post-commit event. Old revisions/generations cannot
 // overwrite state. A missing revision or history sequence requires resync.
 func (m *Model) Apply(id session.ID, event host.Event) error {
+	return m.apply(id, event, nil)
+}
+func (m *Model) apply(id session.ID, event host.Event, changed *[]session.ID) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p := m.sessions[id]
@@ -361,11 +376,11 @@ func (m *Model) Apply(id session.ID, event host.Event) error {
 		switch data := e.Item.Data.(type) {
 		case sessionstore.ToolCallStatus:
 			for _, op := range data.Operations {
-				m.setOperation(p, op)
+				m.observeOperation(p, op, changed)
 			}
 		case inbox.Input:
 			if op, err := sessionstore.DecodeOperationIntent(data); err == nil {
-				m.setOperation(p, op)
+				m.observeOperation(p, op, changed)
 			}
 		}
 	case "operation":
@@ -374,7 +389,7 @@ func (m *Model) Apply(id session.ID, event host.Event) error {
 			p.runtime = RuntimeUnknown
 			return ErrResync
 		}
-		m.setOperation(p, *e.Operation)
+		m.observeOperation(p, *e.Operation, changed)
 	case "stopped":
 		p.runtime = RuntimeStopped
 		p.view.Running = false
@@ -582,19 +597,35 @@ func (m *Model) observeItem(p *projection, item host.HistoryItem, keepRecent boo
 }
 func short(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
-	if utf8.RuneCountInString(s) > 160 {
-		g := uniseg.NewGraphemes(s)
-		runes, end := 0, 0
-		for g.Next() {
-			runes += utf8.RuneCountInString(g.Str())
-			if runes > 160 {
-				break
-			}
-			_, end = g.Positions()
-		}
-		return s[:end] + "..."
+	const limit = 160
+	if len(s) <= limit {
+		return s
 	}
-	return s
+	// Fields has collapsed CR/LF. Check one extra ASCII byte to ensure
+	// a combining mark does not extend the last displayed character.
+	for i := range limit + 1 {
+		if s[i] >= utf8.RuneSelf {
+			return shortUnicode(s, limit)
+		}
+	}
+	return s[:limit] + "..."
+}
+
+func shortUnicode(s string, limit int) string {
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	end, state, runes := 0, -1, 0
+	for end < len(s) {
+		cluster, _, _, next := uniseg.FirstGraphemeClusterInString(s[end:], state)
+		runes += utf8.RuneCountInString(cluster)
+		if runes > limit {
+			break
+		}
+		end += len(cluster)
+		state = next
+	}
+	return s[:end] + "..."
 }
 func addUsage(total *Usage, u llm.Usage) {
 	total.Responses++

@@ -3,6 +3,7 @@ package tui
 import (
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -220,6 +221,10 @@ func renderProjection(s Snapshot, u UIState) projectionKey {
 
 func (k projectionKey) reusable() bool { return k.version != 0 && k.viewer != 0 }
 
+func (k projectionKey) sameRoot(other projectionKey) bool {
+	return k.id == other.id && k.generation == other.generation && k.version == other.version
+}
+
 // This index is built once per data update and shared by all receipts/cards.
 // In particular, a tool chip must not sort the entire child list on its own.
 type renderIndex struct {
@@ -256,14 +261,15 @@ type conversationCache struct {
 	transcript  *transcriptPage
 	loading     bool
 	second      int64
-	timed       bool
+	reportMarks map[session.ID]string
 	rows        []displayRow
 	valid       bool
-	patches     []timedChips
+	patches     []chipPatch
 	entryRanges []scrollEntryRange
 }
 
-type timedChips struct {
+type chipPatch struct {
+	timed      bool
 	start, end int
 	entry      Entry
 	rangeIndex int
@@ -274,6 +280,7 @@ type chipKey struct {
 	sequence uint64
 }
 type resolvedReceipt struct {
+	state   visualState
 	receipt Receipt
 	elapsed viewer.Duration
 }
@@ -294,7 +301,7 @@ func (c *bodyCache) chipRows(e Entry, s Snapshot, u UIState, l layout) ([]bodyLi
 	timed, spawn := false, false
 	for i, raw := range e.Calls {
 		r, d := currentReceipt(raw, s, u)
-		resolved[i] = resolvedReceipt{r, d}
+		resolved[i] = resolvedReceipt{toolVisualState(r, s), r, d}
 		timed = timed || s.Connected && !terminalStatus(r.Status)
 		spawn = spawn || r.Name == "SubagentStart"
 	}
@@ -319,32 +326,61 @@ func (c *bodyCache) chipRows(e Entry, s Snapshot, u UIState, l layout) ([]bodyLi
 	return value.rows, timed
 }
 
+func (v *conversationCache) reportsMatch(s Snapshot, u UIState) bool {
+	if len(v.reportMarks) == 0 {
+		return true
+	}
+	marks := marksFor(u, s)
+	for id, previous := range v.reportMarks {
+		if marks[id] != previous {
+			return false
+		}
+	}
+	return true
+}
+
+// A viewer update can change dispatch labels, states and elapsed times even
+// for a completed receipt. Preserve all other rows, including the live draft.
+func (c *bodyCache) refreshChips(s Snapshot, u UIState, l layout, viewerChanged bool) {
+	v := &c.conversation
+	for i := range v.patches {
+		p := &v.patches[i]
+		if !viewerChanged && !p.timed {
+			continue
+		}
+		chips, timed := c.chipRows(p.entry, s, u, l)
+		p.timed = timed
+		if delta := len(chips) - (p.end - p.start); delta != 0 {
+			v.rows = slices.Replace(v.rows, p.start, p.end, make([]displayRow, len(chips))...)
+			p.end += delta
+			for j := i + 1; j < len(v.patches); j++ {
+				v.patches[j].start += delta
+				v.patches[j].end += delta
+			}
+			v.entryRanges[p.rangeIndex].end += delta
+			for j := p.rangeIndex + 1; j < len(v.entryRanges); j++ {
+				v.entryRanges[j].start += delta
+				v.entryRanges[j].end += delta
+			}
+		}
+		for j, chip := range chips {
+			v.rows[p.start+j] = displayRow{content: chip.text}
+		}
+	}
+}
+
 func (c *bodyCache) conversationRows(s Snapshot, u UIState, l layout) []displayRow {
 	k, second := renderProjection(s, u), u.Now.Unix()
 	v := &c.conversation
-	if k.reusable() && v.valid && v.key == k && v.width == l.text && v.theme == u.Theme && v.transcript == u.Transcript && v.loading == u.HistoryLoading {
-		if v.timed && v.second != second {
-			var rows []displayRow
-			end := 0
-			for i, patch := range v.patches {
-				rows = append(rows, v.rows[end:patch.start]...)
-				start := len(rows)
-				chips, _ := c.chipRows(patch.entry, s, u, l)
-				for _, chip := range chips {
-					rows = append(rows, displayRow{content: chip.text})
-				}
-				end = patch.end
-				v.patches[i].start, v.patches[i].end = start, len(rows)
-				if delta := len(chips) - (patch.end - patch.start); delta != 0 {
-					v.entryRanges[patch.rangeIndex].end += delta
-					for j := patch.rangeIndex + 1; j < len(v.entryRanges); j++ {
-						v.entryRanges[j].start += delta
-						v.entryRanges[j].end += delta
-					}
-				}
-			}
-			v.rows = append(rows, v.rows[end:]...)
-			v.second = second
+	// Only dispatch chips and folded report badges depend on the viewer.
+	// All other conversation changes still require a new root projection.
+	viewerChanged := k.viewer != v.key.viewer
+	if v.valid && k.reusable() && v.key.reusable() && v.key.sameRoot(k) &&
+		v.width == l.text && v.theme == u.Theme && v.transcript == u.Transcript &&
+		v.loading == u.HistoryLoading && (!viewerChanged || v.reportsMatch(s, u)) {
+		if viewerChanged || v.second != second {
+			c.refreshChips(s, u, l, viewerChanged)
+			v.key, v.second = k, second
 		}
 		return v.rows
 	}
@@ -353,7 +389,6 @@ func (c *bodyCache) conversationRows(s Snapshot, u UIState, l layout) []displayR
 	next := conversationCache{key: k, width: l.text, theme: u.Theme, transcript: u.Transcript, loading: u.HistoryLoading, second: second, valid: true}
 	u.collect = &next
 	next.rows = conversation(s, u, l)
-	next.timed = len(next.patches) > 0
 	*v = next
 	return v.rows
 }

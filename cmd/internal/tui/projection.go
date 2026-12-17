@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/rivo/uniseg"
 	"github.com/unreallabsai/unreal-agent/cmd/internal/tui/terminaltext"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/inbox"
@@ -52,20 +51,7 @@ func cloneEntries(in []Entry) []Entry {
 }
 
 func clipBytes(s string, bound int) string {
-	s = SafeText(s)
-	if len(s) <= bound {
-		return s
-	}
-	g := uniseg.NewGraphemes(s)
-	end := 0
-	for g.Next() {
-		_, next := g.Positions()
-		if next > bound {
-			break
-		}
-		end = next
-	}
-	return s[:end]
+	return displaytext.ClipBytes(SafeText(s), bound)
 }
 
 func entriesFor(item host.HistoryItem) []Entry {

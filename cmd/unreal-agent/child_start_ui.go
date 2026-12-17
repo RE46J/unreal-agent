@@ -10,21 +10,40 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 	"github.com/unreallabsai/unreal-agent/internal/secretguard"
 	"github.com/unreallabsai/unreal-agent/internal/usertext"
+	"regexp"
 	"strings"
 	"uuid"
 )
 
+// Only parse the header. Keep every character in the task after the
+// delimiter, including indentation, newlines and subsequent "--" strings.
+var childStartHeader = regexp.MustCompile(`^/children\s+start\s+(.+?)\s+--\s`)
+
+func childStartParts(line string) ([]string, string) {
+	match := childStartHeader.FindStringSubmatchIndex(line)
+	if match == nil {
+		return nil, ""
+	}
+	return strings.Fields(line[match[2]:match[3]]), line[match[1]:]
+}
+
 func childStartCommand(client *gateway.Client, id session.ID, next func(context.Context, string) (string, bool)) func(context.Context, string) (string, bool) {
 	var retry *modelRequest
 	return func(ctx context.Context, line string) (string, bool) {
-		if line == "/children retry-start" {
+		parts := strings.Fields(line)
+		if len(parts) < 2 || parts[0] != "/children" {
+			return next(ctx, line)
+		}
+		if parts[1] == "retry-start" {
+			if len(parts) != 2 {
+				return "usage: /children retry-start", true
+			}
 			if retry == nil {
 				return "応答待ちの起動依頼はありません。", true
 			}
-		} else if strings.HasPrefix(line, "/children start ") {
-			head, task, ok := strings.Cut(strings.TrimPrefix(line, "/children start "), " -- ")
-			args := strings.Fields(head)
-			if !ok || len(args) != 1 && len(args) != 4 || strings.TrimSpace(task) == "" {
+		} else if parts[1] == "start" {
+			args, task := childStartParts(line)
+			if len(args) != 1 && len(args) != 4 || strings.TrimSpace(task) == "" {
 				return "usage: /children start TEMPLATE [PROVIDER MODEL EFFORT] -- TASK (use - for no effort)", true
 			}
 			q := modelRequest{Action: "child.start", ID: id, InputID: inbox.ID(uuid.New().String()), Template: args[0], Task: task}
@@ -59,7 +78,7 @@ func childStartCommand(client *gateway.Client, id session.ID, next func(context.
 			return uncertainChildStart, true
 		}
 		retry = nil
-		return "起動依頼を受け付けました。状態は /children で確認できます。", true
+		return "起動依頼を受け付けました。状態は /view orchestration で確認できます。", true
 	}
 }
 

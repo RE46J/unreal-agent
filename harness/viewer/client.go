@@ -19,8 +19,10 @@ import (
 var ErrWatching = errors.New("a viewer is already watching this session")
 
 type Notice struct {
-	SessionID session.ID
-	Err       error
+	// ChangedChildren only prioritizes reads of already authorized targets.
+	ChangedChildren []session.ID
+	SessionID       session.ID
+	Err             error
 }
 
 // Client owns one observation stream per session; callbacks run in Watch's
@@ -265,9 +267,9 @@ func (c *Client) Watch(ctx context.Context, id session.ID, changed func(Notice))
 		return err
 	}
 	defer c.leave(id)
-	notify := func(err error) {
+	notify := func(err error, ids ...session.ID) {
 		if changed != nil {
-			changed(Notice{SessionID: id, Err: err})
+			changed(Notice{SessionID: id, Err: err, ChangedChildren: ids})
 		}
 	}
 	for {
@@ -371,7 +373,7 @@ func (c *Client) Watch(ctx context.Context, id session.ID, changed func(Notice))
 		}
 	}
 }
-func (c *Client) consume(ctx context.Context, id session.ID, sub host.Subscription, notify func(error)) error {
+func (c *Client) consume(ctx context.Context, id session.ID, sub host.Subscription, notify func(error, ...session.ID)) error {
 	for {
 		select {
 		case <-ctx.Done():
@@ -381,7 +383,8 @@ func (c *Client) consume(ctx context.Context, id session.ID, sub host.Subscripti
 				return ErrResync
 			}
 			version := c.Model.Version()
-			err := c.Model.Apply(id, event)
+			var children []session.ID
+			err := c.Model.apply(id, event, &children)
 			if errors.Is(err, ErrStale) {
 				continue
 			}
@@ -389,7 +392,7 @@ func (c *Client) consume(ctx context.Context, id session.ID, sub host.Subscripti
 				return err
 			}
 			if c.Model.Version() != version {
-				notify(nil)
+				notify(nil, children...)
 			}
 			if event.Kind == "stopped" {
 				return nil

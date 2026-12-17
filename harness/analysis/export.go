@@ -32,6 +32,9 @@ func Encode(r Report, format string) ([]byte, error) {
 		return nil, errors.New("export format must be JSON, Markdown, Research JSON or CSV")
 	}
 }
+
+var markdownEscaper = strings.NewReplacer("\\", "\\\\", "`", "\\`", "[", "\\[", "]", "\\]", "<", "&lt;", ">", "&gt;", "*", "\\*", "_", "\\_", "\n", " ", "\r", " ")
+
 func markdownText(s string) string {
-	return strings.NewReplacer("\\", "\\\\", "`", "\\`", "[", "\\[", "]", "\\]", "<", "&lt;", ">", "&gt;", "*", "\\*", "_", "\\_", "\n", " ", "\r", " ").Replace(s)
+	return markdownEscaper.Replace(s)
 }

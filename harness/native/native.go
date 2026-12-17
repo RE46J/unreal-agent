@@ -2,6 +2,7 @@
 package native
 
 import (
+	"bytes"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -165,7 +166,8 @@ func (e Executor) Execute(ctx context.Context, id string, r Request) Result {
 	}
 	result, text := e.readFile(ctx, r.Path)
 	if result.Code == "ok" {
-		part := readRange(strings.SplitAfter(text, "\n"), LineRange{StartLine: r.StartLine, Lines: r.Lines}, r.MaxBytes)
+		lines := fileLines{data: text}
+		part := lines.readRange(LineRange{StartLine: r.StartLine, Lines: r.Lines}, r.MaxBytes)
 		result.StartLine, result.Content, result.Truncated = part.StartLine, part.Content, part.Truncated
 	}
 	return result
@@ -289,11 +291,11 @@ func (e Executor) search(ctx context.Context, r Request) Result {
 				out.Skipped++
 				continue
 			}
-			if !utf8.Valid(snap.Data) || strings.IndexByte(string(snap.Data), 0) >= 0 {
+			if !textFile(snap.Data) {
 				out.Skipped++
 				continue
 			}
-			if grepMatches(&out, relative, string(snap.Data), regex, r, &bytes) {
+			if grepMatches(&out, relative, snap.Data, regex, r, &bytes) {
 				out.Truncated = true
 				return out
 			}
@@ -315,39 +317,47 @@ func (e Executor) grepFile(ctx context.Context, out *Result, r Request, regex *r
 	if !snap.Revision.Exists {
 		return false, false // not a file: the directory error stands
 	}
-	if !utf8.Valid(snap.Data) || strings.IndexByte(string(snap.Data), 0) >= 0 {
+	if !textFile(snap.Data) {
 		out.Skipped++
 		return false, true
 	}
-	return grepMatches(out, r.Path, string(snap.Data), regex, r, bytes), true
+	return grepMatches(out, r.Path, snap.Data, regex, r, bytes), true
 }
 
 // grepMatches appends the matches in one file's text, charging its path and
 // text to bytes, and reports whether the bounded output is full.
-func grepMatches(out *Result, path, text string, regex *regexp.Regexp, r Request, bytes *int) bool {
-	if r.ContextLines > 0 {
-		text = strings.TrimSuffix(text, "\n")
+func grepMatches(out *Result, path string, data []byte, regex *regexp.Regexp, r Request, used *int) bool {
+	// Only a required literal can rule out the entire file. Anchors, empty
+	// lines and all actual regular-expression matches remain line-local.
+	if prefix, _ := regex.LiteralPrefix(); prefix != "" && !bytes.Contains(data, []byte(prefix)) {
+		return false
 	}
-	lines := strings.Split(text, "\n")
-	for i, line := range lines {
-		if !regex.MatchString(line) {
+	if r.ContextLines > 0 {
+		data = bytes.TrimSuffix(data, []byte("\n"))
+	}
+	lineNo, next := 0, 0
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		lineNo++
+		start := next
+		next += len(line) + 1
+		if !regex.Match(line) {
 			continue
 		}
-		if len(out.Matches) >= r.Limit || *bytes+len(path) >= r.MaxBytes {
+		if len(out.Matches) >= r.Limit || *used+len(path) >= r.MaxBytes {
 			return true
 		}
-		remaining := r.MaxBytes - *bytes - len(path)
-		text, truncated := BoundText(line, remaining)
-		match := Match{Path: path, Line: i + 1, Text: text}
+		remaining := r.MaxBytes - *used - len(path)
+		text, truncated := boundBytes(line, remaining)
+		match := Match{Path: path, Line: lineNo, Text: text}
 		remaining -= len(text)
 		if !truncated && r.ContextLines > 0 {
-			before, cutBefore := grepContext(lines[max(0, i-r.ContextLines):i], true, &remaining)
-			after, cutAfter := grepContext(lines[i+1:i+1+min(r.ContextLines, len(lines)-i-1)], false, &remaining)
+			before, cutBefore := grepContext(data[:start], true, r.ContextLines, &remaining)
+			after, cutAfter := grepContext(data[next-1:], false, r.ContextLines, &remaining)
 			match.Before, match.After = before, after
 			truncated = cutBefore || cutAfter
 		}
 		out.Matches = append(out.Matches, match)
-		*bytes = r.MaxBytes - remaining
+		*used = r.MaxBytes - remaining
 		if truncated {
 			return true
 		}
@@ -355,20 +365,31 @@ func grepMatches(out *Result, path, text string, regex *regexp.Regexp, r Request
 	return false
 }
 
-func grepContext(lines []string, backwards bool, remaining *int) ([]string, bool) {
+// Each side includes its separator adjacent to the match, distinguishing an
+// empty neighboring line from the absence of a neighbor.
+func grepContext(side []byte, backwards bool, count int, remaining *int) ([]string, bool) {
 	var out []string
 	truncated := false
-	for i := range lines {
+	for len(side) > 0 && len(out) < count {
 		if *remaining == 0 {
 			truncated = true
 			break
 		}
-		index := i
+		var line []byte
 		if backwards {
-			index = len(lines) - 1 - i
+			side = side[:len(side)-1]
+			pos := bytes.LastIndexByte(side, '\n') + 1
+			line, side = side[pos:], side[:pos]
+		} else {
+			side = side[1:]
+			pos := bytes.IndexByte(side, '\n')
+			if pos < 0 {
+				pos = len(side)
+			}
+			line, side = side[:pos], side[pos:]
 		}
-		text, cut := BoundText(lines[index], *remaining-1)
-		*remaining -= len(text) + 1 // count a line separator, including for empty lines
+		text, cut := boundBytes(line, *remaining-1)
+		*remaining -= len(text) + 1
 		out = append(out, text)
 		if cut {
 			truncated = true

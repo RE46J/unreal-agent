@@ -1,9 +1,70 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"time"
+
+	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 )
+
+// Keep one watch per running session. A failed dial and a stream that closes
+// immediately both need a delay; never retry a permission decision.
+func watchPermissions(ctx context.Context, generation string, watch func(context.Context, string) (permission.ControlConnection, error), events chan<- permissionWatchResult) {
+	send := func(event permissionWatchResult) bool {
+		event.generation = generation
+		select {
+		case events <- event:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	forward := func(conn permission.ControlConnection) {
+		defer conn.Cancel()
+		if !send(permissionWatchResult{connection: conn}) {
+			return
+		}
+		for {
+			select {
+			case snapshot, ok := <-conn.Updates:
+				if !ok || !send(permissionWatchResult{snapshot: &snapshot}) {
+					return
+				}
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+	delay := time.Second
+	for ctx.Err() == nil {
+		conn, err := watch(ctx, generation)
+		if err == nil {
+			started := time.Now()
+			forward(conn)
+			if time.Since(started) >= time.Second {
+				delay = time.Second
+			}
+		}
+		if ctx.Err() != nil || !send(permissionWatchResult{disconnected: true}) {
+			return
+		}
+		var unavailable *gateway.Error
+		if errors.As(err, &unavailable) && unavailable.Code == "permission_control_unavailable" {
+			// Sessions without a permission controller cannot acquire one in this generation.
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+			delay = min(30*time.Second, delay*2)
+		}
+	}
+}
 
 func (m *Model) setPermissions(generation string, snapshot permission.ModeSnapshot) {
 	m.mu.Lock()
@@ -15,8 +76,58 @@ func (m *Model) setPermissions(generation string, snapshot permission.ModeSnapsh
 	m.state.Permissions = snapshot
 	m.state.Version++
 }
+
+// Bind menu rows and confirmations to the snapshot actually shown. The same
+// row number can name an unrelated operation after the queue changes.
+type permissionSelection struct {
+	generation string
+	permission.ModeSnapshot
+	operation permission.Pending
+}
+
+func permissionView(s Snapshot) *permissionSelection {
+	v := &permissionSelection{generation: s.Generation, ModeSnapshot: s.Permissions}
+	v.Pending = slices.Clone(v.Pending)
+	return v
+}
+
+func refreshPermissionPicker(p *Picker, s Snapshot) *Picker {
+	if p == nil || p.permissionSelection == nil {
+		return p
+	}
+	old, current := p.permissionSelection, s.Permissions
+	if old.generation == s.Generation && old.Revision == current.Revision && old.Enabled == current.Enabled &&
+		old.Stopped == current.Stopped && old.Mode == current.Mode && slices.Equal(old.Pending, current.Pending) {
+		return p
+	}
+	if !current.Enabled || current.Stopped || len(p.Options) == 0 {
+		return permissionPicker(s)
+	}
+	if old.generation == s.Generation {
+		if p.Kind == "permission-once" {
+			if slices.Contains(current.Pending, old.operation) {
+				next := operationPermissionConfirmation(s, old.operation)
+				next.Selection = p.Selection
+				return next
+			}
+		} else if p.Selection < 3 {
+			next := permissionPicker(s)
+			if old.Mode == current.Mode {
+				next.Selection = p.Selection
+			}
+			return next
+		} else if i := slices.Index(current.Pending, old.Pending[p.Selection-3]); i >= 0 {
+			next := permissionPicker(s)
+			next.Selection = i + 3
+			return next
+		}
+	}
+	// A pending Enter must neither grant the next operation nor set a mode.
+	return &Picker{Kind: "permission-changed", Title: "確認対象が変わりました", Options: []string{"権限一覧に戻る"}}
+}
+
 func permissionPicker(s Snapshot) *Picker {
-	p := &Picker{Kind: "permissions", Title: "Permissions · " + s.Permissions.Mode.Label(), Hint: "権限を選んでください", PermissionRevision: s.Permissions.Revision, Options: []string{"Read Only · 読むだけ", "Ask · 書き込みと実行の前に確認", "Full Access · 確認なし。OS の隔離ではありません"}}
+	p := &Picker{Kind: "permissions", Title: "Permissions · " + s.Permissions.Mode.Label(), Hint: "権限を選んでください", permissionSelection: permissionView(s), Options: []string{"Read Only · 読むだけ", "Ask · 書き込みと実行の前に確認", "Full Access · 確認なし。OS の隔離ではありません"}}
 	if s.Permissions.Stopped {
 		p.Title = "Permissions · 停止中"
 		p.Options = nil
@@ -43,7 +154,8 @@ func permissionPicker(s Snapshot) *Picker {
 // operationPermissionConfirmation shows what will run first and starts on
 // Allow once; Deny is one step down.
 func operationPermissionConfirmation(s Snapshot, op permission.Pending) *Picker {
-	p := &Picker{Kind: "permission-once", Title: "Allow " + toolLabel(SafeText(op.Tool)) + "?", Options: []string{"Allow once", "Deny"}, PermissionRevision: s.Permissions.Revision, PermissionOperation: op.ID, Instructions: []string{SafeText(op.Scope)}}
+	p := &Picker{Kind: "permission-once", Title: "Allow " + toolLabel(SafeText(op.Tool)) + "?", Options: []string{"Allow once", "Deny"}, permissionSelection: permissionView(s), Instructions: []string{SafeText(op.Scope)}}
+	p.permissionSelection.operation = op
 	if op.Tool == "Bash" {
 		p.Footer = append(p.Footer, "Runs as you, with your files, network and credentials; no OS sandbox.")
 	}
@@ -69,10 +181,10 @@ func permissionGrants(p *Picker) bool {
 }
 
 func permissionControlAction(p *Picker) permission.ControlRequest {
-	r := permission.ControlRequest{Expected: p.PermissionRevision}
+	r := permission.ControlRequest{Expected: p.permissionSelection.Revision}
 	if p.Kind == "permission-once" {
 		r.Action = "decide"
-		r.Operation = p.PermissionOperation
+		r.Operation = p.permissionSelection.operation.ID
 		r.Allow = permissionGrants(p)
 	}
 	return r

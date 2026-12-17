@@ -149,6 +149,53 @@ func attachUsageChild(t *testing.T, f *usageProjectionFixture, root session.ID, 
 	f.must(f.store.SaveOperation(t.Context(), root, op))
 }
 
+func TestReadSessionUsageSharesCursorsAndSkipsChargeReplay(t *testing.T) {
+	f := newUsageProjectionFixture(t)
+	const root session.ID = "root"
+	child := ChildID(root, "child")
+	worker := ChildID(child, "worker")
+	f.create(root)
+	f.create(child)
+	attachUsageChild(t, f, root, "child")
+	attachUsageChild(t, f, child, "worker")
+	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	// Old charges shared across sessions require replay for the full ledger.
+	for _, id := range []session.ID{root, child} {
+		f.response(id, now.Add(-48*time.Hour), "", "metered", "green", new(1.2), "USD", 1)
+	}
+	_, err := f.reader.ReadSpend(t.Context(), root, now)
+	f.must(err)
+	before := f.reader.MemorySnapshot().BytesRead.Report
+	read := func() []SessionUsage {
+		t.Helper()
+		rows, err := f.reader.ReadSessionUsage(t.Context(), root, now)
+		f.must(err)
+		return rows
+	}
+	got := read()
+	if len(got) != 3 || !got[0].Partial || !got[1].Partial || got[1].BudgetSteps != 3 || got[1].Subtree.Calls != 1 {
+		t.Fatalf("missing worker not reflected: %+v", got)
+	}
+	if delta := f.reader.MemorySnapshot().BytesRead.Report - before; delta != 0 {
+		t.Fatalf("session rows reread %d bytes of unchanged history", delta)
+	}
+	if want := f.read(root, now, time.Hour).Sessions; !reflect.DeepEqual(got, want) {
+		t.Fatalf("partial rows = %+v, want %+v", got, want)
+	}
+	if f.reader.MemorySnapshot().BytesRead.Report == before {
+		t.Fatal("fixture did not exercise historical charge replay")
+	}
+	f.create(worker)
+	f.response(worker, now, "", "metered", "green", nil, "", 1)
+	got = read()
+	if len(got) != 3 || got[0].Partial || got[1].Subtree.Calls != 2 || got[2].BudgetSteps != 3 {
+		t.Fatalf("worker not included in session totals: %+v", got)
+	}
+	if want := f.read(root, now, time.Hour).Sessions; !reflect.DeepEqual(got, want) {
+		t.Fatalf("updated rows = %+v, want %+v", got, want)
+	}
+}
+
 func TestUsageProjectionMatchesCanonicalOrderAndOldWindows(t *testing.T) {
 	f := newUsageProjectionFixture(t)
 	const root session.ID = "root"

@@ -63,7 +63,7 @@ func (m *Model) measureRoot() {
 	if memory := m.memory; memory != nil {
 		s := &m.state
 		root := RootMemorySnapshot{ReadEntries: len(s.Entries), Operations: len(s.Operations),
-			SliceCapacityBytes: sliceBytes(s.Entries) + sliceBytes(s.Operations)}
+			SliceCapacityBytes: int64(len(m.historySpace))*int64(unsafe.Sizeof(Entry{})) + sliceBytes(s.Entries) + sliceBytes(s.Operations)}
 		memory.mu.Lock()
 		memory.root = root
 		memory.mu.Unlock()

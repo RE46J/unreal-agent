@@ -92,3 +92,41 @@ func BenchmarkDecoderAndWrapWhitespace(b *testing.B) {
 		})
 	}
 }
+
+func TestComposerGraphemePositionsAndTabs(t *testing.T) {
+	s, u := idleSnapshot(), plainUI()
+	u.Input = "猫e\u0301\t👩🏽‍💻🇯🇵\n続き"
+	u.Selected = true
+	for _, tc := range []struct {
+		prefix      string
+		row, column int
+	}{
+		{"", 0, 2}, {"猫", 0, 4}, {"猫e\u0301", 0, 5}, {"猫e\u0301\t", 0, 9},
+		{"猫e\u0301\t👩🏽‍💻", 0, 11}, {"猫e\u0301\t👩🏽‍💻🇯🇵", 0, 13}, {u.Input, 1, 6},
+	} {
+		u.Cursor = len(tc.prefix)
+		lines, y, x, _, _ := composer(s, u, makeLayout(48, 24))
+		if len(lines) != 2 || lines[0].plain() != "› 猫e\u0301    👩🏽‍💻🇯🇵" || lines[1].plain() != "  続き" || y != tc.row || x != tc.column {
+			t.Fatalf("cursor after %q: row %d column %d, expected %d,%d", tc.prefix, y, x, tc.row, tc.column)
+		}
+		for _, row := range lines {
+			for _, g := range row[2:] {
+				if !g.style.reverse {
+					t.Fatal("selected text lost its style")
+				}
+			}
+		}
+	}
+}
+
+func TestClipBytesSanitizesBeforeCountingGraphemes(t *testing.T) {
+	for _, cluster := range []string{"e\u0301", "👩🏽‍💻", "🇯🇵", "猫"} {
+		raw := "\a.\u202e" + cluster + "#"
+		if got := clipBytes(raw, len(cluster)); got != "." {
+			t.Fatalf("split %q: %q", cluster, got)
+		}
+		if got := clipBytes(raw, len(cluster)+1); got != "."+cluster {
+			t.Fatalf("wrong sanitized length %q", got)
+		}
+	}
+}

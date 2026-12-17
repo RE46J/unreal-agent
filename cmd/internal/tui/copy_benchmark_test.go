@@ -167,3 +167,30 @@ func BenchmarkClipboardWrite(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkSingleResponseHistory measures the canonical read shared by
+// /copy last and /export last, and the reread after choosing an export.
+func BenchmarkSingleResponseHistory(b *testing.B) {
+	client, through, size := copyBenchmarkSession(b)
+	for _, action := range []string{"latest", "chosen"} {
+		b.Run(action, func(b *testing.B) {
+			r := &copyMeasuredClient{startupClient: client}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				var body string
+				var err error
+				if action == "latest" {
+					body, err = LastResponseText(b.Context(), r, client.owner.ID, through)
+				} else {
+					body, err = responseText(b.Context(), r, client.owner.ID, ResponseChoice{Sequence: through - 3})
+				}
+				if err != nil || !strings.HasPrefix(body, "copy response 199") {
+					b.Fatal("response unavailable", err)
+				}
+			}
+			b.ReportMetric(float64(r.readBytes)/float64(b.N), "read-B/op")
+			b.ReportMetric(float64(size), "session-B")
+		})
+	}
+}

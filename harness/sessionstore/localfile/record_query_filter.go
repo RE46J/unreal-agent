@@ -1,6 +1,8 @@
 package localfile
 
 import (
+	"bytes"
+
 	"github.com/unreallabsai/unreal-agent/harness/operation"
 	"github.com/unreallabsai/unreal-agent/harness/record"
 )
@@ -25,8 +27,29 @@ var itemKinds = map[record.Kind]recordKinds{
 	record.ToolError: kindError, record.ChildReport: kindReport, record.Artifact: kindArtifact,
 }
 
+// Raw items are searched verbatim. Model text and call arguments come from
+// JSON strings: when escapes occur, only a full decode can rule out a match.
+// Other sources can carry encoded bytes or reference separate files.
+func (i recordQueryItem) mayContain(kind record.Kind, data, needle []byte) bool {
+	if len(needle) == 0 || i.CheckAccess {
+		return true
+	}
+	if kind == record.SessionItem || i.Kinds == 0 {
+		return bytes.Contains(data, needle)
+	}
+	if i.Kinds & ^(kindAssistant|kindCall) == 0 && bytes.IndexByte(data, '\\') < 0 {
+		return bytes.Contains(data, needle)
+	}
+	return true
+}
+
 func (i recordQueryItem) matches(q record.Query, fallback operation.ID) bool {
 	if !q.IncludesTime(i.At) || q.Kind != "" && q.Kind != record.SessionItem && i.Kinds&itemKinds[q.Kind] == 0 {
+		return false
+	}
+	// A verbatim record shorter than the search term cannot match, even
+	// when the archive has to be searched without decoding other payloads.
+	if !i.CheckAccess && (q.Kind == record.SessionItem || i.Kinds == 0) && int64(len(q.Text)) > i.Span.Size {
 		return false
 	}
 	if q.Handle == "" {

@@ -193,3 +193,93 @@ func TestRefreshedLabelsCompareWithLastSuccessfulList(t *testing.T) {
 		t.Fatal(f.picker)
 	}
 }
+
+func TestCompatibleCatalogTracksIDsAndScrollAcrossRefresh(t *testing.T) {
+	d := directoryExample()
+	f := newLogin(d)
+	f.profile = &f.profiles[0]
+	f.openCatalog(d)
+	f.acceptCatalog(catalogReply{ids: []string{"one", "two", "three"}})
+	key := func(k Key) string {
+		t.Helper()
+		action, err := f.key(t.Context(), k, d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return action
+	}
+	refresh := func() <-chan catalogReply {
+		t.Helper()
+		if key(Key{Text: "r"}) != "fetch" {
+			t.Fatal("refresh did not start")
+		}
+		return f.fetch(t.Context(), d)
+	}
+	key(Key{Name: "down"})
+	f.picker.Offset = 1
+	key(Key{Name: "space"})
+	check := func() {
+		t.Helper()
+		if f.models.candidates[f.picker.Selection] != "two" || f.picker.Offset != 1 || !strings.HasPrefix(f.picker.Options[f.picker.Selection], "[x]") {
+			t.Fatal(f.picker)
+		}
+	}
+	check()
+	ch := refresh()
+	key(Key{Name: "escape"})
+	<-ch // a cancelled request can still finish
+	check()
+	d.err = errors.New("offline")
+	f.acceptCatalog(<-refresh())
+	check()
+	d.err = nil
+	d.fetched = []string{"three", "four", "two", "one"}
+	f.acceptCatalog(<-refresh())
+	check()
+	if key(Key{Name: "enter"}) != "added" || !slices.Equal(<-d.added, []string{"two"}) {
+		t.Fatal("wrong checked model")
+	}
+}
+
+func TestCompatibleCatalogMissingChoiceDoesNotRegisterReplacement(t *testing.T) {
+	for _, name := range []string{"focus", "checked", "partial"} {
+		t.Run(name, func(t *testing.T) {
+			d := directoryExample()
+			f := newLogin(d)
+			f.profile = &f.profiles[0]
+			f.openCatalog(d)
+			f.acceptCatalog(catalogReply{ids: []string{"one", "two", "three"}})
+			key := func(k Key) string {
+				t.Helper()
+				a, err := f.key(t.Context(), k, d)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return a
+			}
+			if name == "partial" {
+				key(Key{Name: "space"})
+			}
+			key(Key{Name: "down"})
+			if name != "focus" {
+				key(Key{Name: "space"})
+			}
+			d.fetched = []string{"three", "one"}
+			if key(Key{Text: "r"}) != "fetch" {
+				t.Fatal("no fetch")
+			}
+			f.acceptCatalog(<-f.fetch(t.Context(), d))
+			if key(Key{Name: "enter"}) != "" || len(d.added) != 0 || !strings.Contains(f.picker.Hint, "選び直") {
+				t.Fatal("replaced missing choice", f.picker)
+			}
+			key(Key{Name: "home"})
+			want := "three"
+			if name == "partial" {
+				want = "one"
+			}
+			if key(Key{Name: "enter"}) != "added" || !slices.Equal(<-d.added, []string{want}) {
+				t.Fatal("wrong selection after review")
+			}
+		})
+	}
+}

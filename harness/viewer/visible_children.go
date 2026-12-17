@@ -27,7 +27,8 @@ type childScope struct {
 // request's lifetime, including a disconnected terminal. The request is
 // opened only while a panel observes children; it performs no filesystem IO.
 func (h ExtensionHandler) serveChildScope(w http.ResponseWriter, r *http.Request, q extensionRequest) {
-	if _, err := (HostControls{Host: h.Host}).owner(r.Context(), ControlRequest{ParentID: q.ParentID}); err != nil {
+	owner, err := (HostControls{Host: h.Host}).owner(r.Context(), ControlRequest{ParentID: q.ParentID})
+	if err != nil {
 		_, _ = w.Write([]byte(fmt.Sprintf(`{"Error":%q}`, extensionError(err))))
 		return
 	}
@@ -37,6 +38,12 @@ func (h ExtensionHandler) serveChildScope(w http.ResponseWriter, r *http.Request
 		return
 	}
 	defer c.removeScope(q.Scope)
+	var previous host.ModelProgress
+	var updates, ended <-chan struct{}
+	if q.Action == "child_scope.watch" {
+		ended = owner.Done()
+		previous, updates = owner.WatchModelProgress()
+	}
 	w.Header().Set("Content-Type", "application/x-ndjson")
 	const ready = "{\"ScopeReady\":true}\n"
 	if _, err := w.Write([]byte(ready)); err != nil {
@@ -46,7 +53,40 @@ func (h ExtensionHandler) serveChildScope(w http.ResponseWriter, r *http.Request
 	if err := http.NewResponseController(w).Flush(); err != nil {
 		return
 	}
-	<-r.Context().Done()
+	for {
+		var next host.ModelProgress
+		select {
+		case <-r.Context().Done():
+			return
+		case <-ended:
+			// Clear live hints once. Stopped history stays readable until the
+			// client closes this scope or subscribes to the resumed generation.
+			ended, updates = nil, nil
+		case <-updates:
+			next, updates = owner.WatchModelProgress()
+		}
+		// updateScope replaces its map instead of mutating a published one.
+		c.mu.Lock()
+		wanted := c.scopes[q.Scope].wanted
+		c.mu.Unlock()
+		ids := changedChildren(previous, next, wanted)
+		previous = next
+		if len(ids) == 0 {
+			continue
+		}
+		frame, err := json.Marshal(extensionReply{ChangedChildren: ids})
+		if err != nil {
+			return
+		}
+		frame = append(frame, '\n')
+		if _, err = w.Write(frame); err != nil {
+			return
+		}
+		gateway.ObserveExtensionFrame(int64(len(frame)))
+		if http.NewResponseController(w).Flush() != nil {
+			return
+		}
+	}
 }
 
 func (c *parentReadCache) addScope(key string, parent session.ID) bool {
@@ -288,35 +328,47 @@ func (r ParentReader) childOperation(ctx context.Context, id session.ID, scope s
 }
 
 type visibleChildReader interface {
-	watchChildScope(context.Context, string, func()) error
+	watchChildScope(context.Context, string, func(), func([]session.ID)) error
 	setVisibleChildren(context.Context, string, []session.ID) error
 	readVisibleChild(context.Context, string, session.ID) (*childDisplay, error)
 }
 
-func (r Remote) watchChildScope(ctx context.Context, key string, ready func()) error {
+func (r Remote) watchChildScope(ctx context.Context, key string, ready func(), changed func([]session.ID)) error {
 	if r.CallPages == nil {
 		return &ExtensionError{Code: "unsupported_action"}
 	}
-	q, err := json.Marshal(extensionRequest{Action: "child_scope", ParentID: r.ParentID, Scope: key})
-	if err != nil {
-		return err
+	// Older Hosts retain the original scoped, polling-only observation.
+	for _, action := range []string{"child_scope.watch", "child_scope"} {
+		q, err := json.Marshal(extensionRequest{Action: action, ParentID: r.ParentID, Scope: key})
+		if err != nil {
+			return err
+		}
+		opened := false
+		err = r.CallPages(ctx, q, func(raw jsontext.Value) error {
+			var reply extensionReply
+			if json.Unmarshal(raw, &reply, json.RejectUnknownMembers(true)) != nil {
+				return &ExtensionError{Code: "invalid_reply"}
+			}
+			if reply.Error != "" {
+				return &ExtensionError{Code: reply.Error}
+			}
+			switch {
+			case !opened && reply.ScopeReady && len(reply.ChangedChildren) == 0:
+				opened = true
+				ready()
+			case opened && !reply.ScopeReady && len(reply.ChangedChildren) > 0 && action == "child_scope.watch":
+				changed(reply.ChangedChildren)
+			default:
+				return &ExtensionError{Code: "invalid_reply"}
+			}
+			return nil
+		})
+		var unsupported *ExtensionError
+		if opened || !errors.As(err, &unsupported) || unsupported.Code != "unsupported_action" {
+			return err
+		}
 	}
-	opened := false
-	return r.CallPages(ctx, q, func(raw jsontext.Value) error {
-		var reply extensionReply
-		if opened || json.Unmarshal(raw, &reply, json.RejectUnknownMembers(true)) != nil {
-			return &ExtensionError{Code: "invalid_reply"}
-		}
-		if reply.Error != "" {
-			return &ExtensionError{Code: reply.Error}
-		}
-		if !reply.ScopeReady {
-			return &ExtensionError{Code: "invalid_reply"}
-		}
-		opened = true
-		ready()
-		return nil
-	})
+	return &ExtensionError{Code: "unsupported_action"}
 }
 
 func (r Remote) setVisibleChildren(ctx context.Context, key string, ids []session.ID) error {
@@ -359,29 +411,35 @@ func (r Remote) childHistory(ctx context.Context, id session.ID, after sessionst
 // The Panel owns one scope stream while it has visible observations. Closing
 // it cancels the HTTP request so the Host releases the indexes even on exit.
 type panelChildScope struct {
-	key    string
-	cancel context.CancelFunc
-	done   chan error
+	generation string
+	wanted     []session.ID
+	key        string
+	cancel     context.CancelFunc
+	done       chan error
 }
 
 func (p *Panel) openChildScope(ctx context.Context, r visibleChildReader) error {
+	// The parent can be resumed with the same ID but a new progress stream.
+	generation := p.parentGeneration()
+	if p.childScope != nil && p.childScope.generation != generation {
+		p.closeChildScope()
+	}
 	if scope := p.childScope; scope != nil {
 		select {
-		case err := <-scope.done:
+		case <-scope.done:
+			// Reopen on this sweep. A disconnected stream must not cost a
+			// second sweep or leave a stale error on a successful reconnect.
 			scope.cancel()
 			p.childScope = nil
-			if err != nil {
-				return err
-			}
-			return ErrUnavailable
+			p.clearChildHints()
 		default:
 			return nil
 		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	s := &panelChildScope{key: uuid.New().String(), cancel: cancel, done: make(chan error, 1)}
+	s := &panelChildScope{generation: generation, key: uuid.New().String(), cancel: cancel, done: make(chan error, 1)}
 	ready := make(chan struct{})
-	go func() { s.done <- r.watchChildScope(ctx, s.key, func() { close(ready) }) }()
+	go func() { s.done <- r.watchChildScope(ctx, s.key, func() { close(ready) }, p.hintChildren) }()
 	select {
 	case <-ctx.Done():
 		cancel()
@@ -404,6 +462,7 @@ func (p *Panel) closeChildScope() {
 		scope.cancel()
 		<-scope.done
 		p.childScope = nil
+		p.clearChildHints()
 	}
 }
 
@@ -430,11 +489,14 @@ func (p *Panel) refreshVisibleChildren(targets, wanted []session.ID, r visibleCh
 		p.notify()
 		return true
 	}
-	if err := r.setVisibleChildren(p.ctx, p.childScope.key, wanted); err != nil {
-		p.closeChildScope()
-		p.setProblem(err)
-		p.notify()
-		return true
+	if !slices.Equal(p.childScope.wanted, wanted) {
+		if err := r.setVisibleChildren(p.ctx, p.childScope.key, wanted); err != nil {
+			p.closeChildScope()
+			p.setProblem(err)
+			p.notify()
+			return true
+		}
+		p.childScope.wanted = slices.Clone(wanted)
 	}
 	for _, id := range targets {
 		d, err := r.readVisibleChild(p.ctx, p.childScope.key, id)
@@ -444,6 +506,16 @@ func (p *Panel) refreshVisibleChildren(targets, wanted []session.ID, r visibleCh
 			}
 			p.observedChildren[id] = true
 			if p.client.Model.setChildDisplay(id, d) {
+				// A progress hint can arrive before the new grandchild has a
+				// verified edge. Recheck only after its parent's snapshot proves it.
+				var discovered []session.ID
+				for _, edge := range d.Edges {
+					child := edge.Child.ID
+					if child != "" && edge.Error == "" && !terminal(edge.Status) && !slices.Contains(wanted, child) {
+						discovered = append(discovered, child)
+					}
+				}
+				p.hintChildren(discovered)
 				p.notify()
 			}
 		}

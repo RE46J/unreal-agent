@@ -143,10 +143,8 @@ func usageSheet(s Snapshot, u UIState, width, offset int) *Sheet {
 		if text == "" {
 			return
 		}
-		room := width - 2
-		if len(sheet.Lines) == 0 {
-			room -= len(sheet.Title) + 1
-		}
+		// Scrolling can put any line beside the title.
+		room := max(1, width-2-len(sheet.Title)-1)
 		for _, l := range wrapLine(textLine(text, normal), room, false, 0) {
 			sheet.Lines = append(sheet.Lines, l.plain())
 		}
@@ -160,8 +158,15 @@ func usageSheet(s Snapshot, u UIState, width, offset int) *Sheet {
 		add(subscriptionBar(windows[:n], u.Theme, math.MaxInt))
 		windows = windows[n:]
 	}
-	for i := range u.Spend {
-		add(spendBar(u.Spend[i:i+1], u.Theme, math.MaxInt))
+	if status := u.spendNotice(); status != "" {
+		add(textLine(status, meta))
+	}
+	day := "今日"
+	if !u.spendUpdatedAt.IsZero() && !sameDisplayDate(u.spendUpdatedAt, u.Now) {
+		day = u.spendUpdatedAt.Local().Format("01/02")
+	}
+	for _, spend := range u.Spend {
+		add(spendLine(spend, u.Theme, day))
 	}
 	if len(sheet.Lines) == 0 {
 		add(textLine(u.Theme.symbol("利用枠・課金額の報告はまだありません", "No allowance or charge reported yet"), meta))

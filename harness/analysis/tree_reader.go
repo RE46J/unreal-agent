@@ -26,6 +26,7 @@ type TreeReader struct {
 	mu        sync.Mutex
 	roots     map[session.ID]*rootProjection
 	metrics   *host.AnalysisMemoryMetrics
+	sheet     *screenSnapshot // last observation only, protected by mu
 }
 
 type rootProjection struct {
@@ -184,15 +185,23 @@ func (n *storedTreeNode) read(ctx context.Context, store *localfile.Store, id se
 }
 
 func (r *TreeReader) Read(ctx context.Context, root session.ID, now time.Time, rows []viewer.Row, progress func([]session.ID) host.ModelProgress) (TreeData, error) {
-	return r.read(ctx, root, now, rows, progress, false)
+	return r.read(ctx, root, now, rows, progress, fullRead)
 }
 
 // ReadExport includes export-only payloads from the same committed prefix.
 func (r *TreeReader) ReadExport(ctx context.Context, root session.ID, now time.Time, rows []viewer.Row, progress func([]session.ID) host.ModelProgress) (TreeData, error) {
-	return r.read(ctx, root, now, rows, progress, true)
+	return r.read(ctx, root, now, rows, progress, exportRead)
 }
 
-func (r *TreeReader) read(ctx context.Context, root session.ID, now time.Time, rows []viewer.Row, progress func([]session.ID) host.ModelProgress, export bool) (TreeData, error) {
+type treeReadMode uint8
+
+const (
+	fullRead treeReadMode = iota
+	exportRead
+	screenRead
+)
+
+func (r *TreeReader) read(ctx context.Context, root session.ID, now time.Time, rows []viewer.Row, progress func([]session.ID) host.ModelProgress, mode treeReadMode) (TreeData, error) {
 	store, err := localfile.OpenExisting(r.directory)
 	if err != nil {
 		return TreeData{}, err
@@ -353,11 +362,11 @@ func (r *TreeReader) read(ctx context.Context, root session.ID, now time.Time, r
 		}
 	}
 	tree := ProjectedTree(nodes, now.UTC(), partial)
-	report := tree.Report(now, rows)
+	report := tree.report(now, rows, mode == screenRead)
 	// The report has projected each child's context for this tree. Keep it
 	// for the archived children read through their ends in this pass.
 	summaryWrites = writeSummaries(store, summarize)
-	if export {
+	if mode == exportRead {
 		n := cache.nodes[root]
 		if err := n.projection.RestoreExport(&report, func(offset int64) (sessionstore.Item, error) {
 			item, err := store.ReadAnalysisItem(ctx, root, &n.cursor, offset)

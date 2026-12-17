@@ -7,6 +7,7 @@ import (
 	"unicode"
 
 	"github.com/rivo/uniseg"
+	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
 
 type commandArguments uint8
@@ -38,7 +39,7 @@ var commandCatalog = []commandCandidate{
 	{"/child", "/child ID", "focus a child agent", requiredArguments},
 	{"/child-history", "/child-history [after] [limit]", "load a page of its history", optionalArguments},
 	{"/child-next", "/child-next", "load the next history page", noArguments},
-	{"/child-cancel", "/child-cancel", "cancel the focused child", noArguments},
+	{"/child-cancel", "/child-cancel [reason]", "選択中の子を停止する（引数は理由）", optionalArguments},
 	{"/child-resume", "/child-resume", "confirm ownership of the focused child", noArguments},
 	{"/child-retry", "/child-retry", "retry the last uncertain child request", noArguments},
 	{"/children start", "/children start TEMPLATE", "start child: [PROVIDER MODEL EFFORT] -- TASK", requiredArguments},
@@ -228,7 +229,7 @@ func commandSheetWithin(s Snapshot, u UIState, l layout, budget int) ([]line, in
 			value = fmt.Sprintf("%-12s  %s", value, c.Description)
 		}
 		mark, st := "", normal
-		if i == selected {
+		if i == selected && u.MenuSelection >= 0 {
 			mark = u.Theme.symbol("▶", "*")
 			st = selectionStyle
 		}
@@ -252,6 +253,28 @@ func (c *completion) resetMenu(u *UIState) {
 	u.MenuOptions = nil
 	u.MenuSelection, u.MenuOffset = 0, 0
 	u.MenuNavigated = false
+}
+
+// An active /child menu follows the displayed session ID, never a row
+// number. Losing it leaves no default target until the user navigates.
+func (c *completion) refreshChild(s Snapshot, u *UIState, before viewer.PanelSnapshot) bool {
+	if u.Pasted || !strings.HasPrefix(u.Input, "/child ") || u.MenuSelection < 0 {
+		return false
+	}
+	old := *u
+	old.Viewer = before
+	selected, ok := selectedCommand(s, old)
+	if !ok {
+		return false
+	}
+	// Tab may have replaced the input with one full ID and cached the
+	// original matches. Discard that cache only when the roster changes.
+	if slices.EqualFunc(before.Rows, u.Viewer.Rows, func(a, b viewer.Row) bool { return a.ID == b.ID && a.ParentID == b.ParentID && a.Label == b.Label }) {
+		return false
+	}
+	c.resetMenu(u)
+	u.MenuSelection = slices.IndexFunc(candidates(s, *u), func(v commandCandidate) bool { return v.Name == selected.Name })
+	return u.MenuSelection < 0
 }
 
 func (c *completion) move(e *Editor, s Snapshot, u *UIState, delta int) bool {
@@ -333,8 +356,11 @@ func (c *completion) apply(e *Editor, s Snapshot, u *UIState) {
 	u.MenuNavigated = false
 }
 func helpSheet(t Theme, short bool) *Sheet {
-	session := []string{"session  /stop: sub-agents, main agent, both, or the session", "         /resume  /detach"}
-	keys := []string{"keys     " + t.symbol("⏎", "enter") + " or Ctrl+Enter send  " + t.symbol("⇥", "tab") + " complete  " + t.symbol("↑↓", "up/down") + " menu  PgUp/PgDn scroll  ^D detach", "         new line: Shift/Alt+Enter, or \\ then Enter", "         ^A select all; type/paste replaces; Backspace/Delete erases; Esc/arrows deselect; Home start", "         ^C cancels waiting; otherwise stops the session"}
+	session := []string{"セッション  /stop 停止対象を選択  /resume 再開  /detach 切り離し"}
+	keys := []string{"操作     " + t.symbol("⏎", "enter") + " または Ctrl+Enter 送信  " + t.symbol("⇥", "tab") + " 補完  " + t.symbol("↑↓", "up/down") + " 選択  PgUp/PgDn スクロール",
+		"改行     Shift/Alt+Enter または \\ の後に Enter",
+		"編集     ^A 全選択  文字入力・貼り付けで置換  Backspace/Delete 削除  Esc/矢印で選択解除  Home 先頭",
+		"操作     ^C 応答待ちを取り消し（待機中以外はセッションを停止）  ^D 切り離し"}
 	var lines []string
 	if short {
 		lines = append(lines, keys...)
@@ -343,11 +369,24 @@ func helpSheet(t Theme, short bool) *Sheet {
 		lines = append(lines, session...)
 		lines = append(lines, keys...)
 	}
-	lines = append(lines, "Type / to search commands. /model, /permissions, /login, /analyze, /export, /view, /display. Enter/Esc closes.")
-	lines = append(lines, "export   /export: latest response, full conversation, or choose a response")
-	lines = append(lines, "copy     /copy: choose messages; Space selects several; /copy all or /copy last also work")
-	lines = append(lines, "view     /view: Chat, Orchestration or Split (120+ columns)")
-	lines = append(lines, "表示設定  /display でモデルの表示名・接続先の印・分割幅を変更")
-	lines = append(lines, "login    /login から公式 CLI でログイン、API キーの変更、互換サービスの追加ができます。")
+	lines = append(lines, "「/」でコマンドを検索　Enter/Esc で閉じる")
+	for _, command := range menuCatalog() {
+		switch command.Name {
+		case "/stop", "/resume", "/detach", "/help":
+			continue
+		}
+		description := command.Description
+		switch command.Name {
+		case "/view":
+			description = "会話 (Chat)・エージェント (Orchestration)・分割 (Split)"
+		case "/copy":
+			description = "メッセージを選んでコピー。Space で複数選択、L で最新の応答"
+		case "/export":
+			description = "最新の応答、会話全体、または選んだ応答を書き出す"
+		}
+		lines = append(lines, fmt.Sprintf("%-13s%s", command.Name, description))
+	}
+	lines = append(lines, "コピー    /copy all 会話全体  /copy last 最新の応答",
+		"表示      分割表示は120列以上で利用可能")
 	return &Sheet{Title: "help", Lines: lines}
 }

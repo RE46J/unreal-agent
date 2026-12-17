@@ -57,7 +57,7 @@ func TestPanelSelectionPagingAndStableRetry(t *testing.T) {
 	}
 	controls.err = nil
 	text, ok = p.Command(t.Context(), "/child-retry")
-	if !ok || !strings.Contains(text, "sent to child") || len(controls.calls) != 2 || controls.calls[0] != controls.calls[1] {
+	if !ok || !strings.Contains(text, "child に停止を依頼しました") || len(controls.calls) != 2 || controls.calls[0] != controls.calls[1] {
 		t.Fatal("retry changed input", text)
 	}
 	rendered := p.Render(100, 40)
@@ -73,6 +73,31 @@ func TestPanelSelectionPagingAndStableRetry(t *testing.T) {
 		t.Fatal("panel consumed unrelated command")
 	}
 }
+func TestChildControlRejectsMisleadingTargetsAndDefiniteFailures(t *testing.T) {
+	controls := &fakeControls{}
+	c := controlClient(t, controls)
+	p := &Panel{client: c, parent: "parent", updates: make(chan struct{}, 1)}
+	if err := c.Model.Select("child"); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"/child-resume OTHER", "/child-next OTHER", "/child-retry OTHER"} {
+		if text, ok := p.Command(t.Context(), line); !ok || !strings.HasPrefix(text, "usage:") || len(controls.calls) != 0 {
+			t.Fatalf("%s: %q", line, text)
+		}
+	}
+	controls.err = &ExtensionError{Code: "conflict"}
+	if text, _ := p.Command(t.Context(), "/child-resume"); strings.Contains(text, "/child-retry") || !strings.Contains(text, "child") {
+		t.Error(text)
+	}
+	p.Command(t.Context(), "/child-retry")
+	if len(controls.calls) != 1 {
+		t.Fatal("retried a definite refusal")
+	}
+	if text, _ := p.Command(t.Context(), "/children"); !strings.Contains(text, "/view orchestration") {
+		t.Fatal(text)
+	}
+}
+
 func TestPanelCloseJoinsObservationOnly(t *testing.T) {
 	reader := &fakeReader{subscriptions: []host.Subscription{{Initial: view("parent", "g", 0), Events: make(chan host.Event)}}}
 	client := NewClient(reader, New(Options{}), nil)

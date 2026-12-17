@@ -29,25 +29,34 @@ type analysisScreen struct {
 	offset  int
 	ja, raw bool
 
-	report   *analysis.Report
-	rendered analysisTarget
-	rows     []line
-	problem  string
+	report        *analysis.Report
+	rendered      analysisTarget
+	rows          []line
+	problem       string
+	loadingLedger bool
 
 	selection              uint64
 	cancelRead             context.CancelFunc
 	version, viewerVersion uint64
 	nextRead, refreshAt    time.Time
+
+	// Keep a single observation across picker visits. Only short rendered
+	// pages survive navigation, never a collection of report payloads.
+	asOf, expires time.Time
+	subscriptions llm.SubscriptionObservations
+	saved         map[analysisTarget][]line
+	theme         Theme
 }
 
 type analysisUpdate struct {
-	screen    *analysisScreen
-	selection uint64
-	report    *analysis.Report
-	target    analysisTarget
-	rows      []line
-	refreshAt time.Time
-	err       error
+	screen        *analysisScreen
+	selection     uint64
+	report        *analysis.Report
+	target        analysisTarget
+	rows          []line
+	refreshAt     time.Time
+	err           error
+	loadingLedger bool
 }
 
 func openAnalysis(ctx context.Context) *analysisScreen {
@@ -62,8 +71,19 @@ func (p *analysisScreen) clearSheet() {
 	}
 	p.selection++
 	p.report, p.rows, p.problem = nil, nil, ""
+	p.loadingLedger = false
 	p.rendered = analysisTarget{}
 	p.nextRead, p.refreshAt = time.Time{}, time.Time{}
+}
+
+func (p *analysisScreen) changed(s Snapshot, v viewer.PanelSnapshot) bool {
+	// Subscription observations can advance without a change to live rows.
+	return p.version != s.Version || p.viewerVersion != v.Version ||
+		!reflect.DeepEqual(p.subscriptions, v.SubscriptionUsage)
+}
+
+func (p *analysisScreen) hasSheet() bool {
+	return p.report != nil || len(p.rows) != 0
 }
 
 func (p *analysisScreen) request(readReport func(context.Context, time.Time, viewer.PanelSnapshot, viewer.AnalysisView) (analysis.Report, error), readUsage func(context.Context, time.Duration, viewer.AnalysisView) (subagent.UsageReport, error), s Snapshot, v viewer.PanelSnapshot, theme Theme, now time.Time, width int, updates chan<- analysisUpdate) {
@@ -74,11 +94,21 @@ func (p *analysisScreen) request(readReport func(context.Context, time.Time, vie
 	if p.rendered != target {
 		p.rendered, p.rows = analysisTarget{}, nil
 	}
+	if p.theme != theme {
+		p.theme, p.saved = theme, nil
+	}
 	if p.cancelRead != nil {
 		return
 	}
 	expired := !p.refreshAt.IsZero() && !now.Before(p.refreshAt)
-	read := !now.Before(p.nextRead) && (p.report == nil || p.version != s.Version || p.viewerVersion != v.Version || expired)
+	changed := p.changed(s, v)
+	if !p.hasSheet() && !changed && now.Before(p.expires) {
+		if rows := p.saved[target]; len(rows) != 0 {
+			p.rendered, p.rows, p.refreshAt = target, rows, p.expires
+			return
+		}
+	}
+	read := !now.Before(p.nextRead) && (!p.hasSheet() || changed || expired)
 	render := p.report != nil && p.rendered != target
 	if !read && !render {
 		return
@@ -87,28 +117,65 @@ func (p *analysisScreen) request(readReport func(context.Context, time.Time, vie
 	p.cancelRead = cancel
 	report, selection := p.report, p.selection
 	if read {
+		if changed || expired || !now.Before(p.expires) {
+			p.asOf, p.expires, p.saved = now, time.Time{}, nil
+			p.subscriptions = v.SubscriptionUsage.Clone()
+		}
 		p.version, p.viewerVersion = s.Version, v.Version
 		p.nextRead = now.Add(time.Second)
 	}
+	asOf := p.asOf
 	go func() {
 		view := viewer.AnalysisView{View: target.view, Raw: target.raw}
 		result := analysisUpdate{screen: p, selection: selection, target: target}
 		if read {
-			r, err := readReport(ctx, now, v, view)
+			r, err := readReport(ctx, asOf, v, view)
 			result.err = err
 			if err == nil && ctx.Err() == nil {
-				if readUsage != nil && (view.View == "Usage" || view.View == "Agents") {
-					if ledger, err := readUsage(ctx, time.Hour, view); err == nil {
-						r.Ledger = &ledger
-					}
-				}
 				for _, w := range r.SubscriptionUsage {
-					if w.ResetsAt.After(now) && (result.refreshAt.IsZero() || w.ResetsAt.Before(result.refreshAt)) {
+					if w.ResetsAt.After(asOf) && (result.refreshAt.IsZero() || w.ResetsAt.Before(result.refreshAt)) {
 						result.refreshAt = w.ResetsAt
 					}
 				}
 				if view.View != "Overview" && view.View != analysis.SubscriptionUsageView {
 					r.SubscriptionUsage = nil
+				}
+				if readUsage != nil && (view.View == "Usage" || view.View == "Agents") {
+					// A cold ledger can outlast the sheet by seconds. Give a
+					// quick read one frame, otherwise show the available data.
+					done := make(chan *subagent.UsageReport, 1)
+					go func() {
+						ledger, err := readUsage(ctx, time.Hour, view)
+						if err != nil {
+							done <- nil
+							return
+						}
+						done <- &ledger
+					}()
+					select {
+					case r.Ledger = <-done:
+					case <-ctx.Done():
+						return
+					case <-time.After(150 * time.Millisecond):
+						preview := result
+						preview.loadingLedger = true
+						initial := r
+						if view.View == "Agents" {
+							// Reserve the budget column before its data arrives.
+							initial.Ledger = &subagent.UsageReport{}
+						}
+						preview.rows = analysisRows(initial, target, theme)
+						select {
+						case updates <- preview:
+						case <-ctx.Done():
+							return
+						}
+						select {
+						case r.Ledger = <-done:
+						case <-ctx.Done():
+							return
+						}
+					}
 				}
 				report, result.report = &r, &r
 			}
@@ -133,22 +200,54 @@ func (p *analysisScreen) accept(result analysisUpdate, now time.Time, width int)
 	if result.selection != p.selection {
 		return
 	}
+	if p.loadingLedger && p.view == "Usage" && p.report == nil && p.offset > 0 && p.rendered == result.target {
+		// Charges are inserted above the token breakdown. Keep the
+		// current line in place if the user already scrolled down.
+		p.offset += max(0, len(result.rows)-len(p.rows))
+	}
+	p.loadingLedger = result.loadingLedger
+	if result.loadingLedger {
+		if result.target.width == width && !p.hasSheet() {
+			p.rendered, p.rows = result.target, result.rows
+		}
+		return
+	}
 	p.cancelRead()
 	p.cancelRead = nil
 	if result.err != nil {
+		p.saved, p.expires = nil, time.Time{}
 		p.problem = safeDiagnostic(result.err.Error())
-		p.refreshAt = now.Add(30 * time.Second)
+		p.refreshAt = now.Add(analysis.ScreenLifetime)
+		// A picker hit holds only rendered rows. A failed refresh must
+		// not replace those rows with an empty result.
+		return
 	}
 	if result.report != nil {
 		p.problem = ""
-		p.refreshAt = now.Add(30 * time.Second)
-		if result.refreshAt.After(now) && result.refreshAt.Before(p.refreshAt) {
-			p.refreshAt = result.refreshAt
+		if p.expires.IsZero() {
+			p.expires = p.asOf.Add(analysis.ScreenLifetime)
 		}
-		p.report = result.report
+		if !result.refreshAt.IsZero() && result.refreshAt.Before(p.expires) {
+			p.expires = result.refreshAt
+		}
+		p.refreshAt, p.report = p.expires, result.report
 	}
 	if result.target.width == width {
 		p.rendered, p.rows = result.target, result.rows
+		// Layers needs the live report for interval selection. Raw events
+		// can include question text. Neither belongs in the picker cache.
+		if !p.raw && p.view != "Layers" && len(p.rows) <= 512 &&
+			(p.view != "Usage" && p.view != "Agents" || p.report != nil && p.report.Ledger != nil) {
+			if p.saved == nil {
+				p.saved = make(map[analysisTarget][]line)
+			}
+			for k := range p.saved {
+				if k.width != width {
+					delete(p.saved, k)
+				}
+			}
+			p.saved[result.target] = p.rows
+		}
 	}
 }
 
@@ -225,7 +324,11 @@ func renderAnalysisScreen(u UIState, l layout, view ViewMode) Frame {
 		}
 		rows, f.PickerOffset = pickerRows(&picker, u, l, max(1, l.height-1))
 	} else {
-		rows = append(rows, textLine(analysisQuestion(p.view, p.ja), strong))
+		heading := analysisQuestion(p.view, p.ja)
+		if p.loadingLedger {
+			heading = labels.tr("Reading usage…  ", "利用量を集計中…  ") + heading
+		}
+		rows = append(rows, textLine(heading, strong))
 		title := labels.tr("Analysis", "分析") + u.Theme.symbol(" · ", " / ") + analysisViewName(p.view, p.ja)
 		footer = title + "   " + labels.tr("Esc/Enter views", "Esc/Enter 一覧")
 		if p.view == "Layers" {

@@ -83,21 +83,27 @@ func skipString(value string, i int) int {
 
 // Message preserves the existing terminal's per-message display boundary.
 func Message(value string) string {
-	value = Clean(value)
-	if len(value) <= MessageBytes {
+	return ClipBytes(Clean(value), MessageBytes)
+}
+
+// ClipBytes bounds already sanitized text without splitting a grapheme.
+// No word, sentence or line boundaries are needed for this operation.
+func ClipBytes(value string, bound int) string {
+	if len(value) <= bound {
 		return value
 	}
-	end := 0
-	g := uniseg.NewGraphemes(value)
-	for g.Next() {
-		_, next := g.Positions()
-		if next > MessageBytes {
+	end, state := 0, -1
+	for end < bound {
+		cluster, _, _, next := uniseg.FirstGraphemeClusterInString(value[end:], state)
+		if end+len(cluster) > bound {
 			break
 		}
-		end = next
+		end += len(cluster)
+		state = next
 	}
 	return value[:end]
 }
+
 func Attention(text string) (string, bool) {
 	text = strings.TrimSpace(text)
 	if !strings.HasPrefix(text, "【要確認】") {

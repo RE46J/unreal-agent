@@ -55,14 +55,7 @@ func attachViewer(ctx context.Context, client *gateway.Client, id session.ID, di
 				out.LongestLockNS = snapshot.LongestLockNS
 			})
 		},
-		ViewSelected: func(mode tui.ViewMode) {
-			// Remember the choice without holding up the terminal.
-			go func() {
-				saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-				defer cancel()
-				_ = remote.SaveView(saveCtx, string(mode))
-			}()
-		},
+		SaveView:             remote.SaveView,
 		OpenCodeGoKeyCommand: openCodeGoKeyCommand(os.Getenv),
 		WatchPermissions: func(ctx context.Context, generation string) (permission.ControlConnection, error) {
 			return client.WatchPermissions(ctx, id, generation)

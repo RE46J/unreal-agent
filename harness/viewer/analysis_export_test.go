@@ -193,3 +193,42 @@ func TestAnalysisReplyErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestAnalysisSnapshotFallsBackToSingleSheet(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		n       int
+		oldHost bool
+	}{{"legacy", 1, true}, {"large", 3000, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			remote := Remote{ParentID: "test", CallPages: func(_ context.Context, b jsontext.Value, consume func(jsontext.Value) error) error {
+				var q extensionRequest
+				must(t, json.Unmarshal(b, &q))
+				calls++
+				if len(b) > maxExtensionRequest {
+					t.Fatal("oversized request")
+				}
+				if tc.oldHost && calls == 1 {
+					if !q.Snapshot || len(q.Rows) != 1 {
+						t.Fatal("missing hints")
+					}
+					return consume(jsontext.Value(`{"Error":"invalid_request"}`))
+				}
+				if q.View != "Tools" || q.Snapshot || len(q.Rows) != 0 {
+					t.Fatal("not a single-sheet retry")
+				}
+				return consume(jsontext.Value(`{"Analysis":{"Report":"ok"}}`))
+			}}
+			rows := make([]Row, tc.n)
+			for i := range rows {
+				rows[i].ID = "01234567-89ab-cdef-0123-456789abcdef"
+			}
+			_, err := remote.ReadAnalysis(t.Context(), time.Now(), rows, AnalysisView{View: "Tools", Snapshot: true})
+			must(t, err)
+			if tc.oldHost && calls != 2 || !tc.oldHost && calls != 1 {
+				t.Fatal("unexpected retry count", calls)
+			}
+		})
+	}
+}

@@ -3,9 +3,11 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -135,13 +137,13 @@ func TestRunSpendPollingIsSeparateFromExplicitAnalyze(t *testing.T) {
 		time.Sleep(time.Nanosecond)
 		synctest.Wait()
 		spendReads, usageReads = reads()
-		if len(spendReads) != 2 || spendReads[1] != 15*time.Second || len(usageReads) != 0 || !strings.Contains(out.text(), footer) {
+		if len(spendReads) != 2 || spendReads[1] != 15*time.Second || len(usageReads) != 0 || !strings.Contains(out.text(), footer) || !strings.Contains(out.text(), "前回の値 ("+displayTime(start, "15:04:05")+")") {
 			t.Fatalf("failed poll should keep the footer: Spend=%v Usage=%v\n%s", spendReads, usageReads, out.text())
 		}
 		time.Sleep(15 * time.Second)
 		synctest.Wait()
 		spendReads, usageReads = reads()
-		if len(spendReads) != 3 || spendReads[2] != 30*time.Second || len(usageReads) != 0 || strings.Contains(out.text(), footer) {
+		if len(spendReads) != 3 || spendReads[2] != 30*time.Second || len(usageReads) != 0 || strings.Contains(out.text(), footer) || strings.Contains(out.text(), "前回の値") {
 			t.Fatalf("successful empty poll should clear the footer: Spend=%v Usage=%v\n%s", spendReads, usageReads, out.text())
 		}
 		keys <- Key{Name: "escape"}
@@ -165,4 +167,80 @@ func TestRunSpendPollingIsSeparateFromExplicitAnalyze(t *testing.T) {
 			t.Fatalf("explicit /analyze: Spend=%v Usage=%v", spendReads, usageReads)
 		}
 	})
+}
+
+func TestRunSpendSlowReadFailureAndReopen(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		keys, out, done := make(chan Key, 4), &screenObserver{}, make(chan error, 1)
+		var attempts atomic.Int32
+		go func() {
+			done <- Run(t.Context(), Config{Client: newFake(), ID: "s", Keys: keys, Output: out,
+				InitialView: ViewChat, Theme: &Theme{Plain: true}, Size: func() (int, int) { return 120, 24 },
+				Spend: func(ctx context.Context) ([]ledgerusage.Spend, error) {
+					if attempts.Add(1) == 1 {
+						time.Sleep(16 * time.Second)
+						return nil, errors.New("failed read")
+					}
+					return []ledgerusage.Spend{{Provider: "opencode-go", Currency: "USD", Today: new(8.5)}}, nil
+				}})
+		}()
+		defer stopHumanUI(t, keys, done)
+		keys <- Key{Text: "/usage"}
+		keys <- Key{Name: "enter"}
+		synctest.Wait()
+		if !strings.Contains(out.text(), "課金額を集計中") || strings.Contains(out.text(), "報告はまだありません") {
+			t.Fatal("pending read shown as empty", out.text())
+		}
+		time.Sleep(16 * time.Second)
+		synctest.Wait()
+		if calls := attempts.Load(); calls != 1 || !strings.Contains(out.text(), "課金額を取得できません") || strings.Contains(out.text(), "報告はまだありません") {
+			t.Fatal("failed read not visible", calls, out.text())
+		}
+		time.Sleep(15*time.Second - time.Nanosecond)
+		synctest.Wait()
+		if calls := attempts.Load(); calls != 1 {
+			t.Fatal("polled too soon after a slow read", calls)
+		}
+		keys <- Key{Name: "escape"}
+		keys <- Key{Text: "/usage"}
+		keys <- Key{Name: "enter"}
+		synctest.Wait()
+		if calls := attempts.Load(); calls != 2 || !strings.Contains(out.text(), "$8.5") || strings.Contains(out.text(), "課金額を取得できません") {
+			t.Fatal("reopening did not retry", calls, out.text())
+		}
+	})
+}
+
+func TestUsageSheetPreviousDayOnlyAfterFailure(t *testing.T) {
+	at := time.Date(2026, 1, 7, 23, 59, 58, 0, time.Local)
+	u := UIState{Now: at.Add(15 * time.Second), spendUpdatedAt: at, spendStatus: spendUnavailable,
+		Spend: []ledgerusage.Spend{{Provider: "opencode-go", Currency: "USD", Today: new(1.5)}}}
+	panel := func() string { return usagePanelText(Snapshot{}, u, makeLayout(130, 24)).plain() }
+	if text := panel(); !strings.Contains(text, displayTime(at, "01/02 15:04:05")) || !strings.Contains(text, "01/07 $1.5") || strings.Contains(text, "今日") {
+		t.Fatal(text)
+	}
+	u.Spend[0].Today = nil
+	if text := panel(); strings.Contains(text, "前回の値") || strings.Contains(text, "23:59:58") {
+		t.Fatal("empty previous value marked as available", text)
+	}
+}
+
+func TestUsageSheetKeepsAmountsAfterPaging(t *testing.T) {
+	s, u := idleSnapshot(), plainUI()
+	u.View = ViewChat
+	u.Sheet = &Sheet{usage: true}
+	for i := range 14 {
+		u.Spend = append(u.Spend, ledgerusage.Spend{Provider: fmt.Sprintf("Provider %02d", i), Currency: "USD", Today: new(float64(10 + i)), Hourly: new(6.5)})
+	}
+	for _, width := range []int{36, 39, 75} {
+		lines := usageSheet(s, u, makeLayout(width, 18).main, 0).Lines
+		for offset := 0; offset < len(lines); {
+			u.Sheet.Offset = offset
+			frame := RenderFrame(s, u, width, 18)
+			if frame.SheetHeight == 0 || !strings.Contains(frameText(frame), strings.TrimSpace(lines[frame.SheetOffset])) {
+				t.Fatalf("width %d first visible row clipped: %q\n%s", width, lines[frame.SheetOffset], frameText(frame))
+			}
+			offset += frame.SheetHeight
+		}
+	}
 }

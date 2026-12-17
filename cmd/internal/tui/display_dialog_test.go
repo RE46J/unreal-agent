@@ -215,3 +215,43 @@ func TestDisplayDialogRun(t *testing.T) {
 		t.Fatal("display input leaked to chat")
 	}
 }
+
+func TestDisplayDialogConcurrentProvidersKeepLatestFocus(t *testing.T) {
+	replies := map[string]chan struct{}{"a": make(chan struct{}), "b": make(chan struct{})}
+	started := make(chan string, 3)
+	r := startDisplay(t, Config{
+		ProviderCatalogs: func(context.Context) ([]modelcatalog.Provider, error) {
+			return []modelcatalog.Provider{{ID: "a", Availability: "available"}, {ID: "b", Availability: "available"}}, nil
+		},
+		ProviderCatalog: func(ctx context.Context, id string, _ bool) (modelcatalog.Catalog, error) {
+			started <- id
+			select {
+			case <-replies[id]:
+			case <-ctx.Done():
+				return modelcatalog.Catalog{}, ctx.Err()
+			}
+			return modelcatalog.Catalog{Models: []modelcatalog.Model{{ID: id + "-model"}}}, nil
+		},
+	}, Snapshot{})
+	r.press("enter")
+	r.accept(<-r.read)
+	r.press("enter", "enter", "down", "enter")
+	waitFor(t, func() bool { return len(started) >= 2 })
+	if <-started == <-started {
+		t.Fatal("duplicate request")
+	}
+	close(replies["b"])
+	r.accept(<-r.read)
+	if r.choices[r.picker.Selection].id != "b-model" || !strings.Contains(r.picker.Hint, "b-model") {
+		t.Fatal(r.picker)
+	}
+	close(replies["a"])
+	r.accept(<-r.read)
+	if r.choices[r.picker.Selection].id != "b-model" || len(started) > 0 {
+		t.Fatal(r.picker)
+	}
+	r.press("up")
+	if !strings.Contains(r.picker.Hint, "a-model") {
+		t.Fatal(r.picker)
+	}
+}

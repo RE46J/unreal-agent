@@ -450,7 +450,7 @@ func TestExportPickerNavigationResponsiveAndCommandDiscovery(t *testing.T) {
 	}
 	for _, short := range []bool{false, true} {
 		help := strings.Join(helpSheet(Theme{}, short).Lines, "\n")
-		if !strings.Contains(help, "/copy: choose messages; Space selects several") || !strings.Contains(help, "/export: latest response, full conversation, or choose a response") {
+		if !strings.Contains(help, "/copy        メッセージを選んでコピー。Space で複数選択") || !strings.Contains(help, "/export      最新の応答、会話全体、または選んだ応答を書き出す") || !strings.Contains(help, "/usage") {
 			t.Fatal("help outdated")
 		}
 	}

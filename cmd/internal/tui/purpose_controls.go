@@ -98,12 +98,54 @@ func (e *purposeEditor) submitField() {
 
 var purposeRoles = []string{"worker", "lead", "collector"}
 
+// Navigation changes only the previous and current model labels. Edits,
+// messages and incoming catalogs still use the full redraw path.
+func (e *purposeEditor) move(k Key, height int) bool {
+	p := e.picker
+	var delta int
+	switch k.Name {
+	case "up":
+		delta = -1
+	case "down", "tab":
+		delta = 1
+	case "pageup":
+		delta = -max(1, height-7)
+	case "pagedown":
+		delta = max(1, height-7)
+	case "home":
+		delta = -len(p.Options)
+	case "end":
+		delta = len(p.Options)
+	default:
+		return false
+	}
+	previous := p.Selection
+	p.move(delta)
+	if e.page == "models" && e.message == "" {
+		if previous != p.Selection {
+			e.drawModel(previous)
+			e.drawModel(p.Selection)
+		}
+		return true
+	}
+	if e.page == "roles" {
+		e.index = p.Selection
+		e.column = min(e.column, len(e.role().Candidates))
+	}
+	e.message = ""
+	e.redraw()
+	return true
+}
+
 func (e *purposeEditor) key(k Key, height int) bool {
 	if k.Name == "cancel" {
 		return true
 	}
 	if e.busy {
 		return k.Name == "escape" && e.page == "scope"
+	}
+	if e.field == "" && !k.Paste && e.move(k, height) {
+		return false
 	}
 	defer e.redraw()
 	e.message = ""
@@ -130,25 +172,7 @@ func (e *purposeEditor) key(k Key, height int) bool {
 		return false
 	}
 	p := e.picker
-	switch k.Name {
-	case "up", "down", "tab", "pageup", "pagedown", "home", "end":
-		delta := 1
-		if k.Name == "pageup" || k.Name == "pagedown" {
-			delta = max(1, height-7)
-		}
-		if k.Name == "home" || k.Name == "end" {
-			delta = len(p.Options)
-		}
-		if k.Name == "up" || k.Name == "pageup" || k.Name == "home" {
-			delta = -delta
-		}
-		p.move(delta)
-		if e.page == "roles" {
-			e.index = p.Selection
-			e.column = min(e.column, len(e.role().Candidates))
-		}
-		return false
-	case "escape":
+	if k.Name == "escape" {
 		switch e.page {
 		case "scope", "apply":
 			return true
@@ -401,50 +425,13 @@ func (e *purposeEditor) redraw() {
 		if len(issues) > 0 {
 			p.Instructions = []string{strings.Join(issues, "　")}
 		}
-		for i, row := range e.rows {
-			rank := e.rank(row)
-			label := "·"
-			if rank >= 0 {
-				label = strconv.Itoa(rank + 1)
-			}
-			c := e.choice(row)
-			mode := ""
-			if rank >= 0 || p.Selection == i {
-				mode = "　" + choiceMode(c) + automaticLabel(c)
-			}
-			name := row.model.Name
-			if name == "" {
-				name = row.model.ID
-			}
-			if row.offline {
-				mode += "　利用不可"
-			}
-			if i == p.Selection {
-				p.Hint = SafeText(row.model.ID + "　·　" + choiceMode(c))
-				if row.model.AllowsFast(row.provider) {
-					p.Hint += "　F Fast切替（消費増）"
-				}
-				if row.offline {
-					p.Hint = "利用不可　·　/login または /model refresh で接続確認"
-					if rank == 0 && len(r.Candidates) > 1 {
-						p.Hint = "利用不可　·　手動候補 " + SafeText(formatChoice(r.Candidates[1]))
-						for _, next := range r.Candidates[1:] {
-							if next.AllowFallback {
-								p.Hint = "利用不可　·　自動切替可 " + SafeText(formatChoice(next))
-								break
-							}
-						}
-					}
-				}
-			}
-			p.Options = append(p.Options, SafeText(fmt.Sprintf("%2s  %s　·　%s%s", label, row.label, name, mode)))
+		p.Footer = []string{modelCellHelp, "/ 検索　S 保存　Esc 戻る"}
+		p.Options = make([]string, len(e.rows))
+		for i := range e.rows {
+			e.drawModel(i)
 		}
 		if len(e.rows) == 0 {
 			p.Hint = "一致するモデルがありません"
-		}
-		p.Footer = []string{"Enter この欄に設定　←→ 強度　数字・# 順位　Space 追加/解除", "/ 検索　S 保存　Esc 戻る"}
-		if row, ok := e.selected(); ok && e.rank(row) >= 0 && e.rank(row) != e.column {
-			p.Footer[0] = "Enter 順位入力　←→ 強度　数字 順位　Space 追加/解除"
 		}
 	case "discard":
 		p.Title = "未保存の変更があります"
@@ -472,6 +459,53 @@ func (e *purposeEditor) redraw() {
 	if e.busy {
 		p.Footer = nil
 	}
+}
+
+const modelCellHelp = "Enter この欄に設定　←→ 強度　数字・# 順位　Space 追加/解除"
+
+func (e *purposeEditor) drawModel(i int) {
+	p, r, row := e.picker, e.role(), e.rows[i]
+	rank := e.rank(row)
+	label := "·"
+	if rank >= 0 {
+		label = strconv.Itoa(rank + 1)
+	}
+	var c orchestration.Choice
+	mode := ""
+	if rank >= 0 || p.Selection == i {
+		c = e.choice(row)
+		mode = "　" + choiceMode(c) + automaticLabel(c)
+	}
+	name := row.model.Name
+	if name == "" {
+		name = row.model.ID
+	}
+	if row.offline {
+		mode += "　利用不可"
+	}
+	if i == p.Selection {
+		p.Footer[0] = modelCellHelp
+		if rank >= 0 && rank != e.column {
+			p.Footer[0] = "Enter 順位入力　←→ 強度　数字 順位　Space 追加/解除"
+		}
+		p.Hint = SafeText(row.model.ID + "　·　" + choiceMode(c))
+		if row.model.AllowsFast(row.provider) {
+			p.Hint += "　F Fast切替（消費増）"
+		}
+		if row.offline {
+			p.Hint = "利用不可　·　/login または /model refresh で接続確認"
+			if rank == 0 && len(r.Candidates) > 1 {
+				p.Hint = "利用不可　·　手動候補 " + SafeText(formatChoice(r.Candidates[1]))
+				for _, next := range r.Candidates[1:] {
+					if next.AllowFallback {
+						p.Hint = "利用不可　·　自動切替可 " + SafeText(formatChoice(next))
+						break
+					}
+				}
+			}
+		}
+	}
+	p.Options[i] = SafeText(fmt.Sprintf("%2s  %s　·　%s%s", label, row.label, name, mode))
 }
 
 func (e *purposeEditor) changes() {

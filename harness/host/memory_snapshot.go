@@ -23,15 +23,17 @@ type MemorySnapshot struct {
 // Running includes idle Sessions; Stopped excludes Failed. Items and Operations
 // count the resident transcript tail and unfinished checkpoints, not disk
 // records. States and StateBytes describe those resident Operation States.
+// ObservationBytes counts compressed, abbreviated viewer pages.
 type SessionMemorySnapshot struct {
-	Running     int64 `json:"running"`
-	Stopped     int64 `json:"stopped"`
-	Failed      int64 `json:"failed"`
-	Items       int64 `json:"items"`
-	Operations  int64 `json:"operations"`
-	States      int64 `json:"states"`
-	StateBytes  int64 `json:"state_bytes"`
-	Submissions int64 `json:"submissions"`
+	Running          int64 `json:"running"`
+	Stopped          int64 `json:"stopped"`
+	Failed           int64 `json:"failed"`
+	Items            int64 `json:"items"`
+	Operations       int64 `json:"operations"`
+	States           int64 `json:"states"`
+	StateBytes       int64 `json:"state_bytes"`
+	Submissions      int64 `json:"submissions"`
+	ObservationBytes int64 `json:"observation_bytes,omitempty"`
 }
 
 type sessionMemory struct {
@@ -53,6 +55,7 @@ func (m *sessionMemory) replace(before, after SessionMemorySnapshot) {
 	m.totals.States += after.States - before.States
 	m.totals.StateBytes += after.StateBytes - before.StateBytes
 	m.totals.Submissions += after.Submissions - before.Submissions
+	m.totals.ObservationBytes += after.ObservationBytes - before.ObservationBytes
 	m.mu.Unlock()
 }
 
@@ -65,7 +68,8 @@ func (s *Session) publishMemory() {
 	next := SessionMemorySnapshot{
 		Items: int64(len(s.items)), Operations: int64(len(s.operations)),
 		States: s.memoryStates, StateBytes: s.memoryStateBytes,
-		Submissions: int64(len(s.submissions)),
+		Submissions:      int64(len(s.submissions)),
+		ObservationBytes: int64(s.observationCache.bytes),
 	}
 	switch {
 	case s.running:

@@ -19,10 +19,13 @@ type loginModels struct {
 	selected   []string
 	candidates []string
 	message    string
+	refresh    bool // explicit refresh of a visible list, not its initial fetch
+	reselect   bool
 	cancel     context.CancelFunc
 }
 
 func (m *loginModels) stop() {
+	m.refresh = false
 	if m.cancel != nil {
 		m.cancel()
 		m.cancel = nil
@@ -55,7 +58,7 @@ func (f *loginFlow) fetch(ctx context.Context, store ConnectionStore) <-chan cat
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	f.models.cancel = cancel
-	f.drawCatalog()
+	f.catalogHint()
 	p, key := *f.profile, f.secret
 	ch := make(chan catalogReply, 1)
 	go func() {
@@ -67,6 +70,7 @@ func (f *loginFlow) fetch(ctx context.Context, store ConnectionStore) <-chan cat
 }
 func (f *loginFlow) acceptCatalog(reply catalogReply) {
 	m := &f.models
+	refresh := m.refresh
 	m.stop()
 	if reply.err != nil || len(reply.ids) == 0 {
 		m.message = "一覧の取得に失敗。R 再試行　または手動で追加"
@@ -79,36 +83,86 @@ func (f *loginFlow) acceptCatalog(reply catalogReply) {
 		if reply.err == nil {
 			m.message = "一覧が空です。前の一覧を保持しました"
 		}
-	} else {
-		// Existing unregistered models are still available for addition, but
-		// only mark IDs absent from the previous successful list as new.
-		prior := make(map[string]bool, len(m.fetched))
-		for _, id := range m.fetched {
-			prior[id] = true
-		}
-		m.fresh = make(map[string]bool)
-		if !f.newProfile {
-			for _, id := range reply.ids {
-				if !prior[id] {
-					m.fresh[id] = true
-				}
+		f.catalogHint()
+		return
+	}
+	previous := m.candidates
+	i, offset := f.picker.Selection, f.picker.Offset
+	checked := len(m.selected)
+	// Existing unregistered models are still available for addition, but
+	// only mark IDs absent from the previous successful list as new.
+	prior := make(map[string]bool, len(m.fetched))
+	for _, id := range m.fetched {
+		prior[id] = true
+	}
+	m.fresh = make(map[string]bool)
+	if !f.newProfile {
+		for _, id := range reply.ids {
+			if !prior[id] {
+				m.fresh[id] = true
 			}
 		}
-		m.fetched = slices.Clone(reply.ids)
-		m.selected = slices.DeleteFunc(m.selected, func(id string) bool { return !slices.Contains(m.fetched, id) })
-		m.when = time.Now()
-		m.message = ""
 	}
+	m.fetched = slices.Clone(reply.ids)
+	m.selected = slices.DeleteFunc(m.selected, func(id string) bool { return !slices.Contains(m.fetched, id) })
+	m.when = time.Now()
+	m.message = ""
 	f.drawCatalog()
+	if refresh {
+		p := f.picker
+		if i < len(previous) {
+			// Match by the original ID, not its rendered label or former index.
+			pos := slices.Index(m.candidates, previous[i])
+			if pos < 0 {
+				m.reselect = true
+			} else {
+				p.Selection = pos
+			}
+		} else if len(previous) > 0 || i != 1 {
+			// Actions and registered rows follow the candidates. With no
+			// candidates the default refresh row gives way to the first result.
+			p.Selection = len(m.candidates) + i - len(previous)
+		}
+		p.Offset = min(offset, p.Selection)
+	}
+	if checked != len(m.selected) {
+		m.reselect = true
+	}
+	if m.reselect {
+		f.catalogHint()
+	}
 }
+
+func (f *loginFlow) catalogHint() {
+	m, p := &f.models, f.picker
+	switch {
+	case m.cancel != nil:
+		p.Hint = "一覧を取得中…　Esc 中止"
+	case m.message != "":
+		p.Hint = m.message
+	case m.reselect && len(m.candidates) > 0:
+		p.Hint = "候補が一覧から消えました。↑↓ または Space で選び直してください"
+	case len(m.selected) > 0:
+		p.Hint = fmt.Sprintf("Enter 選択した %d 件を登録　Space 選択・解除", len(m.selected))
+	default:
+		p.Hint = "Enter 追加　Space 複数選択　R 更新　Esc 戻る"
+	}
+}
+
+func (m *loginModels) option(id string, checked bool) string {
+	label := "[ ] "
+	if checked {
+		label = "[x] "
+	}
+	if m.fresh[id] {
+		label += "新着　"
+	}
+	return label + SafeText(id)
+}
+
 func (f *loginFlow) drawCatalog() {
 	m := &f.models
 	p := &Picker{Kind: "login", Title: SafeText(f.profile.Name) + "　·　モデル一覧"}
-	if m.cancel != nil {
-		p.Hint = "一覧を取得中…　Esc 中止"
-	} else {
-		p.Hint = "Enter 追加　Space 複数選択　R 更新　Esc 戻る"
-	}
 	reg := f.profile.ModelIDs()
 	seen := make(map[string]bool)
 	for _, id := range reg {
@@ -121,9 +175,6 @@ func (f *loginFlow) drawCatalog() {
 		}
 		seen[id] = true
 		m.candidates = append(m.candidates, id)
-	}
-	if m.message != "" && m.cancel == nil {
-		p.Hint = m.message
 	}
 	if !m.when.IsZero() {
 		note := fmt.Sprintf("最終取得 %s　未登録 %d 件", m.when.Local().Format("01/02 15:04"), len(m.candidates))
@@ -138,18 +189,8 @@ func (f *loginFlow) drawCatalog() {
 		}
 		p.Instructions = []string{note}
 	}
-	if len(m.selected) > 0 && m.cancel == nil && m.message == "" {
-		p.Hint = fmt.Sprintf("Enter 選択した %d 件を登録　Space 選択・解除", len(m.selected))
-	}
 	for _, id := range m.candidates {
-		label := "[ ] "
-		if slices.Contains(m.selected, id) {
-			label = "[x] "
-		}
-		if m.fresh[id] {
-			label += "新着　"
-		}
-		p.Options = append(p.Options, label+SafeText(id))
+		p.Options = append(p.Options, m.option(id, slices.Contains(m.selected, id)))
 	}
 	p.Options = append(p.Options, "モデル ID を手動で追加", "モデル一覧を更新　R")
 	for _, id := range reg {
@@ -163,6 +204,7 @@ func (f *loginFlow) drawCatalog() {
 		p.Selection = 1
 	}
 	f.picker = p
+	f.catalogHint()
 }
 
 func (f *loginFlow) catalogKey(ctx context.Context, k Key, store ConnectionStore) (string, error) {
@@ -173,6 +215,7 @@ func (f *loginFlow) catalogKey(ctx context.Context, k Key, store ConnectionStore
 	i := f.picker.Selection
 	n := len(m.candidates)
 	if strings.EqualFold(k.Text, "r") || k.Name == "enter" && i == n+1 {
+		m.refresh = true
 		return f.beginFetch(store)
 	}
 	switch k.Name {
@@ -197,6 +240,11 @@ func (f *loginFlow) catalogKey(ctx context.Context, k Key, store ConnectionStore
 			f.picker.Hint = "登録済みです。/model から使用できます"
 			return "", nil
 		}
+		if m.reselect {
+			m.message = ""
+			f.catalogHint()
+			return "", nil
+		}
 		ids := m.selected
 		if len(ids) == 0 {
 			ids = []string{m.candidates[i]}
@@ -206,13 +254,22 @@ func (f *loginFlow) catalogKey(ctx context.Context, k Key, store ConnectionStore
 	if (k.Text == " " || k.Name == "space") && i < n {
 		m.message = ""
 		id := m.candidates[i]
-		if j := slices.Index(m.selected, id); j >= 0 {
+		j := slices.Index(m.selected, id)
+		if j >= 0 {
 			m.selected = slices.Delete(m.selected, j, j+1)
 		} else {
 			m.selected = append(m.selected, id)
 		}
-		f.drawCatalog()
-		f.picker.Selection = i
+		f.picker.Options[i] = m.option(id, j < 0)
+		m.reselect = false
+		f.catalogHint()
+	} else if m.reselect {
+		switch k.Name {
+		case "up", "down", "tab", "pageup", "pagedown", "home", "end":
+			m.reselect = false
+			m.message = ""
+			f.catalogHint()
+		}
 	}
 	return "", nil
 }
@@ -244,6 +301,7 @@ func (f *loginFlow) registerModels(ctx context.Context, store ConnectionStore, r
 	}
 	f.profile.AdditionalModels = slices.Concat(p.AdditionalModels, ids)
 	f.models.selected = nil
+	f.models.reselect = false
 	f.models.message = fmt.Sprintf("%d 件を追加しました。使用中のモデルは維持します", len(ids))
 	f.show(loginList)
 	return "added", nil

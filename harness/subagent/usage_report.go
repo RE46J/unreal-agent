@@ -24,7 +24,7 @@ func (r *UsageReader) Read(ctx context.Context, root session.ID, now time.Time, 
 		return UsageReport{}, err
 	}
 	report := UsageReport{Root: root, At: now, Since: since.String()}
-	report.Sessions, report.TopChildren = usageRows(entries)
+	report.Sessions, report.TopChildren = usageRows(entries, true)
 	report.Partial = report.Sessions[0].Partial
 	all, err := r.allTime(ctx, root, entries)
 	if err != nil {
@@ -69,6 +69,20 @@ func (r *UsageReader) Read(ctx context.Context, root session.ID, now time.Time, 
 	return report, nil
 }
 
+// ReadSessionUsage returns the ledger's session rows for the Agents sheet.
+// Share the normal cursors, but skip historical charge and allowance replays,
+// time windows, spend and the separate ranking of direct children.
+func (r *UsageReader) ReadSessionUsage(ctx context.Context, root session.ID, now time.Time) ([]SessionUsage, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	entries, err := r.readTreeAt(ctx, root, false, usageReport, usage.SpendCutoff(now))
+	if err != nil {
+		return nil, err
+	}
+	rows, _ := usageRows(entries, false)
+	return rows, nil
+}
+
 // ReadSpend returns only the expenditure shown by the regular TUI poll.
 // It does not build a report or traverse older samples or allowance history.
 func (r *UsageReader) ReadSpend(ctx context.Context, root session.ID, now time.Time) ([]usage.Spend, error) {
@@ -109,7 +123,7 @@ func minTime(a, b time.Time) time.Time {
 	return b
 }
 
-func usageRows(entries []usageEntry) ([]SessionUsage, []SessionUsage) {
+func usageRows(entries []usageEntry, rankChildren bool) ([]SessionUsage, []SessionUsage) {
 	rows := make([]SessionUsage, len(entries))
 	tree := make([]usage.TotalsBuilder, len(entries))
 	index := make(map[session.ID]int, len(entries))
@@ -129,7 +143,7 @@ func usageRows(entries []usageEntry) ([]SessionUsage, []SessionUsage) {
 			parent := index[row.Parent]
 			tree[parent].Merge(row.Subtree)
 			rows[parent].Partial = rows[parent].Partial || row.Partial
-			if parent == 0 {
+			if rankChildren && parent == 0 {
 				top = append(top, *row)
 			}
 		}
@@ -147,7 +161,7 @@ func (r *UsageReader) topChildren(ctx context.Context, root session.ID) ([]Sessi
 	if err != nil {
 		return nil, err
 	}
-	_, top := usageRows(entries)
+	_, top := usageRows(entries, true)
 	return top, nil
 }
 

@@ -17,7 +17,7 @@ func nextRender(s Snapshot, u UIState, view ViewMode) time.Time {
 	}
 	if p := u.analysis; p != nil {
 		if p.picker == nil && p.cancelRead == nil {
-			if p.report == nil || p.version != s.Version || p.viewerVersion != u.Viewer.Version || !p.refreshAt.IsZero() && !u.Now.Before(p.refreshAt) {
+			if !p.hasSheet() || p.changed(s, u.Viewer) || !p.refreshAt.IsZero() && !u.Now.Before(p.refreshAt) {
 				consider(p.nextRead)
 			}
 			consider(p.refreshAt)

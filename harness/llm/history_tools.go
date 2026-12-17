@@ -9,8 +9,9 @@ import (
 // ToolScopes indexes calls inside a tool's own conversation. Projections use
 // it across responses so a call and its receipt inherit the same scope.
 type ToolScopes struct {
-	parents map[string]string
-	counts  map[string]int
+	parents  map[string]string
+	counts   map[string]int
+	revision uint64
 }
 
 func (s *ToolScopes) note(callID, parent string) {
@@ -24,6 +25,7 @@ func (s *ToolScopes) note(callID, parent string) {
 	if old := s.parents[callID]; old != "" {
 		s.counts[old]--
 	}
+	s.revision++
 	s.parents[callID] = parent
 	s.counts[parent]++
 }
@@ -55,6 +57,10 @@ func (s *ToolScopes) Observe(output []Item) {
 		}
 	}
 }
+
+// Revision advances only when a child is linked to a new parent. Projections
+// can avoid rescanning existing receipts after an unrelated observation.
+func (s *ToolScopes) Revision() uint64 { return s.revision }
 
 func (s *ToolScopes) Parent(callID string) string { return s.parents[callID] }
 

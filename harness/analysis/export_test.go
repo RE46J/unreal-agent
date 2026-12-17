@@ -67,3 +67,15 @@ func TestPrivateJSONMarkdownExportsWithoutBodies(t *testing.T) {
 		t.Fatal("enabled unsolicited body export")
 	}
 }
+
+func TestAnalysisMarkdownEscaping(t *testing.T) {
+	t.Parallel()
+	const text = "日本語\\`[link]<>*_\n\r"
+	const want = "日本語\\\\\\`\\[link\\]&lt;&gt;\\*\\_  "
+	for _, input := range []string{text, "plain", text} {
+		got := markdownText(input)
+		if input == text && got != want || input == "plain" && got != input {
+			t.Fatalf("markdownText(%q) = %q", input, got)
+		}
+	}
+}

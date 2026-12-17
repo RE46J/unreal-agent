@@ -46,6 +46,8 @@ type Panel struct {
 	workers              sync.WaitGroup
 	updates              chan struct{}
 	topologyWake         chan struct{}
+	hintWake             chan struct{}
+	childHints           map[session.ID]bool
 	mu                   sync.Mutex
 	transcript           *host.HistoryPage
 	transcriptID         session.ID
@@ -66,11 +68,12 @@ type Panel struct {
 // Every child refresh is inspection only; it never opens/resumes or sends input.
 func NewPanel(ctx context.Context, parent session.ID, client *Client) *Panel {
 	ctx, cancel := context.WithCancel(ctx)
-	p := &Panel{client: client, parent: parent, ctx: ctx, cancel: cancel, updates: make(chan struct{}, 1), topologyWake: make(chan struct{}, 1)}
+	p := &Panel{client: client, parent: parent, ctx: ctx, cancel: cancel, updates: make(chan struct{}, 1), topologyWake: make(chan struct{}, 1), hintWake: make(chan struct{}, 1)}
 	p.workers.Go(func() {
 		for ctx.Err() == nil {
 			_ = client.Watch(ctx, parent, func(n Notice) {
 				p.setProblem(n.Err)
+				p.hintChildren(n.ChangedChildren)
 				p.notify()
 				p.wakeTopology()
 			})
@@ -109,11 +112,24 @@ func (p *Panel) watchChildren() {
 		defer p.childMu.Unlock()
 		p.closeChildScope()
 	}()
-	var next <-chan time.Time
+	var next, urgent <-chan time.Time
+	var remaining int
 	for {
 		select {
 		case <-p.ctx.Done():
 			return
+		case <-p.hintWake:
+			if next != nil && urgent == nil && remaining > 0 {
+				urgent = time.After(childDebounce)
+			}
+			continue
+		case <-urgent:
+			urgent = nil
+			if next != nil && remaining > 0 {
+				_, read := p.refreshBatch(remaining)
+				remaining -= max(1, read)
+			}
+			continue
 		case <-p.topologyWake:
 			if next != nil {
 				continue // Keep the active read rate bounded during a burst of events.
@@ -121,7 +137,9 @@ func (p *Panel) watchChildren() {
 		case <-next:
 			next = nil
 		}
+		urgent = nil
 		if p.refreshChildren() {
+			remaining = childPriority
 			next = time.After(time.Second)
 		}
 	}
@@ -133,36 +151,7 @@ func (p *Panel) refreshTargets() []session.ID {
 }
 
 func (p *Panel) childTargets(now time.Time) (targets, wanted []session.ID) {
-	selected := p.client.Model.Selected()
-	if selected != "" && selected != p.parent {
-		targets = append(targets, selected)
-		wanted = append(wanted, selected)
-	}
-	p.mu.Lock()
-	visible, cursor := p.topologyVisible, p.topologyCursor
-	p.mu.Unlock()
-	if !visible {
-		return targets, wanted
-	}
-	_, supportsTree := p.client.Reader.(topologyInspector)
-	var candidates []session.ID
-	for _, r := range p.client.Model.Rows(now) {
-		if (r.ParentID == p.parent || supportsTree && r.Depth > 1) && r.ID != selected && r.ParentRuntime != RuntimeStopped && r.Finish == nil && !terminal(r.ParentOperationStatus) {
-			candidates = append(candidates, r.ID)
-		}
-	}
-	if len(candidates) == 0 {
-		return targets, wanted
-	}
-	cursor %= len(candidates)
-	count := min(8, len(candidates))
-	for i := range count {
-		targets = append(targets, candidates[(cursor+i)%len(candidates)])
-	}
-	p.mu.Lock()
-	p.topologyCursor = (cursor + count) % len(candidates)
-	p.mu.Unlock()
-	return targets, append(wanted, candidates...)
+	return p.planChildren(now, 0)
 }
 
 // PrepareAnalysis explicitly observes all direct children, including archived
@@ -185,13 +174,18 @@ func (p *Panel) PrepareAnalysis(ctx context.Context) error {
 }
 
 func (p *Panel) refreshChildren() bool {
+	more, _ := p.refreshBatch(0)
+	return more
+}
+
+func (p *Panel) refreshBatch(limit int) (bool, int) {
 	p.childMu.Lock()
 	defer p.childMu.Unlock()
-	targets, wanted := p.childTargets(time.Now())
+	targets, wanted := p.planChildren(time.Now(), limit)
 	if r, ok := p.client.Reader.(visibleChildReader); ok && !p.legacyChildren {
-		return p.refreshVisibleChildren(targets, wanted, r)
+		return p.refreshVisibleChildren(targets, wanted, r), len(targets)
 	}
-	return p.refreshLegacyChildren(targets)
+	return p.refreshLegacyChildren(targets), len(targets)
 }
 
 func (p *Panel) refreshLegacyChildren(targets []session.ID) bool {
@@ -356,8 +350,11 @@ func (p *Panel) Command(ctx context.Context, line string) (string, bool) {
 	}
 	switch parts[0] {
 	case "/children":
+		if len(parts) != 1 {
+			return "usage: /children または /children start TEMPLATE -- TASK", true
+		}
 		p.notify()
-		return "Select a child with /child ID; reads do not resume agents.", true
+		return "子の状態は /view orchestration で確認できます。履歴の選択は /child ID。", true
 	case "/child":
 		if len(parts) != 2 {
 			return "usage: /child ID", true
@@ -381,6 +378,9 @@ func (p *Panel) Command(ctx context.Context, line string) (string, bool) {
 		p.wakeTopology()
 		return "Selected " + SafeText(string(id)), true
 	case "/child-history", "/child-next":
+		if parts[0] == "/child-next" && len(parts) != 1 {
+			return "usage: /child-next", true
+		}
 		p.mu.Lock()
 		id, version := p.client.Model.Selected(), p.transcriptVersion
 		after := sessionstore.Sequence(0)
@@ -422,21 +422,36 @@ func (p *Panel) Command(ctx context.Context, line string) (string, bool) {
 	// Instructions reach a child only through its parent agent; people
 	// observe children and may cancel or resume them, but not steer them.
 	case "/child-cancel", "/child-resume":
-		text := strings.TrimSpace(strings.TrimPrefix(line, parts[0]))
+		if parts[0] == "/child-resume" && len(parts) != 1 {
+			return "usage: /child-resume （先に /child ID で選択）", true
+		}
+		text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), parts[0]))
 		request := panelRequest{action: parts[0], child: p.client.Model.Selected(), id: uuid.New().String(), text: text}
 		return p.execute(ctx, request), true
 	case "/child-retry":
+		if len(parts) != 1 {
+			return "usage: /child-retry", true
+		}
 		p.mu.Lock()
 		request := p.retry
 		p.mu.Unlock()
 		if request == nil {
-			return "No uncertain child request to retry.", true
+			return "再確認を待っている子の依頼はありません。", true
 		}
 		return p.execute(ctx, *request), true
 	default:
 		return "", false
 	}
 }
+
+// SubmissionUncertain distinguishes an absent acknowledgement from an
+// explicit refusal. A transport failure may follow a committed write.
+func SubmissionUncertain(err error) bool {
+	return err != nil && !errors.Is(err, host.ErrConflict) && !errors.Is(err, host.ErrStopped) &&
+		!errors.Is(err, host.ErrStaleGeneration) && !errors.Is(err, fs.ErrNotExist) &&
+		!errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrStale)
+}
+
 func (p *Panel) execute(ctx context.Context, r panelRequest) string {
 	var err error
 	switch r.action {
@@ -445,19 +460,28 @@ func (p *Panel) execute(ctx context.Context, r panelRequest) string {
 	case "/child-resume":
 		err = p.client.Resume(ctx, r.child, r.id)
 	}
+	uncertain := SubmissionUncertain(err)
 	p.mu.Lock()
-	if err != nil {
+	if uncertain {
 		p.retry = &r
 	} else {
 		p.retry = nil
 	}
 	p.mu.Unlock()
 	p.notify()
+	target := SafeText(string(r.child))
+	op := "停止"
+	if r.action == "/child-resume" {
+		op = "再開"
+	}
+	if uncertain {
+		return "子への依頼結果が不明です。" + target + " の" + op + "受付を確認できません。/child-retry で再確認"
+	}
 	if err != nil {
-		return "Child request failed. " + SafeText(err.Error()) + "  Retry with /child-retry."
+		return "子への依頼を受け付けられません。" + target + " の" + op + "対象を /view orchestration で確認してください。"
 	}
 	if r.action == "/child-resume" {
-		return "Resume request checked. Watch the child status for progress."
+		return target + " の再開を確認しました。進捗は /view orchestration で確認できます。"
 	}
-	return "Cancellation request sent to child. Watch the status for completion."
+	return target + " に停止を依頼しました。状態は /view orchestration で確認できます。"
 }

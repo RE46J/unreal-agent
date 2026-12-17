@@ -87,6 +87,8 @@ type Model struct {
 	createdAt             time.Time
 	olderMu               sync.Mutex
 	historyEpoch          uint64
+	historySpace          []Entry // unused prefix of the current Entries backing array
+	historyScopeRevision  uint64
 	historyPages          []historyPageStart // tail first, then each predecessor
 	operationPositions    map[operation.ID]operationPosition
 	unfinishedOperations  map[operation.ID]struct{}
@@ -490,6 +492,9 @@ func (m *Model) applyView(v host.View, removed []operation.ID) error {
 					s.Attention = append(s.Attention, message)
 				}
 			}
+		}
+		if len(newEntries) > cap(s.Entries)-len(s.Entries) {
+			m.historySpace = nil
 		}
 		s.Entries = append(s.Entries, newEntries...)
 		var dropped bool

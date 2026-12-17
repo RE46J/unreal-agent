@@ -78,6 +78,7 @@ func (s *Session) ObservePages(ctx context.Context, recent int, send func(View) 
 		return err
 	}
 	last := s.lastItem
+	cached := s.observationSnapshot()
 	v := clone(View{Session: s.snapshot, Generation: s.Generation, Revision: s.revision, Running: s.running,
 		ProjectInstructions: s.instructions})
 	if s.err != nil {
@@ -123,19 +124,33 @@ func (s *Session) ObservePages(ctx context.Context, recent int, send func(View) 
 		}()
 	}
 	fullFrom := observationFullFrom(last, recent)
+	initialPages := len(cached.pages)
+	var encoder observationEncoder
 	for after := sessionstore.BeforeFirst; ; {
 		end := after + min(observationPageSize, last-after)
-		var items []sessionstore.Item
-		if end > after {
-			page, err := prefix.Items(ctx, after, int(end-after))
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		var page []HistoryItem
+		if end <= fullFrom {
+			page = cached.read(after)
+		}
+		if page == nil {
+			var items []sessionstore.Item
+			if end > after {
+				p, err := prefix.Items(ctx, after, int(end-after))
+				if err != nil {
+					return err
+				}
+				items = p.Items
+			}
+			page, err = observationItems(ctx, items, int(fullFrom)-int(after))
 			if err != nil {
 				return err
 			}
-			items = page.Items
-		}
-		page, err := observationItems(ctx, items, int(fullFrom)-int(after))
-		if err != nil {
-			return err
+			if end <= fullFrom {
+				cached.add(after, page, &encoder)
+			}
 		}
 		v.History = HistoryPage{Items: page, NextAfter: end, More: end < last}
 		selected, err := selectViewOperations(&v, unfinished, func(id operation.ID) (operation.Operation, bool, error) {
@@ -153,8 +168,14 @@ func (s *Session) ObservePages(ctx context.Context, recent int, send func(View) 
 			return err
 		}
 		v.Operations = cloneViewOperations(selected)
-		if err = send(v); err != nil || !v.History.More {
+		if err = send(v); err != nil {
 			return err
+		}
+		if !v.History.More {
+			if len(cached.pages) > initialPages {
+				s.publishObservation(cached)
+			}
+			return nil
 		}
 		after = end
 	}
@@ -224,7 +245,13 @@ func observationItem(item sessionstore.Item) HistoryItem {
 			} else {
 				data.Payload = nil
 			}
-		} else if data.Kind == inbox.InputCrash {
+			// Payload is the only mutable member of this input. It was
+			// just independently encoded or cleared, so the abbreviated
+			// input needs no second JSON round trip.
+			item.Data = data
+			return HistoryItem(item)
+		}
+		if data.Kind == inbox.InputCrash {
 			data.Payload = nil
 		}
 		item.Data = data

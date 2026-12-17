@@ -162,11 +162,11 @@ func TestOrchestrationRunScrollRegionsAndSheetsPreserveTranscriptPosition(t *tes
 	keys <- Key{Name: "pageup"}
 	waitFor(t, func() bool { return strings.Contains(out.text(), "scroll-task-00") })
 	viewCommand(keys, "/help")
-	waitFor(t, func() bool { return strings.Contains(out.text(), "Type / to search") })
+	waitFor(t, func() bool { return strings.Contains(out.text(), "「/」でコマンドを検索") })
 	keys <- Key{Name: "pagedown"}
 	keys <- Key{Name: "escape"}
 	waitFor(t, func() bool {
-		return !strings.Contains(out.text(), "Type / to search") && strings.Contains(out.text(), "Orchestration: line 1")
+		return !strings.Contains(out.text(), "「/」でコマンドを検索") && strings.Contains(out.text(), "Orchestration: line 1")
 	})
 	viewCommand(keys, "/analyze")
 	waitFor(t, func() bool { return strings.Contains(out.text(), "› Overview") })
@@ -297,7 +297,7 @@ func TestOrchestrationViewCommandDiscoveryAndPasteSafety(t *testing.T) {
 	if len(options) != 1 || options[0].Name != "/view" {
 		t.Fatal("view choices listed in the command menu", options)
 	}
-	if !strings.Contains(strings.Join(helpSheet(u.Theme, false).Lines, "\n"), "/view: Chat, Orchestration or Split") {
+	if !strings.Contains(strings.Join(helpSheet(u.Theme, false).Lines, "\n"), "/view        会話 (Chat)・エージェント (Orchestration)・分割 (Split)") {
 		t.Fatal("help not updated")
 	}
 	var editor Editor

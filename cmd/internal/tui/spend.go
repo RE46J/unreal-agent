@@ -12,57 +12,81 @@ import (
 	ledgerusage "github.com/unreallabsai/unreal-agent/harness/usage"
 )
 
-func startSpendWatch(parent context.Context, load func(context.Context) ([]ledgerusage.Spend, error)) (chan []ledgerusage.Spend, context.CancelFunc) {
+type spendStatus uint8
+
+const (
+	spendReady spendStatus = iota
+	spendLoading
+	spendUnavailable
+)
+
+type spendUpdate struct {
+	at     time.Time
+	rows   []ledgerusage.Spend
+	status spendStatus
+}
+
+func startSpendWatch(parent context.Context, load func(context.Context) ([]ledgerusage.Spend, error)) (<-chan spendUpdate, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
-	updates := make(chan []ledgerusage.Spend, 1)
+	updates := make(chan spendUpdate, 1)
 	go watchSpend(ctx, load, updates)
 	return updates, cancel
 }
 
-func watchSpend(ctx context.Context, load func(context.Context) ([]ledgerusage.Spend, error), updates chan<- []ledgerusage.Spend) {
-	tick := time.NewTicker(15 * time.Second)
-	defer tick.Stop()
-	for {
-		if spend, err := load(ctx); err == nil {
-			select {
-			case updates <- spend:
-			case <-ctx.Done():
-				return
-			}
+func watchSpend(ctx context.Context, load func(context.Context) ([]ledgerusage.Spend, error), updates chan<- spendUpdate) {
+	for ctx.Err() == nil {
+		rows, err := load(ctx)
+		update := spendUpdate{rows: rows, at: time.Now()}
+		if err != nil {
+			update = spendUpdate{status: spendUnavailable}
 		}
+		select {
+		case updates <- update:
+		case <-ctx.Done():
+			return
+		}
+		// Leave a full interval after each read, even when the ledger was slow.
 		select {
 		case <-ctx.Done():
 			return
-		case <-tick.C:
+		case <-time.After(15 * time.Second):
 		}
 	}
 }
 
-func spendBar(rows []ledgerusage.Spend, theme Theme, room int) line {
-	var out line
-	for _, row := range rows {
-		if row.Today == nil {
-			continue
+func (u UIState) spendNotice() string {
+	switch u.spendStatus {
+	case spendLoading:
+		return u.Theme.symbol("課金額を集計中…", "Loading charges...")
+	case spendUnavailable:
+		if !slices.ContainsFunc(u.Spend, func(row ledgerusage.Spend) bool { return row.Today != nil }) {
+			return u.Theme.symbol("課金額を取得できません", "Charges unavailable")
 		}
-		rate := theme.symbol("—", "-")
-		if row.Hourly != nil {
-			rate = ledgerusage.Money(row.Currency, *row.Hourly, 1)
-			if row.RatePartial {
-				rate = "~" + rate
-			}
+		format := "15:04:05"
+		if !sameDisplayDate(u.spendUpdatedAt, u.Now) {
+			format = "01/02 15:04:05"
 		}
-		today := ledgerusage.Money(row.Currency, *row.Today, 1)
-		if row.TodayPartial {
-			today += "+"
-		}
-		separator := theme.symbol(" · ", " / ")
-		part := textLine(separator+analysis.SubscriptionProviderName(ledgerusage.Label(row.Provider))+" 今日 "+today+separator+rate+"/h", meta)
-		if part.width() <= room {
-			out = append(out, part...)
-			room -= part.width()
+		return u.Theme.symbol("課金額を更新できません。前回の値", "Charge update failed. Previous values") + " (" + displayTime(u.spendUpdatedAt, format) + ")"
+	}
+	return ""
+}
+
+func spendLine(row ledgerusage.Spend, theme Theme, day string) line {
+	if row.Today == nil {
+		return nil
+	}
+	rate := theme.symbol("—", "-")
+	if row.Hourly != nil {
+		rate = ledgerusage.Money(row.Currency, *row.Hourly, 1)
+		if row.RatePartial {
+			rate = "~" + rate
 		}
 	}
-	return out
+	today := ledgerusage.Money(row.Currency, *row.Today, 1)
+	if row.TodayPartial {
+		today += "+"
+	}
+	return textLine(analysis.SubscriptionProviderName(ledgerusage.Label(row.Provider))+" "+day+" "+today+theme.symbol(" · ", " / ")+rate+"/h", meta)
 }
 
 func (p *analysisPainter) charges(r *subagent.UsageReport) {

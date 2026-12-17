@@ -72,9 +72,7 @@ type conversationIndex struct {
 	cacheLatest, cacheTotal viewer.Usage
 	turns                   map[session.TurnID]exportTurn
 	order                   []exportTurn
-	responses               []ResponseChoice
 	hasConversation         bool
-	latest                  sessionstore.Sequence
 }
 
 func (index *conversationIndex) observeUsage(usage llm.Usage) {
@@ -172,7 +170,11 @@ func publicUserText(input inbox.Input) string {
 	return exportText(text)
 }
 
-func indexConversation(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence, previews bool) (conversationIndex, error) {
+func isPublicReply(record sessionstore.HostRecord) bool {
+	return record.Kind == sessionstore.HostReply && record.Reply != nil && record.Reply.Text != ""
+}
+
+func indexFullConversation(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence) (conversationIndex, error) {
 	index := conversationIndex{turns: make(map[session.TurnID]exportTurn)}
 	var active *sessionstore.RuntimeSelection
 	err := readHistory(ctx, r, id, 0, through, func(item host.HistoryItem) bool {
@@ -180,6 +182,10 @@ func indexConversation(ctx context.Context, r Reader, id session.ID, through ses
 		case sessionstore.ItemHostRecord:
 			if record, ok := item.Data.(sessionstore.HostRecord); ok {
 				switch record.Kind {
+				case sessionstore.HostReply:
+					if isPublicReply(record) && !index.hasConversation {
+						index.hasConversation = exportText(record.Reply.Text) != ""
+					}
 				case sessionstore.HostActivity:
 					if record.Activity != nil {
 						index.measurements.Activities = append(index.measurements.Activities, *record.Activity)
@@ -221,7 +227,7 @@ func indexConversation(ctx context.Context, r Reader, id session.ID, through ses
 			active = nil
 		case sessionstore.ItemInput:
 			if input, ok := item.Data.(inbox.Input); ok {
-				if !previews && !index.hasConversation {
+				if !index.hasConversation {
 					index.hasConversation = publicUserText(input) != ""
 				}
 				if control, err := input.DecodeControlMessage(); err == nil && control.Mode == inbox.UpdateSettings && active != nil {
@@ -242,30 +248,8 @@ func indexConversation(ctx context.Context, r Reader, id session.ID, through ses
 		case sessionstore.ItemModelResponse:
 			if response, ok := item.Data.(sessionstore.ModelResponse); ok {
 				index.observeUsage(response.Response.Usage)
-				turn := index.turns[response.TurnID]
-				if turn.internal {
-					break
-				}
-				if !previews {
-					if !index.hasConversation {
-						index.hasConversation = publicAgentText(response) != ""
-					}
-					break
-				}
-				for _, output := range response.Response.Output {
-					if _, ok := publicAgentPart(output); ok {
-						index.latest = item.Sequence
-						break
-					}
-				}
-				if text := publicAgentText(response); text != "" {
-					preview := strings.Join(strings.Fields(clipBytes(text, 512)), " ")
-					if len(preview) > 240 {
-						preview = clipBytes(preview, 240) + "…"
-					} else if len(text) > 512 {
-						preview += "…"
-					}
-					index.responses = append(index.responses, ResponseChoice{item.Sequence, turn.number, strings.Clone(preview)})
+				if !index.hasConversation && !index.turns[response.TurnID].internal {
+					index.hasConversation = publicAgentText(response) != ""
 				}
 			}
 		}
@@ -274,97 +258,10 @@ func indexConversation(ctx context.Context, r Reader, id session.ID, through ses
 	if err != nil {
 		return conversationIndex{}, exportFailure(ctx, err, "history_unavailable")
 	}
+	if !index.hasConversation {
+		return conversationIndex{}, &ExportError{Code: "no_conversation"}
+	}
 	return index, nil
-}
-
-// ResponseChoices scans the whole canonical prefix, independently of the live
-// display window. Newest first; no body of a private/non-exportable response is
-// retained in picker state.
-func ResponseChoices(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence) ([]ResponseChoice, error) {
-	index, err := indexConversation(ctx, r, id, through, true)
-	if err != nil {
-		return nil, err
-	}
-	for i, j := 0, len(index.responses)-1; i < j; i, j = i+1, j-1 {
-		index.responses[i], index.responses[j] = index.responses[j], index.responses[i]
-	}
-	return index.responses, nil
-}
-
-func ExportLastResponse(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence, dir string) (string, error) {
-	choice, err := latestResponse(ctx, r, id, through)
-	if err != nil {
-		return "", err
-	}
-	return ExportResponse(ctx, r, id, choice, dir)
-}
-
-// LastResponseText is the latest public agent response, as /export last writes it.
-func LastResponseText(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence) (string, error) {
-	choice, err := latestResponse(ctx, r, id, through)
-	if err != nil {
-		return "", err
-	}
-	return responseText(ctx, r, id, choice)
-}
-
-func latestResponse(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence) (ResponseChoice, error) {
-	index, err := indexConversation(ctx, r, id, through, true)
-	if err != nil {
-		return ResponseChoice{}, err
-	}
-	if index.latest == 0 {
-		return ResponseChoice{}, &ExportError{Code: "no_responses"}
-	}
-	if len(index.responses) == 0 || index.responses[len(index.responses)-1].Sequence != index.latest {
-		return ResponseChoice{}, &ExportError{Code: "response_not_exportable"}
-	}
-	return index.responses[len(index.responses)-1], nil
-}
-
-// ExportResponse rereads the selected canonical record, not its preview. One
-// response may have multiple public message parts, joined by two newlines.
-func ExportResponse(ctx context.Context, r Reader, id session.ID, choice ResponseChoice, dir string) (string, error) {
-	text, err := responseText(ctx, r, id, choice)
-	if err != nil {
-		return "", err
-	}
-	return writeMarkdown(ctx, dir, "response", func(w io.Writer) error {
-		_, err := io.WriteString(w, text)
-		return err
-	})
-}
-
-func responseText(ctx context.Context, r Reader, id session.ID, choice ResponseChoice) (string, error) {
-	if choice.Sequence == 0 {
-		return "", &ExportError{Code: "response_unavailable"}
-	}
-	var text string
-	internalTurns := make(map[session.TurnID]bool)
-	err := readHistory(ctx, r, id, 0, choice.Sequence, func(item host.HistoryItem) bool {
-		if turn, ok := item.Data.(session.Turn); ok && item.Kind == sessionstore.ItemTurn {
-			internalTurns[turn.ID] = turn.Type == session.TurnCompaction
-		}
-		if response, ok := item.Data.(sessionstore.ModelResponse); ok && item.Kind == sessionstore.ItemModelResponse && item.Sequence == choice.Sequence && !internalTurns[response.TurnID] {
-			text = publicAgentText(response)
-		}
-		return true
-	})
-	if err != nil {
-		return "", exportFailure(ctx, err, "history_unavailable")
-	}
-	if text == "" {
-		return "", &ExportError{Code: "response_unavailable"}
-	}
-	return text, nil
-}
-
-func indexFullConversation(ctx context.Context, r Reader, id session.ID, through sessionstore.Sequence) (conversationIndex, error) {
-	index, err := indexConversation(ctx, r, id, through, false)
-	if err == nil && !index.hasConversation {
-		err = &ExportError{Code: "no_conversation"}
-	}
-	return index, err
 }
 
 // ExportConversation makes two paged passes over an immutable canonical prefix:
@@ -428,6 +325,11 @@ func writeConversation(ctx context.Context, r Reader, id session.ID, through ses
 					turn = index.order[i]
 				}
 			}
+		case sessionstore.ItemHostRecord:
+			// A forked reply is independent of the active working turn.
+			if record, ok := item.Data.(sessionstore.HostRecord); ok && isPublicReply(record) {
+				text, role, observed = exportText(record.Reply.Text), "Agent", metadataText(record.Reply.Model)
+			}
 		case sessionstore.ItemModelResponse:
 			if response, ok := item.Data.(sessionstore.ModelResponse); ok {
 				turn = index.turns[response.TurnID]
@@ -470,12 +372,14 @@ func writeConversation(ctx context.Context, r Reader, id session.ID, through ses
 	return writeErr
 }
 
+var metadataEscaper = strings.NewReplacer("\\", "\\\\", "`", "\\`", "*", "\\*", "_", "\\_", "[", "\\[", "]", "\\]")
+
 func metadataText(raw string) string {
 	text := exportText(raw)
 	if len(text) > 256 || strings.ContainsAny(text, "\n\t") {
 		return ""
 	}
-	return strings.NewReplacer("\\", "\\\\", "`", "\\`", "*", "\\*", "_", "\\_", "[", "\\[", "]", "\\]").Replace(text)
+	return metadataEscaper.Replace(text)
 }
 
 func writeTurnMetadata(w io.Writer, turn exportTurn) error {

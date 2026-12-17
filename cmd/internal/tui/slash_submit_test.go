@@ -119,7 +119,7 @@ func TestRunPastedLocalCommandsNeverBecomePublicConversation(t *testing.T) {
 		{"/export all", "exported to"},
 		{"/model", "catalog unavailable"},
 		{"/analyze usage", "Overview"},
-		{"/help", "Type / to search commands"},
+		{"/help", "「/」でコマンドを検索"},
 	} {
 		t.Run(tc.input, func(t *testing.T) {
 			f := conversationFixture("canonical response fixture")

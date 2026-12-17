@@ -13,11 +13,11 @@ import (
 
 func analysisExtensionRead(reader *analysis.TreeReader) func(context.Context, *host.Session, time.Time, []viewer.Row, viewer.AnalysisView) (jsontext.Value, error) {
 	return func(ctx context.Context, owner *host.Session, now time.Time, rows []viewer.Row, view viewer.AnalysisView) (jsontext.Value, error) {
-		data, err := reader.Read(ctx, owner.ID, now, rows, owner.ChildModelProgress)
+		data, err := reader.ReadScreen(ctx, owner.ID, now, rows, owner.ChildModelProgress, view)
 		if err != nil {
 			return nil, err
 		}
-		return json.Marshal(data.Screen(view))
+		return json.Marshal(data)
 	}
 }
 

@@ -387,10 +387,11 @@ func TestChatGuttersBandsDraftAndComposer(t *testing.T) {
 		if row.role != "you" {
 			continue
 		}
-		if row.content.width() != l.text {
+		band := l.row(row)[2:] // omit the two gutter glyphs
+		if band.width() != l.text {
 			t.Fatal("user band not padded to body width")
 		}
-		for _, g := range row.content {
+		for _, g := range band {
 			if g.style.bg != youBlock || g.style.fg != colorDefault {
 				t.Fatalf("user band missing paired color: %+v", g)
 			}

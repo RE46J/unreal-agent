@@ -222,6 +222,7 @@ func (m *Model) ReturnToLatest(visibleFrom sessionstore.Sequence) {
 	from := sort.Search(len(s.Entries), func(i int) bool { return s.Entries[i].Sequence >= page.first })
 	// A subslice would keep the discarded entries and their receipt backing.
 	s.Entries = slices.Clone(s.Entries[from:])
+	m.historySpace = nil
 	m.historyPages = slices.Clone(pages[:keep+1])
 	s.HistoryFirst, s.OlderDropped = page.first, page.older
 	s.HistoryWorkPrefix = page.prefix
@@ -264,6 +265,29 @@ func (m *Model) releaseHistoryOperations() {
 	s.Operations, m.operationPositions, s.operationReasons = ops, positions, reasons
 }
 
+// Keep spare space before the live slice when paging backwards. Growing it
+// geometrically lets Home publish each page immediately without copying the
+// entire suffix on every request. Forward appends and End invalidate the
+// spare slice if they move the backing array. Caller holds m.mu.
+func (m *Model) prependHistory(entries []Entry, first sessionstore.Sequence) {
+	if len(entries) == 0 {
+		return
+	}
+	tail := m.state.Entries
+	if len(m.historySpace) < len(entries) {
+		n := len(entries) + len(tail)
+		spare := int(min(sessionstore.Sequence(n), first-1))
+		// Leave space for incoming messages while looking at older history.
+		buf := make([]Entry, spare+n, spare+n+historyPageItems)
+		copy(buf[spare+len(entries):], tail)
+		m.historySpace = buf[:spare+len(entries)]
+	}
+	offset := len(m.historySpace) - len(entries)
+	m.state.Entries = m.historySpace[offset : len(m.historySpace)+len(tail)]
+	copy(m.state.Entries, entries)
+	m.historySpace = m.historySpace[:offset]
+}
+
 // LoadOlder only extends the terminal projection; the live After/Revision and
 // analysis accumulator remain owned by the forward synchronization path.
 func (m *Model) LoadOlder(ctx context.Context, r BackwardReader) error {
@@ -283,8 +307,12 @@ func (m *Model) loadOlder(ctx context.Context, r BackwardReader, epoch uint64) e
 	first, id, generation := m.state.HistoryFirst, m.state.ID, m.state.Generation
 	older := m.state.OlderDropped
 	m.mu.Unlock()
-	if !older || first <= 1 {
+	if !older {
 		return nil
+	}
+	const unavailable = "古い履歴を取得できませんでした。再接続してください"
+	if first <= 1 {
+		return errors.New(unavailable)
 	}
 	v, err := r.InspectBefore(ctx, id, first, historyPageItems)
 	m.mu.Lock()
@@ -296,9 +324,19 @@ func (m *Model) loadOlder(ctx context.Context, r BackwardReader, epoch uint64) e
 		return err
 	}
 	if m.state.Generation != generation || m.state.HistoryFirst != first {
-		return nil
+		return context.Canceled
 	}
-	var entries []Entry
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Home repeats while Older is set. A stalled reader must not cause an
+	// unbounded loop or replace the current boundary with an incomplete page.
+	if len(v.History.Items) == 0 || v.History.Items[0].Sequence == 0 || v.History.Items[0].Sequence >= first ||
+		v.Session.Session.ID != "" && v.Session.Session.ID != id || v.Generation != "" && v.Generation != generation {
+		return errors.New(unavailable)
+	}
+	earliest := v.History.Items[0].Sequence
+	entries := make([]Entry, 0, len(v.History.Items))
 	for _, item := range v.History.Items {
 		if item.Sequence >= first {
 			continue
@@ -313,11 +351,15 @@ func (m *Model) loadOlder(ctx context.Context, r BackwardReader, epoch uint64) e
 		m.mergeOperations(v.Revision, v.Operations, nil)
 		m.markHistoryOperations(v.History.Items, 0, first)
 	}
-	m.state.Entries = updateToolScopes(append(entries, m.state.Entries...), &m.toolScopes)
-	if len(v.History.Items) > 0 && v.History.Items[0].Sequence < first {
-		m.state.HistoryFirst = v.History.Items[0].Sequence
-		m.historyPages = append(m.historyPages, pageStart(v.History, m.state.HistoryFirst))
+	m.prependHistory(entries, earliest)
+	// Projection already used all known scopes. Only newly discovered links
+	// (including live appends) can change receipts on previously read pages.
+	if rev := m.toolScopes.Revision(); rev != m.historyScopeRevision {
+		m.state.Entries = updateToolScopes(m.state.Entries, &m.toolScopes)
+		m.historyScopeRevision = rev
 	}
+	m.state.HistoryFirst = earliest
+	m.historyPages = append(m.historyPages, pageStart(v.History, earliest))
 	m.state.HistoryWorkPrefix = v.History.WorkPrefix
 	m.state.OlderDropped = v.History.Older
 	m.state.Version++

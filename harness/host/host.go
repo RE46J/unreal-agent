@@ -251,6 +251,7 @@ type Session struct {
 	lastItem             sessionstore.Sequence
 	historyLoaded        bool
 	stoppedHistory       *stoppedHistory
+	observationCache     observationCache
 	turnContinuation     session.TurnID
 	firstConfiguration   sessionstore.Sequence
 	selectionRequests    map[string]sessionstore.Sequence
@@ -712,6 +713,7 @@ func (h *Host) Open(ctx context.Context, o Options) (result *Session, err error)
 		}
 		runErr = errors.Join(runErr, lock.Close())
 		s.running = false
+		s.observationCache = observationCache{}
 		s.progress = nil
 		s.usageWait = nil
 		s.err = runErr

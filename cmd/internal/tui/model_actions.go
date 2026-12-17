@@ -19,6 +19,17 @@ func sessionActionPicker(cmd string, id session.ID) *Picker {
 	}
 	return &Picker{Kind: "session-action", Title: action + "　·　" + SafeText(string(id)), Hint: detail, Options: []string{action, "操作をやめる"}, Commands: []string{cmd}}
 }
+
+func (p *Picker) withProviderActions(c Config) {
+	if c.RefreshModelCatalog != nil {
+		p.Options = append(p.Options, "接続先を再検出")
+	}
+	if c.ModelVersions != nil {
+		p.versionIndex = len(p.Options)
+		p.Options = append(p.Options, modelVersionsLabel)
+	}
+}
+
 func (p *Picker) withModelActions(store ConnectionStore) {
 	if _, ok := store.(modelDirectory); !ok || !provider.IsCompatible(p.Provider) {
 		return

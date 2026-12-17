@@ -230,7 +230,7 @@ func connectionURL(text string, known []provider.Compatible) (provider.Compatibl
 func (f *loginFlow) previous() string {
 	if f.models.cancel != nil {
 		f.models.stop()
-		f.drawCatalog()
+		f.catalogHint()
 		return ""
 	}
 	switch f.stage {

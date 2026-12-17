@@ -5,19 +5,23 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
+	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
+	"github.com/unreallabsai/unreal-agent/harness/inbox"
+	"github.com/unreallabsai/unreal-agent/harness/session"
 )
 
-func TestVisibleChildPanelSelectionSplitAndSocketRelease(t *testing.T) {
-	f := ownershipFixture(t)
+func openChildGateway(t *testing.T, f viewerOwnershipFixture) (context.Context, Remote) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	dir, err := os.MkdirTemp("/tmp", "ua-child-view-")
 	must(t, err)
-	defer os.RemoveAll(dir)
+	t.Cleanup(func() { os.RemoveAll(dir) })
 	socket := filepath.Join(dir, "host.sock")
 	handler := NewExtensionHandler(f.host, f.dir)
 	serveCtx, stop := context.WithCancel(ctx)
@@ -25,9 +29,9 @@ func TestVisibleChildPanelSelectionSplitAndSocketRelease(t *testing.T) {
 	go func() {
 		done <- gateway.ListenAndServe(serveCtx, socket, gateway.Config{Host: f.host, Extension: handler})
 	}()
-	defer func() { stop(); must(t, <-done) }()
+	t.Cleanup(func() { stop(); must(t, <-done) })
 	local := gateway.NewClient(socket)
-	defer local.Close()
+	t.Cleanup(func() { local.Close() })
 	for {
 		if _, err = local.Version(ctx, f.parent.ID); err == nil {
 			break
@@ -37,6 +41,12 @@ func TestVisibleChildPanelSelectionSplitAndSocketRelease(t *testing.T) {
 		}
 	}
 	remote := Remote{ParentID: f.parent.ID, Parent: local, Call: local.Extension, CallPages: local.ExtensionPages}
+	return ctx, remote
+}
+
+func TestVisibleChildPanelSelectionSplitAndSocketRelease(t *testing.T) {
+	f := ownershipFixture(t)
+	ctx, remote := openChildGateway(t, f)
 	c := NewClient(remote, New(SubagentOptions()), nil)
 	must(t, c.Refresh(ctx, f.parent.ID))
 	panel := NewPanel(ctx, f.parent.ID, c)
@@ -83,5 +93,90 @@ func TestVisibleChildPanelSelectionSplitAndSocketRelease(t *testing.T) {
 	assertEntries(0)
 	if _, err := remote.readVisibleChild(ctx, "nonexistent", f.child.ID); !errors.Is(err, ErrUnavailable) {
 		t.Fatal("a closed or unknown scope could retain a view", err)
+	}
+}
+
+func TestChildProgressScopeGatewayNotifiesWithoutInput(t *testing.T) {
+	f := ownershipFixture(t)
+	ctx, r := openChildGateway(t, f)
+	client := NewClient(r, New(SubagentOptions()), nil)
+	must(t, client.Refresh(ctx, f.parent.ID))
+	panel := NewPanel(ctx, f.parent.ID, client)
+	defer panel.Close()
+	panel.SetTopologyVisible(true)
+	wait := func(ok func(Row) bool) {
+		t.Helper()
+		for {
+			if ok(row(t, client.Model, f.child.ID)) {
+				return
+			}
+			select {
+			case <-panel.Updates():
+			case <-ctx.Done():
+				t.Fatal("state not received", ctx.Err())
+			}
+		}
+	}
+	wait(func(r Row) bool { return r.Cursor > 0 })
+	before := f.builds.Load()
+	start := time.Now()
+	f.parent.SetChildModelProgress(f.child.ID, host.ModelProgress{Phase: host.ModelStreaming})
+	wait(func(r Row) bool { return r.ModelPhase == host.ModelStreaming })
+	t.Log("streaming", time.Since(start))
+	retry := time.Now().UTC().Add(time.Minute)
+	start = time.Now()
+	f.parent.SetChildModelProgress(f.child.ID, host.ModelProgress{UsageRetryAt: retry})
+	wait(func(r Row) bool { return r.ModelPhase == "" && r.UsageWaitUntil.Equal(retry) })
+	t.Log("usage wait", time.Since(start))
+	start = time.Now()
+	f.parent.SetChildModelProgress(f.child.ID, host.ModelProgress{Phase: host.ModelRequesting})
+	wait(func(r Row) bool { return r.ModelPhase == host.ModelRequesting && r.UsageWaitUntil.IsZero() })
+	t.Log("resume", time.Since(start))
+	f.parent.SetChildModelProgress(f.child.ID, host.ModelProgress{})
+	wait(func(r Row) bool { return r.ModelPhase == "" && r.UsageWaitUntil.IsZero() })
+	if f.builds.Load() != before {
+		t.Fatal("observation started a runtime")
+	}
+}
+
+func TestChildProgressScopeGatewayFiltersSignals(t *testing.T) {
+	f := ownershipFixture(t)
+	ctx, remote := openChildGateway(t, f)
+	scope, closeScope := context.WithCancel(ctx)
+	ready := make(chan struct{})
+	changed := make(chan []session.ID, 3)
+	done := make(chan error, 1)
+	go func() {
+		done <- remote.watchChildScope(scope, "updates", func() { close(ready) }, func(ids []session.ID) { changed <- ids })
+	}()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	defer func() { closeScope(); <-done }()
+	must(t, remote.setVisibleChildren(ctx, "updates", []session.ID{f.child.ID}))
+	f.parent.SetChildModelProgress("untracked", host.ModelProgress{Phase: host.ModelStreaming})
+	f.parent.SetChildModelProgress(f.child.ID, host.ModelProgress{Phase: host.ModelRequesting})
+	select {
+	case ids := <-changed:
+		if len(ids) != 1 || ids[0] != f.child.ID {
+			t.Fatal("unscoped change", ids)
+		}
+	case <-ctx.Done():
+		t.Fatal("no notification from gateway")
+	}
+	// The parent stopping invalidates live progress even when a transport
+	// never forwarded an explicit empty snapshot for the child.
+	_, err := f.parent.Stop(ctx, f.parent.Generation, inbox.StopHard, "fixture stop")
+	must(t, err)
+	must(t, f.parent.Wait(ctx))
+	select {
+	case ids := <-changed:
+		if !slices.Equal(ids, []session.ID{f.child.ID}) {
+			t.Fatal("wrong stop hint", ids)
+		}
+	case <-ctx.Done():
+		t.Fatal("missing parent shutdown signal")
 	}
 }

@@ -319,3 +319,92 @@ func TestRendererReleasesRowsBeyondShorterFrame(t *testing.T) {
 		t.Fatal("shorter cached frame still references old painted rows")
 	}
 }
+
+func TestConversationViewerRefreshKeepsRowsAndUpdatesBadges(t *testing.T) {
+	s, u := orchestrationFixture()
+	s.Version, u.Viewer.Version, u.View, u.cache = 1, 1, ViewChat, &bodyCache{}
+	s.Entries = []Entry{
+		{Role: "you", Text: "確認\n\n次の行"},
+		{Role: "agent", Calls: []Receipt{{Name: "SubagentStart", Operations: []operation.ID{"spawn-a"}, Status: operation.StatusCompleted}}},
+		{Role: "peer", PeerID: "child-a", PeerKind: "progress"},
+		{Role: "agent", Text: "結果"},
+	}
+	all := u.Viewer.Rows
+	u.Viewer.Rows = all[:1]
+	draw := func() string {
+		u.Viewer.Version++
+		return frameText(cachedFrameOracle(t, s, u, 96, 36))
+	}
+	if text := draw(); strings.Contains(text, "報告 [A]") {
+		t.Fatal("unexpected badge", text)
+	}
+	u.Viewer.Rows = all
+	if text := draw(); !strings.Contains(text, "報告 [A]") || !strings.Contains(text, "inspect parser") {
+		t.Fatal("missing newly attached child", text)
+	}
+	frame := u.cache.frame
+	u.Viewer.Rows[1].OutputTPS = 123
+	u.Viewer.Selected = "child-a"
+	draw()
+	u.Viewer.Rows[1].Label = "review parser"
+	u.Viewer.Rows[1].Finish = &viewer.Finish{Status: "failed"}
+	if text := draw(); !strings.Contains(text, "review parser") || strings.Contains(text, "inspect parser") {
+		t.Fatal("stale completed dispatch", text)
+	}
+	if u.cache.frame != frame {
+		t.Fatal("viewer-only changes rebuilt the whole conversation")
+	}
+	u.Viewer.Rows[1].CreatedAt = u.Now
+	if text := draw(); !strings.Contains(text, "報告 [C]") {
+		t.Fatal("stale report badge", text)
+	}
+	u.Viewer.Rows = all[:1]
+	if text := draw(); strings.Contains(text, "報告 [C]") || strings.Contains(text, "review parser") {
+		t.Fatal("stale child after removal", text)
+	}
+}
+
+func TestConversationViewerChipResizePreservesEntryRanges(t *testing.T) {
+	s, u := orchestrationFixture()
+	s.Version, u.Viewer.Version, u.View, u.cache = 1, 1, ViewChat, &bodyCache{}
+	chips := []Receipt{
+		{Name: "SubagentStart", Operations: []operation.ID{"spawn-a"}, Status: operation.StatusCompleted},
+		{Name: "SubagentStart", Operations: []operation.ID{"spawn-b"}, Status: operation.StatusCompleted},
+	}
+	s.Entries = []Entry{
+		{Role: "agent", Sequence: 1, Text: "first", Calls: chips},
+		{Role: "agent", Sequence: 2, Text: "second", Calls: chips},
+		{Role: "you", Sequence: 3, Text: "last"},
+	}
+	var initial int
+	for i, n := range []int{1, 60, 1} {
+		u.Viewer.Rows[1].Label = strings.Repeat("x", n)
+		u.Viewer.Rows[2].Label = strings.Repeat("y", n)
+		u.Viewer.Version++
+		got := cachedFrameOracle(t, s, u, 44, 18)
+		fresh := u
+		fresh.cache = &bodyCache{}
+		RenderFrame(s, fresh, 44, 18)
+		if !reflect.DeepEqual(u.cache.conversation.entryRanges, fresh.cache.conversation.entryRanges) {
+			t.Fatal("cached scroll anchors differ from fresh ones", u.cache.conversation.entryRanges)
+		}
+		if i == 0 {
+			initial = got.ConversationRows
+		}
+		if i == 1 && got.ConversationRows != initial+2 || i == 2 && got.ConversationRows != initial {
+			t.Fatalf("unexpected wrapping pass %d: %d, initial %d", i, got.ConversationRows, initial)
+		}
+	}
+}
+
+func TestConversationChipTracksApprovalWithoutOperationChange(t *testing.T) {
+	s, u := idleSnapshot(), plainUI()
+	s.Version, u.Viewer.Version, u.View, u.cache = 1, 1, ViewChat, &bodyCache{}
+	s.Entries = []Entry{{Role: "agent", Calls: []Receipt{{Name: "SubagentStart", Operations: []operation.ID{"pending"}, Status: operation.StatusAwaiting}}}}
+	cachedFrameOracle(t, s, u, 90, 20)
+	s.Version++
+	s.Permissions = permission.ModeSnapshot{Enabled: true, Mode: permission.Ask, Pending: []permission.Pending{{ID: "pending"}}}
+	if text := frameText(cachedFrameOracle(t, s, u, 90, 20)); !strings.Contains(text, "承認待ち") {
+		t.Fatal("stale operation state", text)
+	}
+}

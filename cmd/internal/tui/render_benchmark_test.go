@@ -96,3 +96,36 @@ func BenchmarkRenderFrameLargeSessionClock(b *testing.B) {
 		benchmarkFrame = RenderFrame(s, u, 160, 48)
 	}
 }
+
+// A pasted log remains in the transcript while the latest reply streams
+// or a child reports progress. Exercise the warm cache on every frame.
+func BenchmarkRenderFrameLogHistory(b *testing.B) {
+	for _, mode := range []string{"stream", "child", "scroll"} {
+		b.Run(mode, func(b *testing.B) {
+			s, u := orchestrationFixture()
+			s.Version, u.Viewer.Version, u.View, u.cache = 1, 1, ViewSplit, &bodyCache{}
+			s.LazyHistory, u.Theme = true, Theme{Depth: ColorTrue}
+			s.Entries = []Entry{
+				{Role: "you", Text: strings.Repeat("2026-12-17 check passed\n", 2000)},
+				{Role: "agent", Text: "確認", Calls: []Receipt{{Name: "SubagentStart", Operations: []operation.ID{"spawn-a"}, Status: operation.StatusReady, StartedAt: u.Now}}},
+				{Role: "peer", PeerID: "child-a", PeerKind: "progress"},
+				{Role: "you", Text: "続けてください。"},
+			}
+			if mode == "scroll" {
+				u.Scroll = 100
+			}
+			benchmarkFrame = RenderFrame(s, u, 160, 48)
+			b.ReportAllocs()
+			for i := 0; b.Loop(); i++ {
+				if mode == "child" {
+					u.Viewer.Rows[1].OutputTPS = float64(i)
+					u.Viewer.Version++
+				} else {
+					s.Version++
+					s.Progress.Text = []string{"生成中の例一", "生成中の例二"}[i%2]
+				}
+				benchmarkFrame = RenderFrame(s, u, 160, 48)
+			}
+		})
+	}
+}

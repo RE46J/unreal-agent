@@ -145,10 +145,10 @@ func TestLiveRunHelpCompletionScrollAndPastedUnknownCommand(t *testing.T) {
 	keys <- Key{Text: "/help"}
 	keys <- Key{Name: "enter"}
 	waitFor(t, func() bool {
-		return strings.Contains(out.text(), "help") && strings.Contains(out.text(), "Type / to search")
+		return strings.Contains(out.text(), "help") && strings.Contains(out.text(), "「/」でコマンドを検索")
 	})
 	keys <- Key{Name: "enter"}
-	waitFor(t, func() bool { return !strings.Contains(out.text(), "Type / to search") })
+	waitFor(t, func() bool { return !strings.Contains(out.text(), "「/」でコマンドを検索") })
 	f.mu.Lock()
 	if len(f.inputs) != 0 {
 		t.Fatal("closing help submitted input")

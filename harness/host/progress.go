@@ -163,6 +163,9 @@ func (a *progressAdapter) Respond(ctx context.Context, r llm.Request, o llm.Requ
 		}
 		return stats
 	}
+	// Append only under s.mu. String publishes an immutable prefix immediately,
+	// and Reset drops the buffer so earlier snapshots survive retries and turns.
+	var draft strings.Builder
 	pendingUTF8 := ""        // an incomplete rune belongs to the next delta, not to invalid text
 	done := false            // accessed only with s.mu
 	waitingForTools := false // freeze statistics throughout approval/execution waits
@@ -173,6 +176,7 @@ func (a *progressAdapter) Respond(ctx context.Context, r llm.Request, o llm.Requ
 			if next := s.currentTurn(); s.turnContinuation == origin && next != "" && next != turn {
 				s.progressEpoch++
 				epoch, turn = s.progressEpoch, next
+				draft.Reset()
 				pendingUTF8 = ""
 				s.progress = &Progress{TurnID: turn, Epoch: epoch, Mode: "completed_response"}
 				s.broadcast(Event{Kind: "progress"})
@@ -233,6 +237,7 @@ func (a *progressAdapter) Respond(ctx context.Context, r llm.Request, o llm.Requ
 			if p.Attempt >= current.Attempt {
 				modelPhase := current.modelPhase()
 				if p.Reset || p.Attempt > current.Attempt {
+					draft.Reset()
 					current.Text = ""
 					pendingUTF8 = ""
 					current.Truncated = false
@@ -264,7 +269,8 @@ func (a *progressAdapter) Respond(ctx context.Context, r llm.Request, o llm.Requ
 					_, size := utf8.DecodeRuneInString(pendingUTF8[end:])
 					end += size
 				}
-				current.Text += strings.ToValidUTF8(pendingUTF8[:end], "")
+				draft.WriteString(strings.ToValidUTF8(pendingUTF8[:end], ""))
+				current.Text = draft.String()
 				pendingUTF8 = pendingUTF8[end:]
 				if p.Reset || phaseChanged || current.modelPhase() != modelPhase || lastBroadcast.IsZero() || now().Sub(lastBroadcast) >= 30*time.Millisecond {
 					s.broadcast(Event{Kind: "progress"})

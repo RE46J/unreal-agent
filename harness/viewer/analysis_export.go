@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"net/http"
 	"time"
 
@@ -39,8 +40,10 @@ func writeAnalysisPages(w http.ResponseWriter, report jsontext.Value) {
 // AnalysisView identifies one analysis sheet. Raw selects the events sheet
 // instead of the wall-clock breakdown when View is Time.
 type AnalysisView struct {
-	View string `json:",omitzero"`
-	Raw  bool   `json:",omitzero"`
+	// Snapshot lets the terminal use one observation time across sheets.
+	Snapshot bool   `json:",omitzero"`
+	View     string `json:",omitzero"`
+	Raw      bool   `json:",omitzero"`
 }
 
 // ReadAnalysis reads the selected screen rooted at this authenticated Session.
@@ -48,7 +51,9 @@ func (r Remote) ReadAnalysis(ctx context.Context, now time.Time, rows []Row, vie
 	// Runtime only affects active children and the wall clock. Only Agents
 	// displays a child's live last-activity timestamp.
 	switch {
-	case view.View == "Agents":
+	case view.Snapshot, view.View == "Agents":
+		// A shared snapshot needs the same live hints on whichever sheet
+		// comes first. analysisRequest transmits only ID, runtime and time.
 	case view.View == "Overview", view.View == "Time" && !view.Raw:
 		projected := make([]Row, len(rows))
 		for i, row := range rows {
@@ -60,7 +65,14 @@ func (r Remote) ReadAnalysis(ctx context.Context, now time.Time, rows []Row, vie
 	}
 	q := r.analysisRequest("analyze_tree", now, rows)
 	q.AnalysisView = view
-	return r.readAnalysis(ctx, q)
+	data, err := r.readAnalysis(ctx, q)
+	// Older hosts reject new fields. An oversized set of live hints may
+	// still fit in the original single-sheet request. Retry only that read.
+	if e, ok := errors.AsType[*ExtensionError](err); ok && e.Code == "invalid_request" && view.Snapshot {
+		view.Snapshot = false
+		return r.ReadAnalysis(ctx, now, rows, view)
+	}
+	return data, err
 }
 
 // ReadAnalysisExport reads the export report rooted at this authenticated Session.
@@ -76,6 +88,9 @@ func (r Remote) readAnalysis(ctx context.Context, q extensionRequest) (jsontext.
 	request, err := json.Marshal(q)
 	if err != nil {
 		return nil, err
+	}
+	if q.Snapshot && len(request) > maxExtensionRequest {
+		return nil, &ExtensionError{Code: "invalid_request"}
 	}
 	invalid := &ExtensionError{Code: "invalid_reply"}
 	var report jsontext.Value

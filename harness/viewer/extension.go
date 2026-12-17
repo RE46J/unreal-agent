@@ -49,6 +49,7 @@ type analysisRow struct {
 	LastActivityAt time.Time  `json:"a,omitzero"`
 }
 type extensionReply struct {
+	ChangedChildren     []session.ID                 `json:",omitzero"`
 	ScopeReady          bool                         `json:",omitzero"`
 	Child               *childDisplay                `json:",omitzero"`
 	History             *host.HistoryPage            `json:",omitzero"`
@@ -174,7 +175,12 @@ func (h ExtensionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 			var report subagent.UsageReport
-			report, err = reader.Read(r.Context(), q.ParentID, time.Now(), since)
+			if q.View == "Agents" {
+				report.Root = q.ParentID
+				report.Sessions, err = reader.ReadSessionUsage(r.Context(), q.ParentID, time.Now())
+			} else {
+				report, err = reader.Read(r.Context(), q.ParentID, time.Now(), since)
+			}
 			if err == nil {
 				switch q.View {
 				case "Usage", "Agents":
@@ -222,7 +228,7 @@ func (h ExtensionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if err == nil {
 				out.SubscriptionVersion = &version
 			}
-		case "child_scope":
+		case "child_scope", "child_scope.watch":
 			h.serveChildScope(w, r, q)
 			return
 		case "child_scope.set":

@@ -196,6 +196,28 @@ func TestProgressSteeringContinuationKeepsStreaming(t *testing.T) {
 	}
 }
 
+func TestPublishedProgressSurvivesAppendAndRetry(t *testing.T) {
+	s := progressSession()
+	a := s.withProgress(modelFunc(func(_ context.Context, _ llm.Request, o llm.RequestOptions) (llm.Response, error) {
+		o.Progress(llm.Progress{Attempt: 1, Delta: "first"})
+		first, _ := s.Inspect(0, 1)
+		o.Progress(llm.Progress{Attempt: 1, Delta: "-second"})
+		both, _ := s.Inspect(0, 1)
+		o.Progress(llm.Progress{Attempt: 1, Reset: true, Delta: "reset"})
+		reset, _ := s.Inspect(0, 1)
+		o.Progress(llm.Progress{Attempt: 2, Delta: "next"})
+		o.Progress(llm.Progress{Attempt: 1, Delta: "stale"})
+		last, _ := s.Inspect(0, 1)
+		if first.Progress.Text != "first" || both.Progress.Text != "first-second" || reset.Progress.Text != "reset" || last.Progress.Text != "next" {
+			t.Fatalf("published drafts changed: %q %q %q %q", first.Progress.Text, both.Progress.Text, reset.Progress.Text, last.Progress.Text)
+		}
+		return llm.Response{}, nil
+	}))
+	if _, err := a.Respond(t.Context(), llm.Request{}, llm.RequestOptions{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestProgressPreservesUTF8AcrossEveryByteBoundary(t *testing.T) {
 	const text = "こんにちは。猫👩🏽‍💻é"
 	s := progressSession()

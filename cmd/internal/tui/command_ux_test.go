@@ -308,7 +308,7 @@ func TestRunCommandMenuEnterExecutesCompleteCandidate(t *testing.T) {
 					}
 				}
 			default:
-				want := map[string]string{"/help": "Type / to search commands", "/resume": "session resumed"}[name]
+				want := map[string]string{"/help": "「/」でコマンドを検索", "/resume": "会話を再開しました。"}[name]
 				waitFor(t, func() bool { return strings.Contains(r.out.text(), want) })
 			}
 			if !strings.HasPrefix(name, "/stop") {

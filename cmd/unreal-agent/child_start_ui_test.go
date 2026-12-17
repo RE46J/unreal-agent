@@ -55,6 +55,16 @@ func (c *childCommandClient) Submit(context.Context, session.ID, string, inbox.I
 	return host.Receipt{}, errors.New("public input must not be submitted")
 }
 
+func TestChildStartHeaderPreservesTask(t *testing.T) {
+	const body = "  first\n\tsecond -- fragment\n"
+	for _, prefix := range []string{"/children  start worker -- ", "/children\tstart\tworker\t--\t"} {
+		args, task := childStartParts(prefix + body)
+		if len(args) != 1 || args[0] != "worker" || task != body {
+			t.Fatalf("lost header or task %q %q", args, task)
+		}
+	}
+}
+
 func TestPastedMultilineChildCommandReachesProductionStartHandler(t *testing.T) {
 	const input = "/children start worker openai-codex gpt-6.1-sol medium -- Reply with exactly: Codex child smoke OK.\nThen call Finish alone with status completed and that summary, with empty\nchangedFiles/tests/blockers."
 	const task = "Reply with exactly: Codex child smoke OK.\nThen call Finish alone with status completed and that summary, with empty\nchangedFiles/tests/blockers."

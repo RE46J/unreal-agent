@@ -34,12 +34,15 @@ func purposeMenu(ctx context.Context, c Config, s Snapshot, providers []modelcat
 	if err != nil {
 		return rows
 	}
-	first := firstMain(cfg.Config)
+	return withMainShortcut(rows, s, firstMain(cfg.Config))
+}
+
+func withMainShortcut(rows []modelcatalog.Provider, s Snapshot, first orchestration.Choice) []modelcatalog.Provider {
 	active := s.Selection
 	if s.PendingSelection != nil {
 		active = s.PendingSelection
 	}
-	if first.Provider != "" && (active.Provider != first.Provider || active.Model != first.Model || active.Effort != first.Effort || active.Fast != first.Fast) {
+	if active != nil && first.Provider != "" && (active.Provider != first.Provider || active.Model != first.Model || active.Effort != first.Effort || active.Fast != first.Fast) {
 		rows = append(rows, modelcatalog.Provider{ID: purposeApplyID, Name: "メイン第1候補を確認・適用", Availability: formatChoice(first)})
 	}
 	return rows
@@ -54,6 +57,7 @@ type purposeEditor struct {
 	selectMain                  func(context.Context, string, uint64, sessionstore.RuntimeSelection) error
 	generation                  string
 	canApply                    bool
+	savedMain                   *orchestration.Choice
 	picker, back                *Picker
 	providers                   []modelcatalog.Provider
 	pending                     map[string]bool
@@ -165,6 +169,10 @@ func (e *purposeEditor) accept(u purposeUpdate) {
 		}
 		e.message = ""
 		if u.save {
+			if !e.defaults {
+				first := e.first()
+				e.savedMain = &first
+			}
 			e.message = "保存しました。稼働中のモデルはそのままです"
 		}
 		if u.applied {
@@ -189,6 +197,22 @@ func (e *purposeEditor) accept(u purposeUpdate) {
 		}
 	}
 	e.redraw()
+}
+
+// Refresh the shortcut from the saved session, never from unsaved edits
+// or future defaults. Keep all provider rows and the original switch revision.
+func (e *purposeEditor) returnPicker(c Config, s Snapshot) *Picker {
+	back := e.back
+	if back == nil || !e.canApply || e.savedMain == nil {
+		return back
+	}
+	rows := slices.DeleteFunc(slices.Clone(back.Providers), func(p modelcatalog.Provider) bool { return p.ID == purposeApplyID })
+	next := providerPicker(withMainShortcut(rows, s, *e.savedMain), s.Selection)
+	next.withProviderActions(c)
+	next.Revision = back.Revision
+	next.Selection = min(back.Selection, len(next.Providers)-1)
+	next.Offset = min(back.Offset, next.Selection)
+	return next
 }
 
 func (e *purposeEditor) save(apply bool) {

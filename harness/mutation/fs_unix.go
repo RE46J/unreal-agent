@@ -3,6 +3,7 @@
 package mutation
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
@@ -90,9 +91,22 @@ func readTarget(parent *os.File, base string) ([]byte, bool, os.FileMode, error)
 	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
 		return nil, false, 0, diagnosticError{ReasonInvalidTarget}
 	}
-	data, err := ReadBounded(f)
+	data, err := readRegularFile(f, st.Size)
 	return data, true, os.FileMode(st.Mode) & 0777, err
 }
+
+// Size comes from the authorized descriptor and is only an allocation hint.
+// Read through EOF even for files that grow/shrink after stat or report size 0.
+// Large or sparse files keep the streaming growth policy of ReadBounded.
+func readRegularFile(f *os.File, size int64) ([]byte, error) {
+	if size <= 0 || size > 8<<20 {
+		return ReadBounded(f)
+	}
+	buf := bytes.NewBuffer(make([]byte, 0, int(size)+bytes.MinRead))
+	_, err := buf.ReadFrom(f)
+	return buf.Bytes(), err
+}
+
 func replaceTarget(parent *os.File, base string, data []byte, mode os.FileMode) (bool, error) {
 	name := ".unreal-mutation-" + fmt.Sprintf("%x", randomBytes())
 	fd, err := unix.Openat(int(parent.Fd()), name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)

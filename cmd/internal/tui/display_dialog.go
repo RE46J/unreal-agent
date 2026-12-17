@@ -30,26 +30,27 @@ type displayChoice struct {
 }
 
 type displayDialog struct {
-	picker          *Picker
-	ctx             context.Context
-	cancel          context.CancelFunc
-	config          Config
-	state           *displayState
-	updates         chan<- displayUpdate
-	providers       []modelcatalog.Provider
-	selections      []*sessionstore.RuntimeSelection
-	loading, loaded bool
-	page, message   string
-	choices         []displayChoice
-	target          displayChoice
-	index, width    int
-	split           bool
-	input           Editor
+	picker        *Picker
+	ctx           context.Context
+	cancel        context.CancelFunc
+	config        Config
+	state         *displayState
+	updates       chan<- displayUpdate
+	providers     []modelcatalog.Provider
+	selections    []*sessionstore.RuntimeSelection
+	pending       map[string]bool // "" lists providers; other IDs load independently
+	loaded        bool
+	page, message string
+	choices       []displayChoice
+	target        displayChoice
+	index, width  int
+	split         bool
+	input         Editor
 }
 
 func newDisplayDialog(ctx context.Context, c Config, d *displayState, s Snapshot, updates chan<- displayUpdate) *displayDialog {
 	ctx, cancel := context.WithCancel(ctx)
-	e := &displayDialog{ctx: ctx, cancel: cancel, config: c, state: d, updates: updates, picker: &Picker{},
+	e := &displayDialog{ctx: ctx, cancel: cancel, config: c, state: d, updates: updates, picker: &Picker{}, pending: map[string]bool{},
 		selections: []*sessionstore.RuntimeSelection{s.Selection, s.PendingSelection}}
 	e.show("menu", 0)
 	e.draw()
@@ -66,10 +67,10 @@ func (e *displayDialog) show(page string, i int) {
 }
 
 func (e *displayDialog) load(id string) {
-	if e.loading {
+	if e.pending[id] {
 		return
 	}
-	e.loading = true
+	e.pending[id] = true
 	go func() {
 		u := displayUpdate{owner: e, requested: id}
 		switch {
@@ -94,14 +95,23 @@ func (e *displayDialog) load(id string) {
 }
 
 func (e *displayDialog) accept(u displayUpdate) {
-	e.loading = false
+	delete(e.pending, u.requested)
+	// A delayed failure from a different service must not cover the current page.
+	selected := e.picker.Selection
+	focused := e.page == "names" && selected < len(e.choices) && e.choices[selected].fetch && e.choices[selected].id == u.requested
 	if u.err != nil {
-		e.message = "一覧を取得できませんでした。Esc で戻って再度お試しください"
+		if focused {
+			e.message = "この接続先の一覧を取得できませんでした。Enter で再試行"
+		} else if u.requested == "" && (e.page == "names" || e.page == "marks") {
+			e.message = "一覧を取得できませんでした。Esc で戻って再度お試しください"
+		}
 	} else if u.requested == "" {
 		e.loaded = true
 		e.providers = slices.Clone(u.providers)
 	} else if len(u.catalog.Models) == 0 {
-		e.message = "この接続先のモデル一覧は取得できませんでした"
+		if focused {
+			e.message = "この接続先のモデル一覧は取得できませんでした"
+		}
 	} else {
 		for i, p := range e.providers {
 			if p.ID == u.requested {
@@ -110,9 +120,8 @@ func (e *displayDialog) accept(u displayUpdate) {
 		}
 		// Focus the first model from the chosen service. If the user moved
 		// while waiting, keep their current selection.
-		i := e.picker.Selection
-		if e.page == "names" && i < len(e.choices) && e.choices[i].fetch && e.choices[i].id == u.requested {
-			e.choices[i] = displayChoice{id: u.catalog.Models[0].ID}
+		if focused {
+			e.choices[selected] = displayChoice{id: u.catalog.Models[0].ID}
 		}
 	}
 	if e.page == "names" || e.page == "marks" {
@@ -205,7 +214,11 @@ func (e *displayDialog) drawTargets() {
 		}
 		label := row.label
 		if row.fetch {
-			label += "　·　モデル一覧を開く"
+			if e.pending[row.id] {
+				label += "　·　取得中…"
+			} else {
+				label += "　·　モデル一覧を開く"
+			}
 		} else {
 			label += "　→　" + firstNonEmpty(e.current(row.id), "標準")
 			if len(row.providers) != 0 {
@@ -215,7 +228,13 @@ func (e *displayDialog) drawTargets() {
 		p.Options = append(p.Options, SafeText(label))
 	}
 	p.move(0)
-	if e.loading {
+	e.targetHint()
+}
+
+func (e *displayDialog) targetHint() {
+	p := e.picker
+	p.Hint = ""
+	if e.pending[""] {
 		p.Hint = "モデルと接続先を読み込んでいます"
 	} else if len(p.Options) == 0 {
 		p.Hint = "表示できる項目がありません。/login で接続を追加してください"
@@ -332,7 +351,7 @@ func (e *displayDialog) choose() {
 	switch e.page {
 	case "menu":
 		e.show(displayPages[i], 0)
-		if i < 2 && !e.loaded && !e.loading && (e.config.ProviderCatalogs != nil || e.config.ModelCatalog != nil) {
+		if i < 2 && !e.loaded && (e.config.ProviderCatalogs != nil || e.config.ModelCatalog != nil) {
 			e.load("")
 		}
 	case "details":
@@ -377,7 +396,6 @@ func (e *displayDialog) choose() {
 func (e *displayDialog) key(k Key, width int, split bool, height int) bool {
 	e.message = ""
 	e.width, e.split = width, split
-	defer e.draw()
 	p := e.picker
 	switch k.Name {
 	case "cancel", "escape":
@@ -394,6 +412,12 @@ func (e *displayDialog) key(k Key, width int, split bool, height int) bool {
 			delta = -delta
 		}
 		p.move(delta)
+		if e.page == "names" || e.page == "marks" {
+			// Moving the cursor only changes the hint, not the catalog or labels.
+			p.Instructions = nil
+			e.targetHint()
+			return false
+		}
 	case "enter":
 		e.choose()
 	default:
@@ -401,11 +425,11 @@ func (e *displayDialog) key(k Key, width int, split bool, height int) bool {
 		case "name", "mark", "columns":
 			if e.page == "columns" && (k.Name == "left" || k.Name == "right") {
 				e.adjust(map[string]int{"left": -1, "right": 1}[k.Name])
-				return false
+				break
 			}
 			if strings.IndexFunc(k.Text, unicode.IsControl) >= 0 {
 				e.message = "改行や制御文字は使えません"
-				return false
+				break
 			}
 			if k.Text != "" || k.Name == "delete" || k.Name == "backspace" {
 				p.Selection = 0
@@ -425,6 +449,7 @@ func (e *displayDialog) key(k Key, width int, split bool, height int) bool {
 			}
 		}
 	}
+	e.draw()
 	return false
 }
 

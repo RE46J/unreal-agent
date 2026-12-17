@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -262,6 +263,15 @@ func TestPurposeEditorRunSaveThenExplicitApply(t *testing.T) {
 	if len(selections) != 0 {
 		t.Fatal("saving switched the main model")
 	}
+	// Return without reopening /model. The shortcut should reflect the
+	// saved effort, and focus should still be on the settings entry.
+	key("escape")
+	key("escape")
+	wait("メイン第1候補を確認・適用")
+	key("enter")
+	wait("今後の既定")
+	key("enter")
+	wait("メイン統括")
 	text("s")
 	key("down")
 	key("enter")
@@ -390,5 +400,127 @@ func TestPurposeEditorCorrectsObsoleteEffort(t *testing.T) {
 	e.adjust(row, 1)
 	if got := e.first().Effort; got != "high" {
 		t.Fatalf("sole replacement effort not applied: %s", got)
+	}
+}
+
+func TestModelProviderMenuSkipsUnusedCatalogExceptExplicitRefresh(t *testing.T) {
+	cfg, ps := editorFixture()
+	keys, out := make(chan Key, 12), &screenObserver{}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	called := make(chan string, 6)
+	go func() {
+		done <- Run(ctx, Config{Client: newFake(), ID: "s", Keys: keys, Output: out, Theme: &Theme{Plain: true},
+			ModelCatalog: func(context.Context) (modelcatalog.Catalog, error) {
+				called <- "unneeded"
+				return modelcatalog.Catalog{}, nil
+			},
+			RefreshModelCatalog: func(context.Context) (modelcatalog.Catalog, error) {
+				called <- "refresh"
+				return modelcatalog.Catalog{}, nil
+			},
+			ProviderCatalogs: func(context.Context) ([]modelcatalog.Provider, error) { called <- "providers"; return ps, nil },
+			PurposeSettings: func(context.Context, string, bool, *orchestration.Config) (orchestration.Settings, error) {
+				return cfg, nil
+			},
+		})
+	}()
+	wait := func(msg string) { t.Helper(); waitFor(t, func() bool { return strings.Contains(out.text(), msg) }) }
+	wait("入力待ち")
+	keys <- Key{Text: "/model"}
+	keys <- Key{Name: "enter"}
+	wait("オーケストレーション設定")
+	if got := <-called; got != "providers" {
+		t.Fatal("first request", got)
+	}
+	keys <- Key{Name: "escape"}
+	waitFor(t, func() bool { return !strings.Contains(out.text(), "オーケストレーション設定") })
+	keys <- Key{Text: "/model refresh"}
+	keys <- Key{Name: "enter"}
+	wait("オーケストレーション設定")
+	if len(called) != 2 || <-called != "refresh" || <-called != "providers" {
+		t.Fatal("refresh must rediscover before listing providers")
+	}
+	keys <- Key{Name: "detach"}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPurposeSaveShortcutPreservesProvidersActionsAndDefaults(t *testing.T) {
+	cfg, ps := editorFixture()
+	s := Snapshot{Selection: &sessionstore.RuntimeSelection{Provider: "openai-codex", Model: "m0", Effort: "low", Revision: 2},
+		PendingSelection: &sessionstore.RuntimeSelection{Provider: "openai-codex", Model: "m1", Effort: "low", Revision: 3}}
+	cfg.Config.Purposes[0].Candidates = []orchestration.Choice{{Provider: "openai-codex", Model: "m0", Effort: "low"}}
+	c := Config{
+		PurposeSettings: func(context.Context, string, bool, *orchestration.Config) (orchestration.Settings, error) {
+			return cfg, nil
+		},
+		SelectModel: func(context.Context, string, uint64, sessionstore.RuntimeSelection) error {
+			t.Fatal("implicit switch")
+			return nil
+		},
+		RefreshModelCatalog: func(context.Context) (modelcatalog.Catalog, error) {
+			t.Fatal("implicit refresh")
+			return modelcatalog.Catalog{}, nil
+		},
+		ModelVersions: func(context.Context, string) (string, string, string, error) {
+			t.Fatal("implicit version change")
+			return "", "", "", nil
+		},
+	}
+	back := providerPicker(purposeMenu(t.Context(), c, s, ps), s.Selection)
+	back.withProviderActions(c)
+	back.Revision = s.PendingSelection.Revision
+	back.Selection = len(ps)
+	back.Offset = 2
+	e := newPurposeEditor(t.Context(), c, back, s, nil)
+	defer e.cancel()
+	save := func(model string, defaults bool) {
+		saved := cfg
+		saved.Config = cfg.Config.Clone()
+		saved.Config.Purposes[0].Candidates[0].Model = model
+		e.defaults = defaults
+		e.accept(purposeUpdate{settings: saved, save: true})
+	}
+	save("m1", true)
+	if got := e.returnPicker(c, s); got != back {
+		t.Fatal("future defaults changed session shortcut")
+	}
+	save("m2", false)
+	save("m1", true)
+	p := e.returnPicker(c, s)
+	if p.Revision != 3 || p.Offset != 2 || p.Selection != len(ps) || p.Providers[len(ps)].ID != purposeMenuID || len(p.Providers) != len(ps)+2 || !strings.Contains(p.Options[len(ps)+1], "m2") {
+		t.Fatal(p)
+	}
+	save("m1", false)
+	p = e.returnPicker(c, s)
+	if len(p.Providers) != len(ps)+1 || p.versionIndex != len(ps)+2 || p.Options[p.versionIndex] != modelVersionsLabel || p.Options[len(ps)+1] != "接続先を再検出" {
+		t.Fatal("stale shortcut or broken action indices", p)
+	}
+	for i, provider := range ps {
+		if p.Providers[i].ID != provider.ID || p.Options[i] != back.Options[i] {
+			t.Fatal("lost provider", i)
+		}
+	}
+}
+
+func TestPurposeModelMoveMatchesFullRedraw(t *testing.T) {
+	e := newEditorFixture(t)
+	e.role().Candidates = []orchestration.Choice{
+		{Provider: "openai-codex", Model: "m0", Effort: "high"},
+		{Provider: "claude-code", Model: "m1", Effort: "low", AllowFallback: true},
+		{Provider: "missing", Model: "offline"},
+	}
+	e.key(Key{Name: "enter"}, 11)
+	for _, k := range []string{"down", "up", "pagedown", "tab", "end", "home", "pageup"} {
+		e.key(Key{Name: k}, 11)
+		p := e.picker
+		options, footer, hint, selection := slices.Clone(p.Options), slices.Clone(p.Footer), p.Hint, p.Selection
+		e.redraw()
+		if !slices.Equal(options, p.Options) || !slices.Equal(footer, p.Footer) || hint != p.Hint || selection != p.Selection {
+			t.Fatalf("%s differs after full redraw, focus %d → %d", k, selection, p.Selection)
+		}
 	}
 }

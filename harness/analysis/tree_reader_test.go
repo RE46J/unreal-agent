@@ -304,3 +304,76 @@ func TestTreeReaderReadsSiblingsTogetherAndReusesUnchangedChildren(t *testing.T)
 	equal(changed, read(NewTreeReader(dir)))
 	equal(changed, read(reader))
 }
+
+func TestAnalysisScreenSnapshotIsolationAndRefresh(t *testing.T) {
+	dir := t.TempDir()
+	store, err := localfile.New(dir)
+	checkTreeReaderFixture(t, err)
+	root, err := store.Create(t.Context(), "main")
+	checkTreeReaderFixture(t, err)
+	_, err = store.Create(t.Context(), "other")
+	checkTreeReaderFixture(t, err)
+	cfg := treeReaderConfig(t, dir, "main", "start")
+	treeReaderStart(t, store, cfg)
+	treeReaderCreateChild(t, store, cfg.ChildID, cfg)
+	treeReaderResponse(t, store, "main", "first", "", "openai-codex", "gpt-6.2-sol", 10, 3)
+	at := root.Session.CreatedAt.Add(time.Hour)
+	rows := []viewer.Row{{ID: cfg.ChildID, Runtime: viewer.RuntimeRunning, LastActivityAt: at}}
+	reader := NewTreeReader(dir)
+	read := func(id session.ID, view viewer.AnalysisView) TreeData {
+		t.Helper()
+		got, err := reader.ReadScreen(t.Context(), id, at, rows, nil, view)
+		checkTreeReaderFixture(t, err)
+		return got
+	}
+	full, err := reader.Read(t.Context(), "main", at, rows, nil)
+	checkTreeReaderFixture(t, err)
+	var first *screenSnapshot
+	for _, name := range Views {
+		if name == "Export" {
+			continue
+		}
+		for _, raw := range []bool{false, true} {
+			if raw && name != "Time" {
+				continue
+			}
+			view := viewer.AnalysisView{View: name, Raw: raw, Snapshot: true}
+			got := read("main", view)
+			if !reflect.DeepEqual(full.Screen(view), got) {
+				t.Fatalf("projection changed for %+v", view)
+			}
+			if first == nil {
+				first = reader.sheet
+			}
+			if reader.sheet != first || first == nil {
+				t.Fatal("did not share observation", name)
+			}
+		}
+	}
+	if len(first.data.Report.Tree.Sessions) != 0 || len(first.data.Report.Activities) != 0 {
+		t.Fatal("export details retained")
+	}
+	treeReaderResponse(t, store, "main", "second", "first", "openai-codex", "gpt-6.2-sol", 20, 4)
+	view := viewer.AnalysisView{View: "Turns", Snapshot: true}
+	if len(read("main", view).Report.Turns) != 1 {
+		t.Fatal("mixed observation times")
+	}
+	export, err := reader.ReadExport(t.Context(), "main", at, rows, nil)
+	checkTreeReaderFixture(t, err)
+	if len(export.Report.Turns) != 2 || len(export.Report.Tree.Sessions) != 2 {
+		t.Fatal("export used cached sheet")
+	}
+	at = at.Add(time.Second)
+	if len(read("main", view).Report.Turns) != 2 || reader.sheet == first {
+		t.Fatal("new observation missed append")
+	}
+	newer := reader.sheet
+	rows[0].LastActivityAt = at
+	got := read("main", viewer.AnalysisView{View: "Agents", Snapshot: true})
+	if reader.sheet == newer || !got.Report.Dashboard.Children[0].LastActivity.Equal(at) {
+		t.Fatal("live hint lost")
+	}
+	if read("other", view).Report.Session != "other" {
+		t.Fatal("shared across owners")
+	}
+}

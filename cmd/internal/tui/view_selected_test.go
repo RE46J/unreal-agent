@@ -2,10 +2,38 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 )
+
+func TestViewChangesSerializeAndKeepFinalChoice(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var writes []string
+		out, key := commandSession(t, Config{Client: newFake(), InitialView: ViewChat, SaveView: func(_ context.Context, v string) error {
+			writes = append(writes, v)
+			if len(writes) == 1 {
+				<-release
+				return nil
+			}
+			return errors.New("write failed")
+		}})
+		for _, cmd := range []string{"/view orchestration", "/view chat", "/view split"} {
+			key(Key{Text: cmd}, Key{Name: "enter"})
+		}
+		if len(writes) != 1 {
+			t.Fatalf("concurrent save %v", writes)
+		}
+		close(release)
+		synctest.Wait()
+		if strings.Join(writes, ",") != "orchestration,split" || !strings.Contains(out.text(), "保存できません") {
+			t.Errorf("writes=%q %s", writes, out.text())
+		}
+	})
+}
 
 // The terminal starts in the saved view and reports only the views the person
 // chooses, never the Chat fallback it reports to the observer on exit.
@@ -19,10 +47,11 @@ func TestViewSelectionStartsSavedAndReportsChoices(t *testing.T) {
 	go func() {
 		done <- Run(ctx, Config{Client: f, ID: "s", Keys: keys, Output: out, Theme: &Theme{Plain: true}, Size: func() (int, int) { return 160, 40 },
 			InitialView: ViewChat,
-			ViewSelected: func(v ViewMode) {
+			SaveView: func(_ context.Context, v string) error {
 				mu.Lock()
 				defer mu.Unlock()
-				chosen = append(chosen, v)
+				chosen = append(chosen, ViewMode(v))
+				return nil
 			},
 		})
 	}()

@@ -17,8 +17,7 @@ type Picker struct {
 	versionIndex        int
 	localModels         bool
 	Matrix              *purposeMatrix
-	PermissionRevision  uint64
-	PermissionOperation string
+	permissionSelection *permissionSelection
 	Instructions        []string
 	Footer              []string // secondary notes below the options
 	Commands            []string // a command picker's full command per option
@@ -314,7 +313,7 @@ func pickerOptions(p *Picker, u UIState, l layout, budget int) ([]line, int) {
 		}
 		rows = append(rows, l.gutter("", mark, pickerText(p, label, st, l.text)))
 	}
-	if (end < len(p.Options) || p.Kind == "copy" && p.CopyOlder) && len(rows) < budget {
+	if (end < len(p.Options) || p.CopyOlder) && len(rows) < budget {
 		rows = append(rows, l.gutter("", "", textLine(u.Theme.symbol("↓", "v")+" more", meta)))
 	}
 	for _, note := range p.Footer {

@@ -129,8 +129,12 @@ func (t *Tree) SubscriptionObservations() llm.SubscriptionObservations {
 // Report projects the same root prefix as the tree. Canonical child usage and
 // results, including archived children, need no separate transcript reads.
 func (t *Tree) Report(now time.Time, rows []viewer.Row) Report {
+	return t.report(now, rows, false)
+}
+
+func (t *Tree) report(now time.Time, rows []viewer.Row, screen bool) Report {
 	root := t.nodes[0]
-	tree := t.Snapshot(nil)
+	tree := t.snapshot(nil, screen)
 	live := make(map[session.ID]viewer.Row, len(rows))
 	for _, row := range rows {
 		live[row.ID] = row
@@ -182,11 +186,18 @@ func interval(start, end time.Time, source string) Metric {
 }
 
 func (t *Tree) Snapshot(root *Accumulator) *TreeReport {
+	return t.snapshot(root, false)
+}
+
+func (t *Tree) snapshot(root *Accumulator, screen bool) *TreeReport {
 	r := &TreeReport{Version: 1, ObservedAt: t.observedAt, Partial: t.partial, PriceTable: PriceTableSource}
 	metrics := map[session.ID]*sessionMetrics{}
 	routing := routingCounts{}
 	for _, n := range t.nodes {
 		metrics[n.sessionID()] = n.metrics()
+		if screen {
+			continue
+		}
 		if root != nil && root.id == n.sessionID() {
 			routing.merge(root.routing())
 		} else {
@@ -199,9 +210,13 @@ func (t *Tree) Snapshot(root *Accumulator) *TreeReport {
 	for _, n := range t.nodes {
 		r.Sessions = append(r.Sessions, n.sessionMetric(metrics[n.sessionID()], metrics[n.parent]))
 	}
-	r.buildTasks()
-	r.aggregate()
-	r.Routing = routing.sorted()
+	// Per-task, routing and pricing tables are export-only. In particular,
+	// matching repeated worker titles can be quadratic in a long session.
+	if !screen {
+		r.buildTasks()
+		r.aggregate()
+		r.Routing = routing.sorted()
+	}
 	r.ContextMeasurements = t.contextReport(root, r.Sessions)
 	r.Work = projectWork(t, r)
 	r.Orchestration = t.accounting(r, root)
