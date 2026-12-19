@@ -271,6 +271,9 @@ func (o *contextObserver) hostRecord(seq sessionstore.Sequence, r sessionstore.H
 		if json.Unmarshal(r.Configuration, &lineage) == nil && string(lineage.ChildID) == o.id() {
 			o.facts.Parent = lineage.ParentID
 			o.facts.ParentHandle = string(lineage.OperationID)
+			if o.analysis == nil && lineage.ParentID != "" {
+				o.add(contextstate.SessionChanged, "parent", contextstate.Session{Parent: string(lineage.ParentID)})
+			}
 		}
 	case sessionstore.HostActivity:
 		if a := r.Activity; a != nil {

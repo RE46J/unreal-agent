@@ -210,3 +210,109 @@ func TestReopenSeparatesMachineCheckAndAcceptance(t *testing.T) {
 		t.Fatalf("inherited stale acceptance %+v", next)
 	}
 }
+
+func TestRenderWindowCompactsPermissionRoutedEvents(t *testing.T) {
+	at := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	state := State{
+		Requests: Entries[Request]{Current: map[string]Request{
+			"active": {Origin: HumanInput, Status: RequestActive, Locator: record.Input("events", 1, record.UserMessage)},
+		}},
+		RecentEvents: []RecentEvent{{Kind: "user_message", FirstLine: "do the work", After: 2, TS: at, Locator: record.Item("events", 2)}},
+	}
+	for i := range 50 {
+		state.RecentEvents = append(state.RecentEvents, RecentEvent{
+			Kind: "permission_routed", FirstLine: "Bash", Handle: "child-1", RuleID: "A1",
+			After: uint64(3 + i), TS: at.Add(time.Duration(i) * time.Second), Locator: record.Item("events", uint64(3+i)),
+		})
+	}
+	state.RecentEvents = append(state.RecentEvents,
+		RecentEvent{Kind: "permission_routed", FirstLine: "Grep", Handle: "child-1", RuleID: "A1", After: 60, TS: at, Locator: record.Item("events", 60)},
+		RecentEvent{Kind: "permission_routed", FirstLine: "Bash", Handle: "child-1", RuleID: "A2", After: 61, TS: at, Locator: record.Item("events", 61)},
+		RecentEvent{Kind: "child_ready", FirstLine: "ready", After: 62, TS: at, Locator: record.Item("events", 62)},
+	)
+	kinds := func(events []RecentEvent) []string {
+		result := make([]string, len(events))
+		for i, ev := range events {
+			result[i] = fmt.Sprintf("%s:%s:%s:%s:%s", ev.Kind, ev.FirstLine, ev.Handle, ev.RuleID, ev.Locator)
+		}
+		return result
+	}
+	compacted := []string{
+		"user_message:do the work:::rec:events/2",
+		"permission_routed:Bash:child-1:A1:rec:events/52",
+		"permission_routed:Grep:child-1:A1:rec:events/60",
+		"permission_routed:Bash:child-1:A2:rec:events/61",
+		"child_ready:ready:::rec:events/62",
+	}
+	for _, tc := range []struct {
+		name string
+		got  State
+		want []string
+	}{
+		{name: "window limit", got: state.RenderWindow(20), want: compacted},
+		{name: "window since active request", got: state.RenderWindow(0), want: compacted},
+		{name: "show since active request", got: state.Render(0), want: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for i := range tc.got.RecentEvents {
+				if tc.got.RecentEvents[i].After != 0 {
+					t.Fatal("rendered event kept its replay sequence")
+				}
+			}
+			if tc.want == nil {
+				if len(tc.got.RecentEvents) != len(state.RecentEvents) {
+					t.Fatalf("StateShow compacted events: kept %d, want %d", len(tc.got.RecentEvents), len(state.RecentEvents))
+				}
+				return
+			}
+			if got := kinds(tc.got.RecentEvents); !slices.Equal(got, tc.want) {
+				t.Fatalf("events = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if got := kinds(state.Render(20).RecentEvents); !slices.Equal(got, kinds(state.RecentEvents[len(state.RecentEvents)-20:])) {
+		t.Fatalf("StateShow limit changed: %v", got)
+	}
+}
+
+func TestChildSessionKeepsSelfArtifactsAcrossBoundary(t *testing.T) {
+	at := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	run := func(parent string) Projection {
+		t.Helper()
+		var p Projection
+		apply := func(seq int, kind EventKind, v any) {
+			t.Helper()
+			if err := p.Apply(fixtureEvent(t, seq, kind, v)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		apply(1, SessionChanged, Session{ID: "events", Parent: parent})
+		apply(2, ArtifactChanged, Artifact{Path: "self.md", LastWriter: "self", After: 2, TS: at, Locator: record.Item("events", 2)})
+		apply(3, BoundaryObserved, Boundary{Locator: record.Item("events", 3), TS: at.Add(time.Second)})
+		apply(4, WindowRebuilt, Boundary{Locator: record.Item("events", 4), TS: at.Add(2 * time.Second)})
+		// Later fields from another Session update still keep Parent.
+		apply(5, SessionChanged, Session{ID: "events", Model: "fixture"})
+		return p
+	}
+
+	child := run("parent")
+	if child.State.Session.Parent != "parent" || child.State.Session.ID != "events" || child.State.Session.Model != "fixture" {
+		t.Fatalf("SessionChanged lost parent or existing fields: %+v", child.State.Session)
+	}
+	if child.State.Artifacts.Current["self.md"].Path != "self.md" || child.State.Artifacts.Processed.Count != 0 {
+		t.Fatalf("child self artifact settled across boundary: %+v", child.State.Artifacts)
+	}
+	for name, rendered := range map[string]State{"render": child.State.Render(0), "window": child.State.RenderWindow(0)} {
+		if rendered.Session.Parent != "parent" || rendered.Artifacts.Current["self.md"].Path != "self.md" || rendered.Artifacts.Processed.Count != 0 {
+			t.Fatalf("%s lost child parent or self artifact: %+v", name, rendered.Artifacts)
+		}
+	}
+
+	interactive := run("")
+	if interactive.State.Session.Parent != "" || len(interactive.State.Artifacts.Current) != 0 || interactive.State.Artifacts.Processed.Count != 1 {
+		t.Fatalf("interactive self artifact was not settled: %+v", interactive.State.Artifacts)
+	}
+	if rendered := interactive.State.Render(0); len(rendered.Artifacts.Current) != 0 || rendered.Artifacts.Processed.Count != 1 {
+		t.Fatalf("interactive render kept settled self artifact: %+v", rendered.Artifacts)
+	}
+}

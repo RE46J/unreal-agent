@@ -388,3 +388,48 @@ func mustContextJSON(t *testing.T, value any) []byte {
 	mustCheckpoint(t, err)
 	return raw
 }
+
+func TestChildSessionParentAndSelfArtifactsSurviveWindowBoundary(t *testing.T) {
+	ctx := t.Context()
+	store, parent, _ := newRestoreFixture(t)
+	child := identity.ChildID(parent, "child-op")
+	cfg := mustContextJSON(t, struct {
+		ParentID, ChildID session.ID
+		OperationID       operation.ID
+	}{parent, child, "child-op"})
+	_, err := store.CreateWithHostRecords(ctx, child, sessionstore.HostRecord{Version: 1, Kind: "configuration", Configuration: cfg})
+	mustCheckpoint(t, err)
+	op, job := contextJob(t, store, child, "write", "write", "native_file", map[string]string{"action": "write", "path": "artifact.md"})
+	step, err := operation.UpdateRemoteJob(op, job, operation.StatusAwaiting)
+	mustCheckpoint(t, err)
+	_, err = store.SaveOperationRecorded(ctx, child, *step.Operation)
+	mustCheckpoint(t, err)
+	job.Handle = []byte(`{"mutation":{"targets":[{"path":"artifact.md","code":"applied"}]}}`)
+	step, err = operation.UpdateRemoteJob(op, job, operation.StatusCompleted)
+	mustCheckpoint(t, err)
+	write, err := store.SaveOperationRecorded(ctx, child, *step.Operation)
+	mustCheckpoint(t, err)
+	mustCheckpoint(t, store.AppendHostRecord(ctx, child, sessionstore.HostRecord{Version: 1, Kind: sessionstore.HostContext,
+		Context: &sessionstore.ContextRecord{Kind: sessionstore.ContextWindowBoundary, Window: &sessionstore.WindowBoundary{AfterTokens: 50}}}))
+	current, err := store.ContextState(ctx, child)
+	mustCheckpoint(t, err)
+	if current.Session.Parent != string(parent) {
+		t.Fatalf("live Session.Parent = %q, want %q", current.Session.Parent, parent)
+	}
+	if got := current.Artifacts.Current["artifact.md"]; got.LastWriter != "self" || got.Locator != write {
+		t.Fatalf("live self artifact settled across boundary: %+v", current.Artifacts)
+	}
+	reopened, err := New(store.directory)
+	mustCheckpoint(t, err)
+	replayed, err := reopened.ContextState(ctx, child)
+	mustCheckpoint(t, err)
+	if replayed.Session.Parent != string(parent) || replayed.Artifacts.Current["artifact.md"].Locator != write {
+		t.Fatalf("replayed state lost parent or self artifact: parent=%q artifacts=%+v", replayed.Session.Parent, replayed.Artifacts)
+	}
+	if want, got := mustContextJSON(t, current), mustContextJSON(t, replayed); !bytes.Equal(want, got) {
+		t.Fatalf("live and replayed child state differ\nlive: %s\nreplay: %s", want, got)
+	}
+	if rendered := replayed.Render(0); rendered.Session.Parent != string(parent) || rendered.Artifacts.Current["artifact.md"].Locator != write {
+		t.Fatalf("rendered child state lost parent or self artifact: %+v", rendered)
+	}
+}

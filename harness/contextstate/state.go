@@ -75,6 +75,7 @@ type Entries[T any] struct {
 type Session struct {
 	Evidence
 	ID             string    `json:"id,omitempty"`
+	Parent         string    `json:"parent,omitempty"`
 	Started        time.Time `json:"started,omitzero"`
 	PermissionMode string    `json:"permission_mode,omitempty"`
 	Provider       string    `json:"provider,omitempty"`

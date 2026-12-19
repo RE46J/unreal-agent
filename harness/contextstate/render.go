@@ -59,6 +59,9 @@ func (s State) activeArtifact(v Artifact) bool {
 		v.SelfWrite = &position{After: v.After, TS: v.TS}
 	}
 	if v.SelfWrite != nil {
+		if s.Session.Parent != "" {
+			return true
+		}
 		boundary := s.Metrics.LastBoundary
 		if boundary == nil || v.SelfWrite.since(position{After: itemSequence(boundary.Locator), TS: boundary.TS}) {
 			return true
@@ -76,6 +79,10 @@ func (s State) activeArtifact(v Artifact) bool {
 // Render projects the current state for StateShow. The replay state still
 // holds the evidence and lets an explicit review or answer link an older record.
 func (s State) Render(recentLimit int) State {
+	return s.render(recentLimit, false)
+}
+
+func (s State) render(recentLimit int, compactPermissions bool) State {
 	start, active := s.activeRequest()
 	s.Children.Current = maps.Clone(s.Children.Current)
 	s.Children.ByEnding = slices.Clone(s.Children.ByEnding)
@@ -126,7 +133,11 @@ func (s State) Render(recentLimit int) State {
 
 	var recent []RecentEvent
 	if recentLimit > 0 {
-		recent = slices.Clone(s.RecentEvents[max(0, len(s.RecentEvents)-recentLimit):])
+		events := s.RecentEvents
+		if compactPermissions {
+			events = compactPermissionRouted(events)
+		}
+		recent = slices.Clone(events[max(0, len(events)-recentLimit):])
 	} else {
 		if boundary := s.Metrics.LastBoundary; boundary != nil {
 			start = position{After: itemSequence(boundary.Locator), TS: boundary.TS}
@@ -142,6 +153,9 @@ func (s State) Render(recentLimit int) State {
 					recent = append(recent, event)
 				}
 			}
+		}
+		if compactPermissions {
+			recent = compactPermissionRouted(recent)
 		}
 	}
 	for i := range recent {
@@ -160,9 +174,35 @@ func (s State) Render(recentLimit int) State {
 	return s
 }
 
+// compactPermissionRouted keeps only the latest automatic permission event per
+// tool, handle and rule. Model-facing L2 uses it so routine permissions do not
+// crowd out other recent events.
+func compactPermissionRouted(events []RecentEvent) []RecentEvent {
+	type key struct{ line, handle, rule string }
+	latest := make(map[key]int)
+	for i, ev := range events {
+		if ev.Kind == "permission_routed" {
+			latest[key{ev.FirstLine, ev.Handle, ev.RuleID}] = i
+		}
+	}
+	if len(latest) == 0 {
+		return events
+	}
+	result := make([]RecentEvent, 0, len(events))
+	for i, ev := range events {
+		if ev.Kind == "permission_routed" {
+			if latest[key{ev.FirstLine, ev.Handle, ev.RuleID}] != i {
+				continue
+			}
+		}
+		result = append(result, ev)
+	}
+	return result
+}
+
 // RenderWindow adds historical report rows for the model's L2 selection.
 func (s State) RenderWindow(recentLimit int) State {
-	window := s.Render(recentLimit)
+	window := s.render(recentLimit, true)
 	// Add rows after rendering so they don't make historical artifacts current.
 	for handle, child := range s.Children.Current {
 		if _, kept := window.Children.Current[handle]; !kept {

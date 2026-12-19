@@ -65,7 +65,36 @@ func (p *Projection) apply(e Event) error {
 	case SessionChanged:
 		return applyValue(e, func(v Session) {
 			v.Evidence = e.evidence(v.Evidence)
-			s.Session = v
+			merged := s.Session
+			if v.ID != "" {
+				merged.ID = v.ID
+			}
+			if v.Parent != "" {
+				merged.Parent = v.Parent
+			}
+			if !v.Started.IsZero() {
+				merged.Started = v.Started
+			}
+			if v.PermissionMode != "" {
+				merged.PermissionMode = v.PermissionMode
+			}
+			if v.Provider != "" {
+				merged.Provider = v.Provider
+			}
+			if v.Model != "" {
+				merged.Model = v.Model
+			}
+			if v.Effort != "" {
+				merged.Effort = v.Effort
+			}
+			if v.Directory != "" {
+				merged.Directory = v.Directory
+			}
+			if v.RepositoryHEAD != "" {
+				merged.RepositoryHEAD = v.RepositoryHEAD
+			}
+			merged.Evidence = v.Evidence
+			s.Session = merged
 		})
 	case RequestChanged:
 		return applyValue(e, func(v Request) { s.updateRequest(e, v) })
