@@ -75,8 +75,6 @@ type builder struct {
 	filteredOutput            bool
 	filteredScopes            bool
 	derived                   map[string][]llm.Item
-	reads                     visibleReads
-	readCalls                 map[string][32]byte
 	estimate                  derivedEstimate
 	portableBefore            string
 	outputLimits              map[string]int
@@ -270,7 +268,7 @@ func (current *builder) SetModel(model llm.Model) {
 	if current.engine != nil && current.request.Model.ID != "" && current.request.Model.ID != model.ID && current.lastUnit != "" {
 		current.pendingRuntime = &sessionstore.ContextRecord{Kind: "runtime", Through: current.lastUnit, Provider: current.provider, Model: model.ID}
 		current.portableBefore = current.lastUnit
-		current.forgetProjection()
+		clear(current.derived)
 		current.estimate = derivedEstimate{}
 	}
 	current.request.Model = model
@@ -283,7 +281,7 @@ func (current *builder) SetRuntimeProvider(id string) {
 	if current.engine != nil && current.provider != "" && current.provider != id && current.lastUnit != "" {
 		current.pendingRuntime = &sessionstore.ContextRecord{Kind: "runtime", Through: current.lastUnit, Provider: id, Model: current.request.Model.ID}
 		current.portableBefore = current.lastUnit
-		current.forgetProjection()
+		clear(current.derived)
 		current.estimate = derivedEstimate{}
 	}
 	current.provider = id

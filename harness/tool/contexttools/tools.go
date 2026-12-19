@@ -13,7 +13,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/tool"
 )
 
-const Guidance = "Use current state and evidence already in this window first. For missing details use StateShow by section, targeted RecordFind or a RecordShow range. Recheck changed facts. Distinguish a child report from a user instruction to stop. Keep the source and release condition of a wait. Record your explicit decisions, plans, user rules, and child reviews with the State tools. Start a question to the user with " + contextstate.QuestionMarker + ". Use StateAnswer to link the open question to the user message that answers it."
+const Guidance = "Use StateShow for current Session state and RecordShow or RecordFind for canonical evidence. Recheck changed facts. Distinguish a child report from a user instruction to stop. Keep the source and release condition of a wait. Record your explicit decisions, plans, user rules, and child reviews with the State tools. Start a question to the user with " + contextstate.QuestionMarker + ". Use StateAnswer to link the open question to the user message that answers it."
 
 func Extensions(disallowed []string) []tool.Extension {
 	str := map[string]any{"type": "string"}

@@ -13,9 +13,18 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 )
 
-// OpenAI reads only model IDs from the selected API endpoint. /models does not
-// advertise reasoning levels. These are operator choices, sent unchanged to
-// the API, which decides whether the selected model accepts them.
+// OpenAIModel keeps the provider default until the operator explicitly selects
+// an effort. The Responses API decides which levels the model accepts. Our
+// Chat Completions adapter cannot send an effort.
+func OpenAIModel(id string, responses bool) Model {
+	m := Model{ID: id, Name: id, EffortUnknown: !responses}
+	if responses {
+		m.Efforts = []llm.ReasoningEffort{"", llm.ReasoningEffortLow, llm.ReasoningEffortMedium, llm.ReasoningEffortHigh, llm.ReasoningEffortXHigh, llm.ReasoningEffortMax}
+	}
+	return m
+}
+
+// OpenAI reads only model IDs from the selected API endpoint.
 func OpenAI(ctx context.Context, endpoint string, key credential.Secret, client *http.Client) (Catalog, error) {
 	fail := func() (Catalog, error) { return Catalog{}, errors.New("OpenAI API model catalog unavailable") }
 	if key.Reveal() == "" {
@@ -60,7 +69,7 @@ func OpenAI(ctx context.Context, endpoint string, key credential.Secret, client 
 			continue
 		}
 		seen[row.ID] = true
-		c.Models = append(c.Models, Model{ID: row.ID, Name: row.ID, Efforts: []llm.ReasoningEffort{"", llm.ReasoningEffortLow, llm.ReasoningEffortMedium, llm.ReasoningEffortHigh, llm.ReasoningEffortXHigh, llm.ReasoningEffortMax}})
+		c.Models = append(c.Models, OpenAIModel(row.ID, true))
 	}
 	slices.SortFunc(c.Models, func(a, b Model) int { return strings.Compare(a.ID, b.ID) })
 	if len(c.Models) == 0 {

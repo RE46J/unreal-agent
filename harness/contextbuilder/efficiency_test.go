@@ -17,50 +17,70 @@ import (
 	"time"
 )
 
-func TestRepeatedPageUsesOnlyVisibleSuccessfulEvidence(t *testing.T) {
-	f := newContextFixture(t, "openai-codex", contextengine.Config{})
-	f.b.SetWindowSource("fixture", nil)
-	f.user(t, "start", "Review the evidence.")
-	page := strings.Repeat("a full page of evidence ", 300)
-	add := func(id, name, args, text string, status operation.Status) {
-		tid := session.TurnID(id)
-		f.item(t, sessionstore.ItemTurn, session.Turn{ID: tid, Type: session.TurnRegular})
-		f.item(t, sessionstore.ItemModelResponse, sessionstore.ModelResponse{TurnID: tid, Response: llm.Response{Output: []llm.Item{fixtureCall(id, name, args)}}})
-		f.sequence++
-		f.b.SetHistoryItem(sessionstore.Item{Sequence: f.sequence, Kind: sessionstore.ItemToolCallStatus, Data: sessionstore.ToolCallStatus{TurnID: tid, CallID: id, Operations: []operation.Operation{{Status: status}}}})
-		f.b.AddToolResult(id, []llm.ToolResultOutput{{Kind: llm.ToolResultText, Value: text}}, false)
-	}
-	args := "{\"locator\":\"rec:fixture/1\"}"
-	add("a", "RecordShow", args, page, operation.StatusCompleted)
-	cut := f.b.lastUnit
-	before := f.b.estimateRequest()
-	add("b", "RecordShow", args, page, operation.StatusCompleted)
-	if growth := f.b.estimateRequest() - before; growth > 250 {
-		t.Fatalf("duplicate page added %d tokens", growth)
-	}
-	add("c", "RecordShow", args, page+"changed", operation.StatusCompleted)
-	add("d", "RecordShow", args, page, operation.StatusFailed)
-	add("e", "read", args, page, operation.StatusCompleted)
-	add("f", "RecordShow", "{}", page, operation.StatusCompleted)
-	check := func(ref string) {
-		t.Helper()
-		got := map[string]string{}
-		for _, v := range f.b.deriveItems() {
-			if r, ok := v.Data.(llm.ToolResult); ok {
-				got[r.CallID] = r.Output[0].Value
+func TestRepeatedReadKeepsFullPage(t *testing.T) {
+	for _, tc := range []struct {
+		name, args string
+	}{
+		{name: "RecordShow", args: `{"locator":"rec:fixture/1"}`},
+		{name: "RecordFind", args: `{"text":"evidence"}`},
+	} {
+		for _, rebuild := range []bool{false, true} {
+			mode := "derive"
+			if rebuild {
+				mode = "rebuild"
 			}
-		}
-		if !strings.Contains(got["b"], ref) || got["c"] != page+"changed" || got["d"] != page || got["e"] != page || got["f"] != page {
-			t.Fatalf("incorrect page projection: %d receipts, second %d bytes, expected %d", len(got), len(got["b"]), len(ref))
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				f := newContextFixture(t, "openai-codex", contextengine.Config{
+					WindowThresholdTokens: 10_000, L2TargetTokens: 1_000, InputBudget: 50_000,
+				})
+				f.b.SetWindowSource("fixture", nil)
+				if rebuild {
+					f.turn(t, "old", "Earlier work", strings.Repeat("old work ", 5_000))
+				}
+				f.user(t, "start", "Review the evidence.")
+				page := strings.Repeat("a full page of evidence ", 100)
+				add := func(id string) {
+					t.Helper()
+					tid := session.TurnID(id)
+					f.item(t, sessionstore.ItemTurn, session.Turn{ID: tid, Type: session.TurnRegular})
+					f.item(t, sessionstore.ItemModelResponse, sessionstore.ModelResponse{TurnID: tid, Response: llm.Response{Output: []llm.Item{fixtureCall(id, tc.name, tc.args)}}})
+					f.sequence++
+					f.b.SetHistoryItem(sessionstore.Item{Sequence: f.sequence, Kind: sessionstore.ItemToolCallStatus, Data: sessionstore.ToolCallStatus{TurnID: tid, CallID: id, Operations: []operation.Operation{{Status: operation.StatusCompleted}}}})
+					f.b.AddTypedToolResult(llm.ToolResult{CallID: id, State: llm.ToolResultSucceeded, Output: []llm.ToolResultOutput{{Kind: llm.ToolResultText, Value: page}}}, false)
+				}
+				add("first")
+				add("second")
+				items := f.b.deriveItems()
+				if rebuild {
+					var records []sessionstore.ContextRecord
+					if err := f.b.PrepareContext(t.Context(), windowRecorder(t, f, &records), false); err != nil {
+						t.Fatal(err)
+					}
+					if len(records) != 1 || records[0].Kind != sessionstore.ContextWindowBoundary || !slices.Contains(records[0].Window.Causes, "threshold") {
+						t.Fatalf("expected a threshold-triggered window rebuild, got %+v", records)
+					}
+					built, err := f.b.Build()
+					if err != nil {
+						t.Fatal(err)
+					}
+					items = built.Request.Input
+				}
+				got := map[string][]string{}
+				for _, item := range items {
+					if result, ok := item.Data.(llm.ToolResult); ok {
+						for _, output := range result.Output {
+							got[result.CallID] = append(got[result.CallID], output.Value)
+						}
+					}
+				}
+				for _, id := range []string{"first", "second"} {
+					if len(got[id]) != 1 || got[id][0] != page || strings.Contains(strings.Join(got[id], ""), "Identical page already") {
+						t.Errorf("%s %s: receipt %s does not retain its full page: %q", tc.name, mode, id, got[id])
+					}
+				}
+			})
 		}
 	}
-	check("First receipt: rec:fixture/4")
-	if u, _ := f.b.engine.ResolveUnit(cut); u.Item.Data.(llm.ToolResult).Output[0].Value != page {
-		t.Fatal("canonical evidence changed")
-	}
-	f.b.forgetProjection()
-	f.b.window.through = cut
-	check(page)
 }
 
 func TestCompactWindowRetainsUnreadAndIndexedSettledChildren(t *testing.T) {

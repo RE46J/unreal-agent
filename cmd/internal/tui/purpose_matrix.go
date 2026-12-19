@@ -147,6 +147,9 @@ func (c matrixCell) labelFor(u UIState, width int) string {
 		mark = "! " + mark
 	}
 	mode := " " + choiceMode(v)
+	if suffix := compatibleEffortSuffix(v.Provider, v.Effort); suffix != "" && u.displayNames[v.Model] != "" && !v.Fast {
+		mode = suffix
+	}
 	if v.AllowFallback && !c.inherited {
 		mode += " 自動"
 	}

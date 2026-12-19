@@ -93,7 +93,7 @@ func (b *builder) SetHistoryItem(item sessionstore.Item) {
 		b.recordedContextPolicy = nil
 		b.rebuildHistoricalWindow = false
 		b.selectionContinuation = false
-		b.forgetProjection()
+		clear(b.derived)
 		b.estimate = derivedEstimate{}
 	}
 }
@@ -248,7 +248,6 @@ func (b *builder) contextResponse(response llm.Response) {
 				continue
 			}
 			hasToolCall = true
-			b.noteRead(call)
 			b.callOrigins[call.CallID] = b.historyProvider
 			var args struct {
 				MaxOutputLength int `json:"max_output_length"`
@@ -462,7 +461,7 @@ func (b *builder) deriveUnit(u contextengine.Unit) []llm.Item {
 	if u.ID <= b.window.fitThrough {
 		fit = windowFitForUnit(u, b.window.fitExcerptChars, b.window.fitPreserveInputs)
 	}
-	rendered := b.projectRead(&b.reads, u, b.renderUnit(u, b.excerptChars(), fit))
+	rendered := b.renderUnit(u, b.excerptChars(), fit)
 	for i := range rendered {
 		rendered[i].Responses = &llm.ItemEncoding{}
 	}
@@ -642,7 +641,7 @@ func (b *builder) ApplyContext(r sessionstore.ContextRecord) {
 		}
 	case "runtime":
 		b.portableBefore = r.Through
-		b.forgetProjection()
+		clear(b.derived)
 		b.estimate = derivedEstimate{}
 		b.addUnit(llm.Item{Type: llm.ItemMessage, Data: llm.Message{Role: llm.RoleUser, Text: "Runtime changed to " + r.Provider + " / " + r.Model + "."}}, contextengine.UserMessage, contextengine.Keep, false, "")
 	}
@@ -667,7 +666,7 @@ func (b *builder) applyHistoricalToolProjection(id string, items []llm.Item) {
 		if u, ok := b.engine.ResolveUnit(id); ok {
 			if group := b.continuations[u.Group]; group != nil && !group.portable {
 				group.portable = true
-				b.forgetProjection()
+				clear(b.derived)
 				b.estimate = derivedEstimate{}
 			}
 		}

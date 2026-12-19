@@ -86,7 +86,7 @@ func (b *builder) refreshContextPolicy(persist func(sessionstore.ContextRecord) 
 		}
 	}
 	if b.window.header == "" && b.excerptChars() != config.ForRole(b.provider, b.contextRole).ToolOutputExcerptChars {
-		b.forgetProjection()
+		clear(b.derived)
 		b.estimate = derivedEstimate{}
 	}
 	b.contextConfig = config
@@ -113,7 +113,7 @@ func (b *builder) SetWindowPrompt(render llm.WindowPrompt) {
 	// provider resets the estimate in SetRuntimeProvider.
 	if (b.windowPrompt == nil) != (render == nil) {
 		b.estimate = derivedEstimate{}
-		b.forgetProjection()
+		clear(b.derived)
 	}
 	b.windowPrompt = render
 }
@@ -197,7 +197,7 @@ func (b *builder) applyWindow(r sessionstore.ContextRecord) {
 	} else {
 		b.window.deliveredThrough = delivered
 	}
-	b.forgetProjection()
+	clear(b.derived)
 	b.estimate = derivedEstimate{}
 }
 
@@ -675,9 +675,8 @@ func (b *builder) selectWindowTail(units []contextengine.Unit, required map[stri
 
 func (b *builder) renderWindowTail(tail *windowTail, excerpt int, fit *int, preserveInputs bool) {
 	tail.items = tail.items[:0]
-	var reads visibleReads
 	for _, u := range tail.units {
-		tail.items = append(tail.items, b.projectRead(&reads, u, b.renderUnit(u, excerpt, windowFitForUnit(u, fit, preserveInputs)))...)
+		tail.items = append(tail.items, b.renderUnit(u, excerpt, windowFitForUnit(u, fit, preserveInputs))...)
 	}
 }
 

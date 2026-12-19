@@ -41,7 +41,9 @@ func appendHistoryIntent(ctx context.Context, store *localfile.Store, id session
 }
 
 func TestRunningHistoryRetainsOnlyRecentItemsAndUnfinishedOperations(t *testing.T) {
-	ctx := timeout(t)
+	// Building this fixture syncs hundreds of records to disk. Give each
+	// host lifecycle phase its own timeout after the fixture is ready.
+	ctx := t.Context()
 	directory := t.TempDir()
 	store, err := localfile.New(directory)
 	mustHistory(t, err)
@@ -99,6 +101,7 @@ func TestRunningHistoryRetainsOnlyRecentItemsAndUnfinishedOperations(t *testing.
 	h, err := New(t.Context(), Config{Directory: directory, Build: build})
 	mustHistory(t, err)
 	defer h.Close()
+	ctx = timeout(t)
 	s, err := h.Resume(ctx, Options{ID: id})
 	mustHistory(t, err)
 	waitSelection(t, func() bool {
@@ -147,6 +150,7 @@ func TestRunningHistoryRetainsOnlyRecentItemsAndUnfinishedOperations(t *testing.
 	t.Logf("running: canonical items=%d, terminal operations=%d, resident items=%d, resident Operations/States/StateBytes=%d/%d/%d", tail.History.NextAfter, n+1, memory.Items, memory.Operations, memory.States, memory.StateBytes)
 	stop(t, s)
 	assertInteractiveReleased(t, h, s)
+	ctx = timeout(t)
 	resumed, err := h.Resume(ctx, Options{ID: id})
 	mustHistory(t, err)
 	if resumed.Generation == s.Generation {
@@ -172,6 +176,7 @@ func TestRunningHistoryRetainsOnlyRecentItemsAndUnfinishedOperations(t *testing.
 	}
 	s.mu.Unlock()
 	const branchID session.ID = "long-history-fork"
+	ctx = timeout(t)
 	_, err = store.Fork(ctx, branchID, id, previous)
 	mustHistory(t, err)
 	branch, err := h.Resume(ctx, Options{ID: branchID})

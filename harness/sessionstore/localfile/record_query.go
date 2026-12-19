@@ -112,6 +112,10 @@ func (v *RecordQueryView) Item(seq sessionstore.Sequence) (sessionstore.Item, []
 	if err != nil {
 		return sessionstore.Item{}, nil, err
 	}
+	return v.readItem(seq, line)
+}
+
+func (v *RecordQueryView) readItem(seq sessionstore.Sequence, line *io.SectionReader) (sessionstore.Item, []byte, error) {
 	data, err := readRecordSection(line)
 	if err != nil {
 		return sessionstore.Item{}, nil, err
@@ -138,21 +142,16 @@ func (v *RecordQueryView) WalkConfigurations(ctx context.Context, visit func(jso
 
 // WalkItems decodes one item at a time, after applying the timestamp bounds.
 func (v *RecordQueryView) WalkItems(ctx context.Context, selectItem func(time.Time) bool, visit func(sessionstore.Item, []byte) error) error {
-	return v.walkItems(ctx, record.Query{}, func(i recordQueryItem) bool { return selectItem(i.At) }, visit)
+	return v.walkItems(ctx, func(i recordQueryItem) bool { return selectItem(i.At) }, visit)
 }
 
-// WalkMatchingItems discards impossible candidates using the index and, for
-// plain text, the canonical bytes. The caller still verifies every match and
-// its permissions against the decoded item.
+// WalkMatchingItems only prunes by metadata. Text and permission checks
+// still run against the original canonical payload in the caller.
 func (v *RecordQueryView) WalkMatchingItems(ctx context.Context, q record.Query, handle operation.ID, visit func(sessionstore.Item, []byte) error) error {
-	return v.walkItems(ctx, q, func(i recordQueryItem) bool { return i.matches(q, handle) }, visit)
+	return v.walkItems(ctx, func(i recordQueryItem) bool { return i.matches(q, handle) }, visit)
 }
 
-func (v *RecordQueryView) walkItems(ctx context.Context, q record.Query, selectItem func(recordQueryItem) bool, visit func(sessionstore.Item, []byte) error) error {
-	// Only a rejected candidate may reuse its read buffer. The callback
-	// owns every byte slice we publish, including across subsequent reads.
-	var scratch []byte
-	needle := []byte(q.Text)
+func (v *RecordQueryView) walkItems(ctx context.Context, selectItem func(recordQueryItem) bool, visit func(sessionstore.Item, []byte) error) error {
 	for n, i := range v.index.Items {
 		if err := context.Cause(ctx); err != nil {
 			return err
@@ -160,18 +159,7 @@ func (v *RecordQueryView) walkItems(ctx context.Context, q record.Query, selectI
 		if !selectItem(i) {
 			continue
 		}
-		if int64(cap(scratch)) < i.Span.Size {
-			scratch = make([]byte, i.Span.Size)
-		}
-		data := scratch[:i.Span.Size]
-		if _, err := io.ReadFull(i.Span.reader(v.file), data); err != nil {
-			return err
-		}
-		if !i.mayContain(q.Kind, data, needle) {
-			continue
-		}
-		scratch = nil
-		item, err := decodeIndexedItem(data[:len(data)-1], sessionstore.Sequence(n+1), v.index.Inherited)
+		item, data, err := v.readItem(sessionstore.Sequence(n+1), i.Span.reader(v.file))
 		if err != nil {
 			return err
 		}

@@ -54,13 +54,13 @@ func catalogFor(store ConnectionStore, back *Picker) (*loginFlow, error) {
 
 // Keep the existing picker and revision. Only explicitly registered additions
 // become selectable. Neither the active model nor a pending switch is touched.
-func updateRegistered(p *Picker, ids []string) {
+func updateRegistered(p *Picker, profile *provider.Compatible) {
 	p.Options = p.Options[:len(p.Catalog.Models)]
-	for _, id := range ids {
+	for _, id := range profile.ModelIDs() {
 		if slices.ContainsFunc(p.Catalog.Models, func(m modelcatalog.Model) bool { return m.ID == id }) {
 			continue
 		}
-		p.Catalog.Models = append(p.Catalog.Models, modelcatalog.Model{ID: id, Name: id, EffortUnknown: true})
+		p.Catalog.Models = append(p.Catalog.Models, modelcatalog.OpenAIModel(id, profile.Protocol == provider.Responses))
 		p.Options = append(p.Options, SafeText(id))
 		p.Selection = len(p.Options) - 1
 	}

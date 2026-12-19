@@ -125,6 +125,22 @@ func TestRefreshFailureKeepsCachedCandidatesAndManualRegistration(t *testing.T) 
 		t.Error("rotated key")
 	}
 }
+func TestCompatibleRegisteredModelEffort(t *testing.T) {
+	for _, protocol := range []string{provider.Responses, provider.ChatCompletions} {
+		p := &Picker{}
+		profile := provider.Compatible{Protocol: protocol, Models: []string{"old"}, AdditionalModels: []string{"new"}}
+		updateRegistered(p, &profile)
+		if len(p.Catalog.Models) != 2 || p.Catalog.Models[p.Selection].ID != "new" {
+			t.Fatal(p.Catalog.Models)
+		}
+		for _, m := range p.Catalog.Models {
+			if m.DefaultEffort != "" || !m.AllowsEffort("") || m.AllowsEffort("max") != (protocol == provider.Responses) {
+				t.Fatal(protocol, m)
+			}
+		}
+	}
+}
+
 func TestCompatiblePickerRequestOnlySelectedDirectory(t *testing.T) {
 	d := directoryExample()
 	profile := d.savedProfiles[0]

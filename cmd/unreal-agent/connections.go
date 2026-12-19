@@ -179,7 +179,7 @@ func registerCompatible(config *serveConfiguration, dir string) {
 func compatibleCatalog(p provider.Compatible) modelcatalog.Catalog {
 	c := modelcatalog.Catalog{Available: true, Authoritative: true, Source: p.Name}
 	for _, id := range p.ModelIDs() {
-		c.Models = append(c.Models, modelcatalog.Model{ID: id, Name: id, EffortUnknown: true})
+		c.Models = append(c.Models, modelcatalog.OpenAIModel(id, p.Protocol == provider.Responses))
 	}
 	return c
 }

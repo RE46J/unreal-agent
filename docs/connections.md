@@ -42,7 +42,7 @@ In `/display`, set a model label, connection marker or Split layout. Select the 
 
 ## Protocol and storage
 
-Responses uses streaming `/responses`. Chat Completions uses non-streaming `/chat/completions` with text and function calls and omits tool-result images. Both use bearer authentication. Unreal avoids unverified effort and Fast options and never probes or retries inference to guess the protocol. The selected service’s rates apply.
+Responses uses streaming `/responses`. Chat Completions uses non-streaming `/chat/completions` with text and function calls and omits tool-result images. Both use bearer authentication. For Responses, select a reasoning effort only if the model accepts it. The available choices are manual overrides. The default omits the effort parameter. Chat Completions always omits it. Neither protocol requests Fast mode. Unreal never probes or retries inference to guess the protocol. The selected service’s rates apply.
 
 The main, lead, workers and collector can use different connections. Public settings go in a dedicated `.profile`. The key stays in the private credential store, shared across workspaces in the common kit.
 

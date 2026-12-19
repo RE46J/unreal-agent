@@ -266,9 +266,10 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 			if versionOut.Rewritten && roleChoice.Effort != "" {
 				versionOut.FromEffort = roleChoice.Effort
 			}
-			if template.PurposeChoice != nil {
+			if template.PurposeChoice != nil || provider.IsCompatible(choice.Provider) {
 				// Never carry Fast or reasoning defaults to a different model.
-				// An unconfigured effort on a purpose means provider default.
+				// A compatible route must not inherit the built-in template's
+				// effort just because the operator can now opt in to that level.
 				if roleChoice.Effort == "" || requested != nil && requested.Model != "" && requested.Model != roleChoice.Model {
 					choice.Effort = model.DefaultEffort
 					roleChoice.Effort = ""
@@ -438,7 +439,7 @@ func childRuntimeResolverForLayer(c agentrunner.RuntimeConfig, models subagentMo
 					}
 					if id == opencodego.ProviderID {
 						workerEffort = subagentEffort(worker, m)
-					} else if workerChoice.Effort == "" && !m.AllowsEffort(workerEffort) {
+					} else if workerChoice.Effort == "" && (provider.IsCompatible(id) || !m.AllowsEffort(workerEffort)) {
 						workerEffort = m.DefaultEffort
 					}
 					if workerChoice.Effort != "" {

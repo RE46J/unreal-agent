@@ -61,8 +61,9 @@ func TestCompatibleAddAndSelectWhileHostRunning(t *testing.T) {
 			t.Fatal("catalog", err)
 		}
 		for _, name := range []string{"team/a", "team/b", "team/new"} {
-			if _, err := current.Catalog.Find(name); err != nil {
-				t.Fatal(name, err)
+			m, err := current.Catalog.Find(name)
+			if err != nil || !m.EffortUnknown || !m.AllowsEffort("") || m.AllowsEffort(llm.ReasoningEffortMax) {
+				t.Fatal(name, m, err)
 			}
 		}
 		v, err := c.Inspect(ctx, id, 0, 128)
@@ -188,14 +189,18 @@ func TestCompatibleBindingAndKeyRotation(t *testing.T) {
 }
 
 func TestCompatibleLeadWorkerAndReopen(t *testing.T) {
-	checkCompatibleLeadWorkerAndReopen(t, false)
+	checkCompatibleLeadWorkerAndReopen(t, false, "")
 }
 
 func TestCompatibleAddedModelLeadWorkerAndReopen(t *testing.T) {
-	checkCompatibleLeadWorkerAndReopen(t, true)
+	checkCompatibleLeadWorkerAndReopen(t, true, "")
 }
 
-func checkCompatibleLeadWorkerAndReopen(t *testing.T, addAfterStartup bool) {
+func TestCompatibleResponsesExplicitEffort(t *testing.T) {
+	checkCompatibleLeadWorkerAndReopen(t, true, llm.ReasoningEffortMax)
+}
+
+func checkCompatibleLeadWorkerAndReopen(t *testing.T, addAfterStartup bool, effort llm.ReasoningEffort) {
 	t.Helper()
 	h := prepareAPIChildren(t, true, false)
 	h.gpt.mu.Lock()
@@ -221,7 +226,8 @@ func checkCompatibleLeadWorkerAndReopen(t *testing.T, addAfterStartup bool) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := h.choose(t, s.Provider, "team-worker"); err != nil {
+	choice := sessionstore.RuntimeSelection{Provider: s.Provider, Model: "team-worker", Effort: effort}
+	if _, err := modelExchange(t.Context(), h.client.Extension, modelRequest{Action: "subagent.select", ID: "designer", Selection: choice}); err != nil {
 		t.Fatal(err)
 	}
 	input := inbox.ID("compat-lead")
@@ -241,6 +247,11 @@ func checkCompatibleLeadWorkerAndReopen(t *testing.T, addAfterStartup bool) {
 	defer h.gpt.mu.Unlock()
 	if len(h.gpt.workerEffort) == 0 || len(h.gpt.leadEfforts) == 0 || h.codexCalls.Load() != 0 {
 		t.Fatal("unexpected child routing")
+	}
+	for _, actual := range slices.Concat(h.gpt.leadEfforts, h.gpt.workerEffort) {
+		if actual != string(effort) {
+			t.Fatalf("Responses wire effort = %q, want %q", actual, effort)
+		}
 	}
 	h.server.mu.Lock()
 	defer h.server.mu.Unlock()

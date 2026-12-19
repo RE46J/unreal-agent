@@ -14,6 +14,25 @@ type recordingContext struct{ spec operation.Spec }
 
 func (c *recordingContext) Submit(s operation.Spec) operation.ID { c.spec = s; return "op" }
 
+func TestGuidanceUsesCanonicalEvidence(t *testing.T) {
+	const opening = "Use StateShow for current Session state and RecordShow or RecordFind for canonical evidence."
+	if !strings.HasPrefix(Guidance, opening) {
+		t.Errorf("Guidance does not start with %q: %q", opening, Guidance)
+	}
+	if strings.Contains(Guidance, "already in this window first") {
+		t.Error("Guidance still prioritizes evidence already in the window")
+	}
+	for _, sentence := range []string{
+		"Recheck changed facts.",
+		"Distinguish a child report from a user instruction to stop.",
+		"Keep the source and release condition of a wait.",
+	} {
+		if !strings.Contains(Guidance, sentence) {
+			t.Errorf("Guidance is missing %q", sentence)
+		}
+	}
+}
+
 func TestStateShowViewLeavesFullReceipt(t *testing.T) {
 	state := contextstate.State{Session: contextstate.Session{ID: "s"}, Rules: map[string]contextstate.Rule{"r": {Excerpt: strings.Repeat("本文", 3000)}}, Plan: contextstate.Plan{Steps: []contextstate.PlanStep{{ID: "step", Text: "verify", Status: contextstate.PlanDoing}}}}
 	full, err := json.Marshal(state)

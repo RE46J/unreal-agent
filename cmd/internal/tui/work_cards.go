@@ -11,6 +11,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/operation"
+	"github.com/unreallabsai/unreal-agent/harness/provider"
 	"github.com/unreallabsai/unreal-agent/harness/session"
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 	"github.com/unreallabsai/unreal-agent/internal/secretguard"
@@ -50,6 +51,18 @@ func childStalled(r viewer.Row, s Snapshot, now time.Time) bool {
 	return r.ModelPhase == "" && r.Runtime != viewer.RuntimeRunning && childVisualState(r, s) == stateWorking && !r.LastActivityAt.IsZero() && now.Sub(r.LastActivityAt) >= 5*time.Minute
 }
 
+// Format the actual effort separately from the alias so that changing
+// effort or falling back to another route never leaves a stale suffix.
+func compatibleEffortSuffix(route string, effort llm.ReasoningEffort) string {
+	if !provider.IsCompatible(route) || effort == "" {
+		return ""
+	}
+	if effort == llm.ReasoningEffortMax {
+		return "/Max"
+	}
+	return "/" + string(effort)
+}
+
 func cardModel(r viewer.Row, names ...map[string]string) string {
 	if r.Selection == nil {
 		return ""
@@ -76,7 +89,9 @@ func cardModel(r viewer.Row, names ...map[string]string) string {
 	if len(names) > 0 {
 		if name := names[0][value]; name != "" {
 			value = name
-			if r.Selection.Effort != "" {
+			if suffix := compatibleEffortSuffix(r.Selection.Provider, r.Selection.Effort); suffix != "" {
+				value += suffix
+			} else if r.Selection.Effort != "" {
 				value += "/" + string(r.Selection.Effort)
 			}
 			return safeCardText(mark + value + old)

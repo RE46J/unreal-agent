@@ -779,7 +779,7 @@ func Run(ctx context.Context, c Config) error {
 				}
 				if action == "added" {
 					if login.back != nil && login.back.Kind == "model" {
-						updateRegistered(login.back, login.profile.ModelIDs())
+						updateRegistered(login.back, login.profile)
 					}
 					action = ""
 				}

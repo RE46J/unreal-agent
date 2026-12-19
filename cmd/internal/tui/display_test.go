@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/unreallabsai/unreal-agent/cmd/internal/orchestration"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/sessionstore"
@@ -18,6 +19,26 @@ func selectionRow(model, effort string) viewer.Row {
 
 func selectionRowProvider(provider, model, effort string) viewer.Row {
 	return viewer.Row{Selection: &sessionstore.RuntimeSelection{Version: 1, Provider: provider, Model: model, Effort: llm.ReasoningEffort(effort)}}
+}
+
+func TestCompatibleEffortFollowsActualSelection(t *testing.T) {
+	route := "compat-" + strings.Repeat("1", 32)
+	const id = "example-2026"
+	u := UIState{displayNames: map[string]string{id: "short"}, displayRouteMarks: map[string]string{route: "[A]"}}
+	for _, tc := range []struct{ effort, want string }{{"max", "[A]short/Max"}, {"high", "[A]short/high"}, {"", "[A]short"}} {
+		r := selectionRowProvider(route, id, tc.effort)
+		if got := cardModel(r, u.displayNames, u.displayRouteMarks); got != tc.want {
+			t.Fatalf("card %q, want %q", got, tc.want)
+		}
+		c := matrixCell{choice: orchestration.Choice{Provider: route, Model: id, Effort: r.Selection.Effort}}
+		want := tc.want
+		if tc.effort == "" {
+			want += " 既定"
+		}
+		if got := c.labelFor(u, 30); got != want {
+			t.Fatalf("matrix %q, want %q", got, want)
+		}
+	}
 }
 
 func TestCardModelOldVersionMark(t *testing.T) {

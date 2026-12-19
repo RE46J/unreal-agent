@@ -8,8 +8,6 @@ All providers and agent roles use a conversation window (L1), a copy of current 
 
 [Locally archived children](settled-child-archive.md) remain searchable. [Restore externally stored records](cold-archive.md) before reading their contents.
 
-Unreal still runs repeated `RecordShow` and `RecordFind` calls. For identical arguments and results, it can substitute a short reference while the first copy is still visible to the model. A changed result or the loss of the first copy restores the full reply. The original record stays intact.
-
 `record show LOCATOR` reads a locator. `record find TEXT` searches committed records in that Session and its descendants, including archived children. Their native tools are `RecordShow` and `RecordFind`.
 
 - `rec:<session>/<sequence>` returns an exact JSONL item, including its line ending. Suffixes select the original user, peer, or assistant text, a recorded tool call, a child Finish, or a captured artifact. Child Finish locators include the child handle and can select `summary`, `tests`, `changed-files`, `blockers`, or a recorded `next` field.
