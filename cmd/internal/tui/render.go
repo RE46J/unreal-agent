@@ -55,6 +55,7 @@ type UIState struct {
 	Parent                *viewer.Row
 	Viewer                viewer.PanelSnapshot
 	View                  ViewMode
+	ToolDetails           bool
 	OrchestrationScroll   int
 	analysis              *analysisScreen
 	cache                 *bodyCache
@@ -431,8 +432,9 @@ func conversation(s Snapshot, u UIState, l layout) []displayRow {
 			continue
 		}
 		// The main agent's own tool runs (Bash, Read, ...) fold into the
-		// background line; child dispatches stay visible as chips.
-		if e.Role == "agent" && len(e.Calls) > 0 {
+		// background line; child dispatches stay visible as chips. Ctrl+O
+		// tool details keeps every call visible on its own line.
+		if !u.ToolDetails && e.Role == "agent" && len(e.Calls) > 0 {
 			var keep []Receipt
 			for _, c := range e.Calls {
 				if c.Name == "SubagentStart" || c.nativeAgent() {

@@ -129,6 +129,7 @@ Each call shares one `max_bytes` allowance across its results. The default is 16
 | `Home` / `End` | Move to start / end of input (or top / bottom of chat when input is empty) |
 | `Page Up` / `Page Down` | Scroll conversation or Orchestration cards |
 | `Ctrl+D` | Detach from TUI (Session keeps running in the background) |
+| `Ctrl+O` | Toggle per-line tool call details in the conversation |
 | `Ctrl+C` | Cancel pending submission wait; otherwise stop the Session |
 
 ### Pasting and File Drop

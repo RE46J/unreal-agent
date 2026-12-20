@@ -1216,6 +1216,12 @@ func Run(ctx context.Context, c Config) error {
 			if u.Sheet != nil || u.Picker != nil && u.Picker.Kind != "file" {
 				continue
 			}
+			// Ctrl+O switches the conversation's tool calls between grouped
+			// chips and one line per call.
+			if key.Name == "tooldetails" {
+				u.ToolDetails = !u.ToolDetails
+				continue
+			}
 			// Home/End retain composer semantics while editing. Ctrl+Home/End
 			// always navigate history, and plain Home/End do so on empty input.
 			if !key.Paste && (key.Name == "historyhome" || key.Name == "home" && editor.Text() == "") {
