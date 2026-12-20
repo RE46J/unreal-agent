@@ -155,6 +155,11 @@ def agent_wrapper(directory):
             + shlex.quote(str(directory / "unreal-agent")) + ' "$@"\n').encode()
 
 
+def mobile_wrapper(directory):
+    return ("#!/bin/bash\n# Unreal Agent mobile bridge.\nexec "
+            + shlex.quote(str(directory / "unreal-agent")) + ' mobile "$@"\n').encode()
+
+
 def shell_path_script():
     return b'''case ":${PATH-}:" in
  *":$HOME/.local/bin:"*) ;;
@@ -302,6 +307,12 @@ def install(args, directory, meta):
     if old_agent is not None and old_agent != new_agent:
         if previous is None or old_agent != agent_wrapper(Path(previous["BinaryDirectory"])):
             pilot.fail("common_command_conflict", "Existing unrelated unreal-agent command preserved.")
+    mobile_command = home / ".local/bin/unreal-mobile"
+    new_mobile = mobile_wrapper(installed)
+    old_mobile = files.read_owned(mobile_command, private=True) if os.path.lexists(mobile_command) else None
+    if old_mobile is not None and old_mobile != new_mobile:
+        if previous is None or old_mobile != mobile_wrapper(Path(previous["BinaryDirectory"])):
+            pilot.fail("common_command_conflict", "Existing unrelated unreal-mobile command preserved.")
     profiles = files.shell_profiles(home)
     files.inspect_shell_paths({"home": home})
     directory_config = pilot.private_tree(home, ".config/" + NAMESPACE)
@@ -336,6 +347,10 @@ def install(args, directory, meta):
             daily.replace_owned(agent_command, new_agent, old_agent, 0o700)
         else:
             files.publish_bytes(agent_command, new_agent, 0o700)
+        if old_mobile is not None and old_mobile != new_mobile:
+            daily.replace_owned(mobile_command, new_mobile, old_mobile, 0o700)
+        else:
+            files.publish_bytes(mobile_command, new_mobile, 0o700)
         if old_settings is not None and old_settings != new_settings:
             daily.replace_owned(settings_path(home), new_settings, old_settings, 0o600)
         else:

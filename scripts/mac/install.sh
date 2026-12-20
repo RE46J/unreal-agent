@@ -20,6 +20,7 @@ fi
 opt="$HOME/.local/opt/unreal-agent"
 bin_dir="$HOME/.local/bin"
 wrapper="$bin_dir/unreal"
+mobile_wrapper="$bin_dir/unreal-mobile"
 marker='unreal-agent wrapper'
 
 # Refuse before touching anything when another program owns the wrapper path.
@@ -29,12 +30,19 @@ if [ -e "$wrapper" ] || [ -L "$wrapper" ]; then
         exit 1
     fi
 fi
+if [ -e "$mobile_wrapper" ] || [ -L "$mobile_wrapper" ]; then
+    if ! grep -q "$marker" "$mobile_wrapper" 2>/dev/null; then
+        printf 'error: %s is owned by another program (it is not the unreal-agent wrapper); nothing changed\n' "$mobile_wrapper" >&2
+        exit 1
+    fi
+fi
 
 mkdir -p "$opt"
 
 worktree=
 pending=
 wrapper_tmp=
+mobile_wrapper_tmp=
 cleanup() {
     if [ -n "$worktree" ]; then
         git -C "$repo" worktree remove --force "$worktree" 2>/dev/null || true
@@ -45,6 +53,9 @@ cleanup() {
     fi
     if [ -n "$wrapper_tmp" ]; then
         rm -f "$wrapper_tmp"
+    fi
+    if [ -n "$mobile_wrapper_tmp" ]; then
+        rm -f "$mobile_wrapper_tmp"
     fi
 }
 trap cleanup EXIT
@@ -100,6 +111,20 @@ WRAPPER
     chmod 0755 "$wrapper_tmp"
     mv -f "$wrapper_tmp" "$wrapper"
     wrapper_tmp=
+fi
+
+if [ ! -e "$mobile_wrapper" ] || grep -q "$marker" "$mobile_wrapper" 2>/dev/null; then
+    mkdir -p "$bin_dir"
+    mobile_wrapper_tmp="$bin_dir/.unreal-mobile.$$.tmp"
+    cat > "$mobile_wrapper_tmp" <<'WRAPPER'
+#!/bin/sh
+# unreal-agent wrapper: exec the current version's mobile bridge, resolved before the link moves
+OPT="$HOME/.local/opt/unreal-agent"
+exec "$OPT/$(readlink "$OPT/current")/unreal-agent" mobile "$@"
+WRAPPER
+    chmod 0755 "$mobile_wrapper_tmp"
+    mv -f "$mobile_wrapper_tmp" "$mobile_wrapper"
+    mobile_wrapper_tmp=
 fi
 
 case ":$PATH:" in
