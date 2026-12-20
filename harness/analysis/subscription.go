@@ -94,6 +94,9 @@ func subscriptionLines(r Report) []string {
 		if w.Status != "" {
 			fields = append(fields, w.Status)
 		}
+		if w.State == "reset_since" && w.ResetsAt.IsZero() {
+			fields = append(fields, "reset passed")
+		}
 		if !w.ResetsAt.IsZero() {
 			label := "resets "
 			if w.State == "reset_since" {
