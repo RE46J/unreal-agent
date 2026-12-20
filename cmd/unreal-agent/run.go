@@ -78,6 +78,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		mode := flags.String("permission-mode", "full_access", "exec: permission mode selected by the operator")
 		subagentModelFile := flags.String("subagent-model-file", "", "shared initial default for Session role selections (internal launcher option)")
 		modelVersionsFile := flags.String("model-versions-file", "", "latest/all switch for older model versions, model-versions.json (internal launcher option)")
+		subscriptionUsageFile := flags.String("subscription-usage-file", "", "shared latest live subscription usage file (internal launcher option)")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -90,6 +91,11 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if args[0] == "exec" && (*promptFile == "" || *sessionID == "" || !permission.Mode(*mode).Valid()) {
 			return errors.New("exec requires --prompt-file, --session and a valid --permission-mode")
 		}
+		// Registered before the Host's Close defer, so LIFO shutdown closes the
+		// Host first (flushing pending observations) and only then the store.
+		subscriptionUsagePath := absolutePath(*subscriptionUsageFile)
+		subscriptionStore := newSubscriptionUsageStore(subscriptionUsagePath)
+		defer subscriptionStore.Close()
 		setHeapProfileSource(ctx, heapRoleHost, nil)
 		config, err := readServeConfiguration(*path)
 		if err != nil {
@@ -237,7 +243,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			discovered = &agentrunner.DiscoveredBackends{}
 		}
 		modelVersionsPath := absolutePath(*modelVersionsFile)
-		runtimeConfig, templates, err := withParentSubagents(agentrunner.RuntimeConfig{ModelVersions: agentrunner.NewModelVersionFilter(modelVersionsPath), CredentialSources: config.apiKeySources(), BuiltinSubagents: builtinSubagents, ReplyPath: config.ReplyPath, Context: config.Context, ContextFile: contextFile, MaxActiveChildren: config.MaxActiveChildren, Identity: config.Runtime, SessionDirectory: *directory, Providers: registry, Credentials: resolver, LanguageTools: languageTools, DebugAdapters: config.DebugAdapters, Backends: config.Providers, Health: health, Catalogs: catalogs, Discovered: discovered}, config.Subagents, capabilityPolicy, *credentials, childDefaultCredentials, codexPath, subagentModelPath, modelVersionsPath)
+		runtimeConfig, templates, err := withParentSubagents(agentrunner.RuntimeConfig{ModelVersions: agentrunner.NewModelVersionFilter(modelVersionsPath), CredentialSources: config.apiKeySources(), BuiltinSubagents: builtinSubagents, ReplyPath: config.ReplyPath, Context: config.Context, ContextFile: contextFile, MaxActiveChildren: config.MaxActiveChildren, Identity: config.Runtime, SessionDirectory: *directory, Providers: registry, Credentials: resolver, LanguageTools: languageTools, DebugAdapters: config.DebugAdapters, Backends: config.Providers, Health: health, Catalogs: catalogs, Discovered: discovered, SubscriptionUsageFile: subscriptionUsagePath, OnSubscriptionUsage: subscriptionStore.Observe, SharedSubscription: subscriptionStore.Read}, config.Subagents, capabilityPolicy, *credentials, childDefaultCredentials, codexPath, subagentModelPath, modelVersionsPath)
 		if err != nil {
 			return err
 		}
@@ -319,7 +325,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			}
 		}
 		var failureLog sync.Mutex
-		owner, err := host.New(ctx, host.Config{Directory: *directory, Build: factory, PermissionMaximum: modeMaximum, OnFailure: func(id session.ID, cause error) {
+		owner, err := host.New(ctx, host.Config{Directory: *directory, Build: factory, PermissionMaximum: modeMaximum, OnSubscriptionUsage: subscriptionStore.Observe, OnFailure: func(id session.ID, cause error) {
 			failureLog.Lock()
 			defer failureLog.Unlock()
 			fmt.Fprintln(output, gateway.SafeReason(fmt.Sprintf("session %s: %v", id, cause)))
@@ -340,7 +346,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if err != nil {
 			return err
 		}
-		gatewayConfig := withViewer(gateway.Config{Host: owner, Policy: policy, Configuration: identity, Auth: auth, Workspace: workspace, ReplyPath: config.ReplyPath}, *directory)
+		gatewayConfig := withViewer(gateway.Config{Host: owner, Policy: policy, Configuration: identity, Auth: auth, Workspace: workspace, ReplyPath: config.ReplyPath}, *directory, subscriptionStore.Read)
 		binding := launcherHostBinding{Configuration: absolutePath(*path), Sessions: absolutePath(*directory), Credentials: absolutePath(*credentials), CodexFile: absolutePath(*codexFile), Normal: *normal, OpenCodeGoDisabled: !buildfeatures.OpenCodeGoEnabled}
 		models := catalogUI
 		models.binding, models.owner, models.next = &binding, owner, gatewayConfig.Extension

@@ -72,6 +72,16 @@ type RuntimeConfig struct {
 	ClaudeSubagents claudeagent.SubagentCLI
 	// ServeChildCommands binds the process-owned CLI gateway before a child starts.
 	ServeChildCommands func(context.Context, *host.Host) (io.Closer, error)
+	// OnSubscriptionUsage receives allowance observations recorded by this
+	// process's Host sessions (including children), so they can be shared
+	// across Sessions and folders. Restored history is never published.
+	OnSubscriptionUsage func(llm.SubscriptionObservations)
+	// SubscriptionUsageFile is the private shared subscription usage file
+	// passed to child processes. It is process-local, never part of Session identity.
+	SubscriptionUsageFile string
+	// SharedSubscription reads allowance observations shared across Sessions
+	// and folders for the child command viewers. Nil disables shared reads.
+	SharedSubscription func() (llm.SubscriptionObservations, error)
 	TaskInput          inbox.ID
 	Identity           RuntimeIdentity
 	SessionDirectory   string

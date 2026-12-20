@@ -45,6 +45,8 @@ type launchOptions struct {
 	// modelVersions is <sharedState or state>/model-versions.json, the
 	// latest/all switch for older model versions (Job 4, DESIGN section 2).
 	modelVersions string
+	// subscriptionUsage is <sharedState or state>/subscription-usage.json, the latest live subscription usage shared across Sessions and folders.
+	subscriptionUsage string
 	// sharedState overrides where defaultCredentials and subagentModel live so
 	// every folder reads one login and the same initial role defaults.
 	sharedState string
@@ -338,11 +340,13 @@ func parseLaunchOptions(args []string, output io.Writer, getenv func(string) str
 	o.subagentModel = filepath.Join(o.state, "subagent-model.json")
 	o.displayFile = filepath.Join(o.state, "display.json")
 	o.modelVersions = filepath.Join(o.state, "model-versions.json")
+	o.subscriptionUsage = filepath.Join(o.state, "subscription-usage.json")
 	if o.sharedState != "" {
 		o.defaultCredentials = filepath.Join(o.sharedState, "credentials")
 		o.subagentModel = filepath.Join(o.sharedState, "subagent-model.json")
 		o.displayFile = filepath.Join(o.sharedState, "display.json")
 		o.modelVersions = filepath.Join(o.sharedState, "model-versions.json")
+		o.subscriptionUsage = filepath.Join(o.sharedState, "subscription-usage.json")
 	}
 	return o, nil
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/cmd/internal/tui"
 	"github.com/unreallabsai/unreal-agent/harness/analysis"
 	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
+	"github.com/unreallabsai/unreal-agent/harness/llm"
 	"github.com/unreallabsai/unreal-agent/harness/modelcatalog"
 	"github.com/unreallabsai/unreal-agent/harness/permission"
 	"github.com/unreallabsai/unreal-agent/harness/session"
@@ -18,11 +19,12 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/viewer"
 )
 
-func withViewer(config gateway.Config, directory string) gateway.Config {
+func withViewer(config gateway.Config, directory string, sharedSubscription func() (llm.SubscriptionObservations, error)) gateway.Config {
 	handler := viewer.NewExtensionHandler(config.Host, directory)
 	reader := analysis.NewHostTreeReader(directory, config.Host)
-	handler.AnalysisRead = analysisExtensionRead(reader)
-	handler.AnalysisExport = analysisExtensionExport(reader)
+	handler.AnalysisRead = analysisExtensionRead(reader, sharedSubscription)
+	handler.AnalysisExport = analysisExtensionExport(reader, sharedSubscription)
+	handler.SharedSubscription = sharedSubscription
 	config.Extension = handler
 	return config
 }

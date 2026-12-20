@@ -107,7 +107,7 @@ unreal --where NAME     # Session NAME があるフォルダを表示する
 
 （`unreal-agent folders ...` がラッパー無しの同じサブコマンドです。）
 
-フォルダは、カレントディレクトリを含む Git worktree のルート（Git の外ならそのディレクトリ）で、シンボリックリンクは解決されます。フォルダごとに1つの Host が動き、設定 `~/.config/unreal-agent/folders/<ID>/runtime.json` と状態 `~/.local/state/unreal-agent/folders/<ID>/` を持ちます（`<ID>` は `r-` + フォルダパスの SHA-256 の先頭16桁の16進）。既定フォルダ（`~/.config/unreal-agent/runtime.json` の `Runtime.Workspace`）はそのファイルと `~/.local/state/unreal-agent` をそのまま使い、追加フラグ無しで起動します。Claude のログイン、OpenCode Go の API キー、子の役割の初期値は全フォルダで共有されます。各 Session では独自の選択が保存されます。Claude のサンドボックスはその Host の socket だけを許可するので、サブエージェント CLI も動きます。
+フォルダは、カレントディレクトリを含む Git worktree のルート（Git の外ならそのディレクトリ）で、シンボリックリンクは解決されます。フォルダごとに1つの Host が動き、設定 `~/.config/unreal-agent/folders/<ID>/runtime.json` と状態 `~/.local/state/unreal-agent/folders/<ID>/` を持ちます（`<ID>` は `r-` + フォルダパスの SHA-256 の先頭16桁の16進）。既定フォルダ（`~/.config/unreal-agent/runtime.json` の `Runtime.Workspace`）はそのファイルと `~/.local/state/unreal-agent` をそのまま使い、追加フラグ無しで起動します。Claude のログイン、OpenCode Go の API キー、子の役割の初期値、最新のライブ利用枠（`subscription-usage.json`）は全フォルダで共有されます。各 Session では独自の選択が保存されます。Claude のサンドボックスはその Host の socket だけを許可するので、サブエージェント CLI も動きます。
 
 以前のリビジョンに戻すには `make mac-install REV=<older commit>` を実行します。
 
@@ -192,7 +192,7 @@ Sandbox が UTC の場合は、手順 2 の `development.sh` に `--time-zone As
 保存先は TUI の `/login` と同じ `~/.local/state/unreal-agent/credentials` です。
 `XDG_STATE_HOME` が設定されていれば `$XDG_STATE_HOME/unreal-agent/credentials` を使います。
 共通ランチャーはこの親ディレクトリを `--shared-state-directory` で渡し、同じ環境の全ワークスペース・instance で
-キーと `subagent-model.json` のロール初期値を共有し、モデル選択は Session ごとに保存します。Mac のランチャーも同じ保存先です。
+キー、`subagent-model.json` のロール初期値、最新のライブ利用枠（`subscription-usage.json`）を共有し、モデル選択は Session ごとに保存します。Mac のランチャーも同じ保存先です。
 旧リポジトリ別モデル設定は共有ファイルがないときに起動時に移行し、元ファイルを残します。
 共有済みの選択は上書きしません。Session・ログの保存先は従来どおりです。[詳細](opencode-go.md#roles)。
 
