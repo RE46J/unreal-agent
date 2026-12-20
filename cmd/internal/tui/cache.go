@@ -278,6 +278,7 @@ type chipPatch struct {
 type chipKey struct {
 	body     bodyKey
 	sequence uint64
+	calls    int
 }
 type resolvedReceipt struct {
 	state   visualState
@@ -296,7 +297,7 @@ type cachedChips struct {
 }
 
 func (c *bodyCache) chipRows(e Entry, s Snapshot, u UIState, l layout) ([]bodyLine, bool) {
-	k := chipKey{body: bodyKey{e.Role, e.Text, e.PeerID, e.PeerKind, e.Code, e.Clipped, e.UnsafeLinks}, sequence: uint64(e.Sequence)}
+	k := chipKey{body: bodyKey{e.Role, e.Text, e.PeerID, e.PeerKind, e.Code, e.Clipped, e.UnsafeLinks}, sequence: uint64(e.Sequence), calls: len(e.Calls)}
 	resolved := make([]resolvedReceipt, len(e.Calls))
 	timed, spawn := false, false
 	for i, raw := range e.Calls {
