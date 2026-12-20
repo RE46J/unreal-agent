@@ -255,9 +255,20 @@ func TestClaudeUsageProbeAfterResponse(t *testing.T) {
 	if len(lines) != 2 {
 		t.Fatalf("expected 2 subprocesses, launches: %q", data)
 	}
+	wantWorkspace, err := filepath.EvalSymlinks(h.workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, line := range lines {
 		var launch []string
-		if err := json.Unmarshal([]byte(line), &launch); err != nil || len(launch) != 3 || launch[0] != h.workspace ||
+		if err := json.Unmarshal([]byte(line), &launch); err != nil || len(launch) != 3 {
+			t.Fatalf("probe used different launch context: %q, %v", line, err)
+		}
+		gotWorkspace := launch[0]
+		if resolved, err := filepath.EvalSymlinks(gotWorkspace); err == nil {
+			gotWorkspace = resolved
+		}
+		if gotWorkspace != wantWorkspace ||
 			!slices.Contains(h.client.config.Environ(), "CLAUDE_CONFIG_DIR="+launch[1]) || launch[2] != "1" {
 			t.Fatalf("probe used different launch context: %q, %v", line, err)
 		}
