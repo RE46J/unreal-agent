@@ -83,6 +83,22 @@ func subscriptionWindowLabel(w analysis.SubscriptionWindow, theme Theme) string 
 			return string(unicode.ToUpper(first)) + model[size:] + week
 		}
 	}
+	if w.Provider == "antigravity" {
+		if group, _, ok := strings.Cut(w.Window, "-"); ok && group != "" && w.WindowMinutes != nil {
+			switch group {
+			case "gemini":
+				group = "Gemini"
+			case "3p":
+				group = "Claude/GPT"
+			}
+			switch *w.WindowMinutes {
+			case 300:
+				return group + " 5h"
+			case 10080:
+				return group + week
+			}
+		}
+	}
 	switch w.Window {
 	case "five_hour":
 		return "5h"

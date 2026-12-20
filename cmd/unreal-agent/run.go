@@ -18,6 +18,7 @@ import (
 	"github.com/unreallabsai/unreal-agent/harness/dap"
 	"github.com/unreallabsai/unreal-agent/harness/host"
 	"github.com/unreallabsai/unreal-agent/harness/host/gateway"
+	"github.com/unreallabsai/unreal-agent/harness/llm/clients/agyagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/claudeagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/copilotagent"
 	"github.com/unreallabsai/unreal-agent/harness/llm/clients/opencodego"
@@ -195,6 +196,11 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 			claudeAgent = &claudeCatalog{binary: binary}
 			health[claudeagent.ProviderID] = claudeAgent.check
 		}
+		var agyAgent *agyCatalog
+		if binary, e := agyBinary(config, os.Getenv); e == nil && (config.Runtime.Provider.Provider == agyagent.ProviderID || config.Providers[agyagent.ProviderID].Provider.Provider != "") {
+			agyAgent = &agyCatalog{binary: binary}
+			health[agyagent.ProviderID] = agyAgent.check
+		}
 		var copilotAgent *copilotCatalog
 		if binary, e := copilotBinary(config, os.Getenv); e == nil && (config.Runtime.Provider.Provider == copilotagent.ProviderID || config.Providers[copilotagent.ProviderID].Provider.Provider != "") {
 			copilotAgent = &copilotCatalog{binary: binary}
@@ -211,6 +217,9 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if claudeAgent != nil {
 			catalogs[claudeagent.ProviderID] = func(readCtx context.Context) (modelcatalog.Catalog, error) { return claudeAgent.read(readCtx, false) }
 		}
+		if agyAgent != nil {
+			catalogs[agyagent.ProviderID] = func(readCtx context.Context) (modelcatalog.Catalog, error) { return agyAgent.read(readCtx, false) }
+		}
 		if copilotAgent != nil {
 			catalogs[copilotagent.ProviderID] = func(readCtx context.Context) (modelcatalog.Catalog, error) { return copilotAgent.read(readCtx, false) }
 		}
@@ -223,7 +232,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		}
 		apiReads := map[string]func(context.Context, bool) (modelcatalog.Catalog, error){}
 		apiRuntimes := cloneBackends(config.Providers)
-		apiRuntimes[config.Runtime.Provider.Provider] = agentrunner.ProviderRuntime{Provider: config.Runtime.Provider, ReasoningEffort: config.Runtime.ReasoningEffort, Claude: config.Runtime.Claude, Copilot: config.Runtime.Copilot}
+		apiRuntimes[config.Runtime.Provider.Provider] = agentrunner.ProviderRuntime{Provider: config.Runtime.Provider, ReasoningEffort: config.Runtime.ReasoningEffort, Claude: config.Runtime.Claude, Copilot: config.Runtime.Copilot, Agy: config.Runtime.Agy}
 		for id, p := range apiRuntimes {
 			if b := apiBackendWithModels(p, config.apiKeySources()[id], registry.CompatibleModels()); b.Catalog != nil {
 				apiReads[id], health[id] = b.Catalog, b.Check
@@ -288,7 +297,7 @@ func run(ctx context.Context, args []string, output io.Writer) error {
 		if err = json.Unmarshal(identity, &runtimeConfig.Identity); err != nil {
 			return err
 		}
-		catalogUI := modelUI{apiReads: apiReads, rediscover: rediscover, supported: config.providerStatuses, runtime: runtimeConfig, templates: templates, policy: policy, codexRead: codexRead, claudeAgent: claudeAgent, copilotAgent: copilotAgent, openCodeGo: openCodeGoModels, subagentModel: roleModels}
+		catalogUI := modelUI{apiReads: apiReads, rediscover: rediscover, supported: config.providerStatuses, runtime: runtimeConfig, templates: templates, policy: policy, codexRead: codexRead, claudeAgent: claudeAgent, copilotAgent: copilotAgent, agyAgent: agyAgent, openCodeGo: openCodeGoModels, subagentModel: roleModels}
 		if subagentModelPath != "" {
 			build := factory
 			factory = func(ctx context.Context, id session.ID) (host.Runtime, error) {

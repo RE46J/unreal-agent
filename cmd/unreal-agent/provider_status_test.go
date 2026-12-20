@@ -208,6 +208,9 @@ func TestCommonPreflightExplicitDeclinesAndTrustPair(t *testing.T) {
 }
 
 func TestCommonProviderPreflightExecutableStreams(t *testing.T) {
+	// Only the two declined routes belong in this machine status; keep the
+	// operator's own CLIs out of it.
+	t.Setenv("PATH", t.TempDir())
 	args := []string{"providers", "--codex-disabled", "--claude-disabled"}
 	var stdout, stderr bytes.Buffer
 	if err := runExecutableWithStreams(t.Context(), "unreal-agent", args, &stdout, &stderr); err != nil {
