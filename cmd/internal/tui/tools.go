@@ -341,7 +341,14 @@ func toolChips(e Entry, s Snapshot, u UIState, l layout) []bodyLine {
 				continue
 			}
 			grouped[name] = true
-			r.Name, r.Target = name, fmt.Sprintf("%s%d", u.Theme.symbol("×", "x"), completed[name])
+			suffix := fmt.Sprintf("%s%d", u.Theme.symbol("×", "x"), completed[name])
+			if name == "antigravity_cli" {
+				// A wrapper without an inner tool name keeps its count in the
+				// name so displayTool does not split the ×N marker as a tool.
+				r.Name, r.Target = name+" "+suffix, ""
+			} else {
+				r.Name, r.Target = name, suffix
+			}
 		}
 		chip, reason := receiptChip(r, c.elapsed, s, u, l.text, rows, marks)
 		if len(row) > 0 && row.width()+1+chip.width() > l.text {
